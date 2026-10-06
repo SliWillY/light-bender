@@ -691,6 +691,13 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col.prop(cscene, "caustics_reflective", text="Reflective")
         col.prop(cscene, "caustics_refractive", text="Refractive")
 
+        col = layout.column(heading="Photons", align=True)
+        col.prop(cscene, "use_photon_caustics", text="Photon Caustics")
+        sub = col.column(align=True)
+        sub.active = cscene.use_photon_caustics
+        sub.prop(cscene, "photon_caustics_photons")
+        sub.prop(cscene, "photon_caustics_radius")
+
 
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
     bl_label = "Fast GI Approximation"
@@ -1163,6 +1170,7 @@ class CYCLES_RENDER_PT_passes_light(CyclesButtonsPanel, Panel):
 
         col = layout.column(heading="Other", align=True)
         col.prop(view_layer, "use_pass_emit", text="Emission")
+        col.prop(cycles_view_layer, "use_pass_caustics", text="Caustics")
         col.prop(view_layer, "use_pass_environment")
         col.prop(view_layer, "use_pass_ambient_occlusion", text="Ambient Occlusion")
         col.prop(cycles_view_layer, "use_pass_shadow_catcher")

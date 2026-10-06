@@ -701,6 +701,31 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    use_photon_caustics: BoolProperty(
+        name="Photon Caustics",
+        description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
+        "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
+        "and the photons supply it. CPU only, area lights only for now",
+        default=False,
+    )
+
+    photon_caustics_photons: IntProperty(
+        name="Photons",
+        description="Number of photon paths traced from the lights for every sample",
+        min=1, max=1 << 24,
+        default=100000,
+    )
+
+    photon_caustics_radius: FloatProperty(
+        name="Radius",
+        description="Radius within which photons are gathered at the first sample. "
+        "It shrinks with every sample, so the result converges",
+        min=1e-6, soft_min=1e-4, soft_max=1.0,
+        default=0.02,
+        subtype='DISTANCE',
+        unit='LENGTH',
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "
@@ -1605,6 +1630,12 @@ class CyclesRenderLayerSettings(bpy.types.PropertyGroup):
     use_pass_volume_transmit: BoolProperty(
         name="Volume Transmit",
         description="Contribution of paths that transmitted through the volume at the primary ray",
+        default=False,
+        update=update_render_passes,
+    )
+    use_pass_caustics: BoolProperty(
+        name="Caustics",
+        description="Light from the photon caustics pass",
         default=False,
         update=update_render_passes,
     )

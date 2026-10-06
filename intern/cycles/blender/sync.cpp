@@ -381,6 +381,9 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
 
   integrator->set_caustics_reflective(get_boolean(cscene, "caustics_reflective"));
   integrator->set_caustics_refractive(get_boolean(cscene, "caustics_refractive"));
+  integrator->set_use_photon_caustics(get_boolean(cscene, "use_photon_caustics"));
+  integrator->set_photon_caustics_photons(get_int(cscene, "photon_caustics_photons"));
+  integrator->set_photon_caustics_radius(get_float(cscene, "photon_caustics_radius"));
   integrator->set_filter_glossy(get_float(cscene, "blur_glossy"));
 
   integrator->set_use_pixel_jitter(get_boolean(cscene, "use_pixel_jitter"));
@@ -772,6 +775,7 @@ static bool get_known_pass_type(blender::RenderPass &b_pass, PassType &type, Pas
   MAP_PASS("Volume Indirect", PASS_VOLUME_INDIRECT, false);
   MAP_PASS("Volume Scatter", PASS_VOLUME_SCATTER, false);
   MAP_PASS("Volume Transmit", PASS_VOLUME_TRANSMIT, false);
+  MAP_PASS("Caustics", PASS_CAUSTICS, false);
   MAP_PASS("Volume Majorant", PASS_VOLUME_MAJORANT, false);
 
   MAP_PASS("Diffuse Color", PASS_DIFFUSE_COLOR, false);
