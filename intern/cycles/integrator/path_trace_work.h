@@ -5,9 +5,11 @@
 #pragma once
 
 #include "integrator/pass_accessor.h"
+#include "kernel/integrator/photon_caustics_types.h"
 #include "scene/pass.h"
 #include "session/buffers.h"
 #include "util/unique_ptr.h"
+#include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -158,6 +160,21 @@ class PathTraceWork {
   {
   }
 #endif
+
+  /* Caustic photon pass, only supported by the CPU work for now. */
+  virtual bool supports_photon_caustics() const
+  {
+    return false;
+  }
+  /* Trace `num_paths` photon paths and append the stored photons to `photons`, in an order that
+   * does not depend on threading. */
+  virtual void trace_photons(const KernelPhotonEmit & /*emit*/,
+                             const int /*num_paths*/,
+                             vector<KernelPhoton> & /*photons*/)
+  {
+  }
+  /* Photon map used by the camera paths of the next samples (nullptr: none). */
+  virtual void set_photon_map(const KernelPhotonMap * /*map*/) {}
 
  protected:
   PathTraceWork(Device *device,

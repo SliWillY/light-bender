@@ -464,4 +464,53 @@ void PathTraceWorkCPU::guiding_push_sample_data_to_global_storage(ThreadKernelGl
 }
 #endif
 
+void PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
+                                     const int num_paths,
+                                     vector<KernelPhoton> &photons)
+{
+  /* Fixed chunks, concatenated in chunk order: the result does not depend on the number of
+   * threads or on scheduling. */
+  constexpr int chunk_size = 1024;
+  constexpr int max_photons_per_path = 64;
+  const int num_chunks = divide_up(num_paths, chunk_size);
+  vector<vector<KernelPhoton>> chunk_photons(num_chunks);
+
+  tbb::task_arena local_arena = local_tbb_arena_create(device_);
+  local_arena.execute([&]() {
+    parallel_for(0, num_chunks, [&](const int chunk) {
+      if (is_cancel_requested()) {
+        return;
+      }
+      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*kernel_thread_globals_);
+      IntegratorStateCPU state = {};
+      KernelPhoton path_photons[max_photons_per_path];
+      vector<KernelPhoton> &out = chunk_photons[chunk];
+
+      const int begin = chunk * chunk_size;
+      const int end = min(begin + chunk_size, num_paths);
+      for (int i = begin; i < end; i++) {
+        const int num = kernels_.integrator_photon_trace(
+            kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path);
+        out.insert(out.end(), path_photons, path_photons + num);
+      }
+    });
+  });
+
+  size_t total = photons.size();
+  for (const vector<KernelPhoton> &chunk : chunk_photons) {
+    total += chunk.size();
+  }
+  photons.reserve(total);
+  for (const vector<KernelPhoton> &chunk : chunk_photons) {
+    photons.insert(photons.end(), chunk.begin(), chunk.end());
+  }
+}
+
+void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)
+{
+  for (ThreadKernelGlobalsCPU &kernel_globals : *kernel_thread_globals_) {
+    kernel_globals.photon_map = map;
+  }
+}
+
 CCL_NAMESPACE_END

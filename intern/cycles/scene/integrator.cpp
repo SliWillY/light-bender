@@ -120,6 +120,10 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", true);
   SOCKET_FLOAT(filter_glossy, "Filter Glossy", 1.0f);
 
+  SOCKET_BOOLEAN(use_photon_caustics, "Photon Caustics", false);
+  SOCKET_INT(photon_caustics_photons, "Photon Caustics Photons", 100000);
+  SOCKET_FLOAT(photon_caustics_radius, "Photon Caustics Radius", 0.02f);
+
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
   SOCKET_BOOLEAN(use_diffuse, "Use Diffuse", true);
@@ -272,8 +276,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->volume_ray_marching = volume_ray_marching;
   kintegrator->volume_max_steps = volume_max_steps;
 
-  kintegrator->caustics_reflective = caustics_reflective;
-  kintegrator->caustics_refractive = caustics_refractive;
+  /* With the caustic photon pass, camera paths run with both caustics switches off and the
+   * photons supply the light the switches remove. */
+  const bool use_photons = get_photon_caustics_params(device).use;
+  kintegrator->use_photon_caustics = use_photons;
+  kintegrator->caustics_reflective = caustics_reflective && !use_photons;
+  kintegrator->caustics_refractive = caustics_refractive && !use_photons;
   kintegrator->filter_glossy = (filter_glossy == 0.0f) ? FLT_MAX : 1.0f / filter_glossy;
   kintegrator->differential_widen_scale = min(1.0f, filter_glossy);
 
@@ -557,6 +565,17 @@ DenoiseParams Integrator::get_denoise_params() const
   }
 
   return denoise_params;
+}
+
+PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device) const
+{
+  PhotonCausticsParams params;
+  /* CPU only for now. On other devices the setting has no effect and Cycles renders as usual. */
+  params.use = use_photon_caustics && device->info.type == DEVICE_CPU &&
+               photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
+  params.num_photons = photon_caustics_photons;
+  params.radius = photon_caustics_radius;
+  return params;
 }
 
 GuidingParams Integrator::get_guiding_params(const Device *device) const

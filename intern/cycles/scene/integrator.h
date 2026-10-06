@@ -10,6 +10,7 @@
 #include "graph/node.h"
 #include "integrator/adaptive_sampling.h"
 #include "integrator/guiding.h"
+#include "integrator/photon_caustics.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -80,6 +81,10 @@ class Integrator : public Node {
   NODE_SOCKET_API(bool, caustics_reflective)
   NODE_SOCKET_API(bool, caustics_refractive)
   NODE_SOCKET_API(float, filter_glossy)
+
+  NODE_SOCKET_API(bool, use_photon_caustics)
+  NODE_SOCKET_API(int, photon_caustics_photons)
+  NODE_SOCKET_API(float, photon_caustics_radius)
 
   NODE_SOCKET_API(bool, use_direct_light);
   NODE_SOCKET_API(bool, use_indirect_light);
@@ -155,6 +160,7 @@ class Integrator : public Node {
   AdaptiveSampling get_adaptive_sampling() const;
   DenoiseParams get_denoise_params() const;
   GuidingParams get_guiding_params(const Device *device) const;
+  PhotonCausticsParams get_photon_caustics_params(const Device *device) const;
 
   bool is_modified() const;
   void clear_modified();

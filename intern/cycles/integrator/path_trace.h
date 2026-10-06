@@ -9,6 +9,7 @@
 #include "integrator/denoiser.h"
 #include "integrator/guiding.h"
 #include "integrator/pass_accessor.h"
+#include "integrator/photon_caustics.h"
 #include "integrator/path_trace_work.h"
 #include "integrator/work_balancer.h"
 
@@ -101,6 +102,9 @@ class PathTrace {
   /* Set the parameters for guiding.
    * Use to setup the guiding structures before each rendering iteration. */
   void set_guiding_params(const GuidingParams &params, const bool reset);
+
+  /* Set the parameters of the caustic photon pass. */
+  void set_photon_caustics_params(const PhotonCausticsParams &params);
 
   /* Sets output driver for render buffer output. */
   void set_output_driver(unique_ptr<OutputDriver> driver);
@@ -231,6 +235,11 @@ class PathTrace {
    * pointers to the global Field and SegmentStorage)*/
   void guiding_prepare_structures();
 
+  /* Caustic photon pass: whether it runs for this render, and the path tracing loop that traces
+   * a photon pass and builds its grid before every sample. */
+  bool photon_caustics_active() const;
+  void path_trace_photon_caustics(RenderWork &render_work);
+
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
 
@@ -310,6 +319,11 @@ class PathTrace {
   /* The number of already performed training iterations for the guiding field. */
   int guiding_update_count = 0;
 #endif
+
+  /* Caustic photon pass. */
+  PhotonCausticsParams photon_caustics_params_;
+  PhotonCausticsPass photon_caustics_pass_;
+  vector<KernelPhoton> photon_caustics_buffer_;
 
   /* State which is common for all the steps of the render work.
    * Is brought up to date in the `render()` call and is accessed from all the steps involved into

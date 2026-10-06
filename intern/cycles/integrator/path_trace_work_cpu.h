@@ -70,6 +70,15 @@ class PathTraceWorkCPU : public PathTraceWork {
                                                   ccl_global float *ccl_restrict render_buffer);
 #endif
 
+  bool supports_photon_caustics() const override
+  {
+    return true;
+  }
+  void trace_photons(const KernelPhotonEmit &emit,
+                     const int num_paths,
+                     vector<KernelPhoton> &photons) override;
+  void set_photon_map(const KernelPhotonMap *map) override;
+
  protected:
   /* Core path tracing routine. Renders given work time on the given queue. */
   void render_samples_full_pipeline(ThreadKernelGlobalsCPU *kernel_globals,

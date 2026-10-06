@@ -455,6 +455,11 @@ void PathTrace::path_trace(RenderWork &render_work)
     return;
   }
 
+  if (photon_caustics_active()) {
+    path_trace_photon_caustics(render_work);
+    return;
+  }
+
   LOG_DEBUG << "Will path trace " << render_work.path_trace.num_samples
             << " samples at the resolution divider " << render_work.resolution_divider;
 
@@ -499,6 +504,77 @@ void PathTrace::path_trace(RenderWork &render_work)
 
   render_scheduler_.report_path_trace_time(
       render_work, time_dt() - start_time, is_cancel_requested());
+}
+
+void PathTrace::set_photon_caustics_params(const PhotonCausticsParams &params)
+{
+  photon_caustics_params_ = params;
+}
+
+bool PathTrace::photon_caustics_active() const
+{
+  /* CPU only for now: a single CPU device. */
+  return photon_caustics_params_.use && device_scene_->data.integrator.use_photon_caustics &&
+         path_trace_works_.size() == 1 && path_trace_works_[0]->supports_photon_caustics();
+}
+
+void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
+{
+  const int start_sample = render_work.path_trace.start_sample;
+  const int num_samples = render_work.path_trace.num_samples;
+  const int sample_offset = render_work.path_trace.sample_offset;
+  const int num_paths = photon_caustics_params_.num_photons;
+
+  LOG_DEBUG << "Will path trace " << num_samples << " samples with caustic photons at the "
+            << "resolution divider " << render_work.resolution_divider;
+
+  const double start_time = time_dt();
+  thread_capture_fp_settings();
+
+  PathTraceWork *path_trace_work = path_trace_works_[0].get();
+  photon_caustics_pass_.update_lights(device_scene_);
+
+  /* One photon pass per sample, each with its own grid and radius, as in the validated
+   * estimator: pass k gathers with r_k^2 = r_1^2 * k^(alpha - 1). */
+  PathTraceWork::RenderStatistics statistics;
+  double photon_time = 0.0;
+  size_t num_stored = 0;
+  int num_rendered = 0;
+  for (int i = 0; i < num_samples; i++) {
+    if (is_cancel_requested() || path_trace_work->get_device()->have_error()) {
+      break;
+    }
+    const int sample = start_sample + i;
+    const int pass = sample - sample_offset + 1;
+
+    const double photon_start_time = time_dt();
+    const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(pass, sample, num_paths);
+    photon_caustics_buffer_.clear();
+    if (emit.num_lights > 0) {
+      path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
+    }
+    num_stored += photon_caustics_buffer_.size();
+    photon_caustics_pass_.build(photon_caustics_buffer_,
+                                PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
+    path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
+    photon_time += time_dt() - photon_start_time;
+
+    path_trace_work->render_samples(statistics, sample, 1, sample_offset);
+    num_rendered++;
+  }
+  path_trace_work->set_photon_map(nullptr);
+
+  const double work_time = time_dt() - start_time;
+  work_balance_infos_[0].time_spent += work_time;
+  work_balance_infos_[0].occupancy = statistics.occupancy;
+
+  LOG_INFO << "Caustic photons: " << num_rendered << " passes of " << num_paths
+           << " photon paths, " << (num_rendered ? num_stored / num_rendered : 0)
+           << " photons stored per pass, " << photon_time << " of " << work_time
+           << " seconds spent on photons";
+
+  render_scheduler_.report_path_trace_occupancy(render_work, statistics.occupancy);
+  render_scheduler_.report_path_trace_time(render_work, work_time, is_cancel_requested());
 }
 
 void PathTrace::adaptive_sample(RenderWork &render_work)

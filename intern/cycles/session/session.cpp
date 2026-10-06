@@ -353,6 +353,10 @@ RenderWork Session::run_update_for_next_iteration()
     path_trace_->set_guiding_params(guiding_params, guiding_reset);
   }
 
+  /* Update caustic photon pass. */
+  path_trace_->set_photon_caustics_params(
+      scene->integrator->get_photon_caustics_params(device.get()));
+
   render_scheduler_.set_sample_params(params.samples,
                                       params.use_sample_subset,
                                       params.sample_subset_offset,
