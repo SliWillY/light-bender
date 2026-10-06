@@ -393,6 +393,8 @@ enum PassType {
   PASS_VOLUME_INDIRECT,
   PASS_VOLUME_SCATTER,
   PASS_VOLUME_TRANSMIT,
+  /* Light gathered from the caustic photon pass. */
+  PASS_CAUSTICS,
   PASS_CATEGORY_LIGHT_END = 31,
 
   /* Data passes */

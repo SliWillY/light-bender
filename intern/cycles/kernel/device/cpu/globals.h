@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "kernel/integrator/photon_caustics_types.h"
 #include "kernel/types.h"
 #include "kernel/util/profiler.h"
 
@@ -92,6 +93,9 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
   unique_ptr<openpgl::cpp::SurfaceSamplingDistribution> opgl_surface_sampling_distribution;
   unique_ptr<openpgl::cpp::VolumeSamplingDistribution> opgl_volume_sampling_distribution;
 #endif
+
+  /* Photon map of the current sample pass, shared by all threads (read only). */
+  const KernelPhotonMap *photon_map = nullptr;
 
  protected:
   Profiler &cpu_profiler_;

@@ -24,6 +24,10 @@
 #include "kernel/types.h"
 #include "util/math_intersect.h"
 
+#ifdef __PHOTON_CAUSTICS__
+#  include "kernel/integrator/photon_caustics.h"
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
@@ -849,6 +853,14 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
 #ifdef __DENOISING_FEATURES__
       film_write_denoising_features_surface(kg, state, &sd, render_buffer);
+#endif
+
+#ifdef __PHOTON_CAUSTICS__
+      /* Caustic photon pass: gather at camera vertices with no diffuse bounce before them. */
+      if (kernel_data.integrator.use_photon_caustics && !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR))
+      {
+        integrate_surface_photon_gather(kg, state, &sd, render_buffer);
+      }
 #endif
     }
 

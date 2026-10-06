@@ -25,6 +25,7 @@
 #    include "kernel/integrator/init_from_camera.h"
 #    include "kernel/integrator/init_from_bake.h"
 #    include "kernel/integrator/megakernel.h"
+#    include "kernel/integrator/photon_trace.h"
 
 #    include "kernel/film/adaptive_sampling.h"
 #    include "kernel/film/cryptomatte_passes.h"
@@ -81,6 +82,27 @@ CCL_NAMESPACE_BEGIN
 DEFINE_INTEGRATOR_INIT_KERNEL(init_from_camera)
 DEFINE_INTEGRATOR_INIT_KERNEL(init_from_bake)
 DEFINE_INTEGRATOR_SHADE_KERNEL(megakernel)
+
+int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobalsCPU *kg,
+                                                       IntegratorStateCPU *state,
+                                                       const KernelPhotonEmit *emit,
+                                                       const uint photon_index,
+                                                       KernelPhoton *photons,
+                                                       const int max_photons)
+{
+#ifdef KERNEL_STUB
+  STUB_ASSERT(KERNEL_ARCH, integrator_photon_trace);
+  (void)kg;
+  (void)state;
+  (void)emit;
+  (void)photon_index;
+  (void)photons;
+  (void)max_photons;
+  return 0;
+#else
+  return integrator_photon_trace(kg, state, emit, photon_index, photons, max_photons);
+#endif
+}
 
 /* --------------------------------------------------------------------
  * Shader evaluation.

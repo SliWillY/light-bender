@@ -165,6 +165,8 @@ CCL_NAMESPACE_BEGIN
 #    define __PATH_GUIDING__
 #  endif
 #  define __VOLUME_RECORD_ALL__
+/* Caustic photon pass, CPU only for now. */
+#  define __PHOTON_CAUSTICS__
 #endif /* !__KERNEL_GPU__ */
 
 /* Scene-based selective features compilation. */

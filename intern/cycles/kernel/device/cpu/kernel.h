@@ -19,6 +19,8 @@ CCL_NAMESPACE_BEGIN
 struct IntegratorStateCPU;
 struct KernelGlobalsCPU;
 struct KernelData;
+struct KernelPhoton;
+struct KernelPhotonEmit;
 
 KernelGlobalsCPU *kernel_globals_create();
 void kernel_globals_free(KernelGlobalsCPU *kg);

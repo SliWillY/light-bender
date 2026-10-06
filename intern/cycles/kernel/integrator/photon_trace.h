@@ -1,0 +1,411 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Caustic photon pass: trace one photon path from a light and store its photons.
+ *
+ * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
+ * sampling, so they see the same materials as camera paths, including dispersion: like a camera
+ * path, a photon switches to one sampled wavelength the first time it meets dispersive glass.
+ *
+ * Each photon carries two throughputs: through all closures, and through only the closures that
+ * the caustics cut keeps. A photon stores the difference: the light that a camera path with the
+ * cut can no longer reach. That makes the split between path tracer and photons exact, also for
+ * materials that mix diffuse and glossy closures.
+ *
+ * To be the exact reverse of a camera path through the same vertices, the photon weight at a
+ * vertex is Cycles' BSDF weight with two corrections: the shading-normal adjoint factor (Veach,
+ * 1997, eq. 5.19) and, at refraction, 1 / eta^2 (Cycles' camera weights carry no radiance
+ * scaling, and sampling from the other side changes the solid-angle measure by eta^2). */
+
+#pragma once
+
+#include "kernel/bvh/bvh.h"
+
+#include "kernel/geom/shader_data.h"
+
+#include "kernel/integrator/path_state.h"
+#include "kernel/integrator/photon_caustics.h"
+#include "kernel/integrator/shade_surface.h"
+#include "kernel/integrator/surface_shader.h"
+
+#include "kernel/light/area.h"
+#include "kernel/light/sample.h"
+
+#include "kernel/sample/mapping.h"
+#include "kernel/sample/sobol_burley.h"
+
+CCL_NAMESPACE_BEGIN
+
+/* Upper bound on surface interactions along one photon path, transparent ones included. */
+#define PHOTON_MAX_PATH_STEPS 1024
+
+/* Random number dimensions of a photon path. Photon i of a pass is sample i of an Owen-scrambled
+ * Sobol sequence seeded by the pass, so the photons of one pass are stratified. */
+enum PhotonRandomDimension {
+  PHOTON_RNG_LIGHT = 0,
+  PHOTON_RNG_POSITION = 1,
+  PHOTON_RNG_DIRECTION = 2,
+  PHOTON_RNG_WAVELENGTH = 3,
+  PHOTON_RNG_BOUNCE_BASE = 4,
+
+  /* Per bounce, added to PHOTON_RNG_BOUNCE_BASE + bounce * PHOTON_RNG_BOUNCE_NUM. */
+  PHOTON_RNG_BSDF = 0,
+  PHOTON_RNG_TERMINATE = 1,
+  PHOTON_RNG_BOUNCE_NUM = 2,
+};
+
+ccl_device_inline float photon_rng_1D(const ccl_private KernelPhotonEmit *emit,
+                                      const uint index,
+                                      const uint dimension)
+{
+  return sobol_burley_sample_1D(index, dimension, emit->seed, 0xffffffff);
+}
+
+ccl_device_inline float2 photon_rng_2D(const ccl_private KernelPhotonEmit *emit,
+                                       const uint index,
+                                       const uint dimension)
+{
+  return sobol_burley_sample_2D(index, dimension, emit->seed, 0xffffffff);
+}
+
+ccl_device_inline float3 photon_rng_3D(const ccl_private KernelPhotonEmit *emit,
+                                       const uint index,
+                                       const uint dimension)
+{
+  return sobol_burley_sample_3D(index, dimension, emit->seed, 0xffffffff);
+}
+
+ccl_device_inline uint photon_rng_bounce(const int bounce, const uint dimension)
+{
+  return PHOTON_RNG_BOUNCE_BASE + uint(bounce) * PHOTON_RNG_BOUNCE_NUM + dimension;
+}
+
+/* Emit a photon from an area light: uniform position, cosine-weighted direction. Returns false if
+ * the light emits nothing in the sampled direction. */
+ccl_device bool photon_emit_area_light(KernelGlobals kg,
+                                       IntegratorState state,
+                                       const ccl_private KernelPhotonEmit *emit,
+                                       const uint photon_index,
+                                       const int light_id,
+                                       const float light_pdf,
+                                       ccl_private Ray *ray,
+                                       ccl_private Spectrum *power)
+{
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
+  const float pdf_area = fabsf(klight->area.invarea);
+  if (pdf_area == 0.0f) {
+    return false;
+  }
+
+  const float3 half_u = klight->area.axis_u * (0.5f * klight->area.len_u);
+  const float3 half_v = klight->area.axis_v * (0.5f * klight->area.len_v);
+  const float2 rand_position = photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION);
+  const float3 P = klight->co + (area_light_is_ellipse(&klight->area) ?
+                                     ellipse_sample(half_u, half_v, rand_position) :
+                                     rectangle_sample(half_u, half_v, rand_position));
+
+  /* Area lights emit on the side their normal points to. */
+  const float3 Ng = klight->area.dir;
+  float3 D;
+  float pdf_direction;
+  sample_cos_hemisphere(
+      Ng, photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION), &D, &pdf_direction);
+  const float cos_light = dot(D, Ng);
+  if (pdf_direction <= 0.0f || cos_light <= 0.0f) {
+    return false;
+  }
+
+  /* Radiance leaving P in direction D, exactly as a camera path arriving along -D sees it. */
+  const float time = 0.5f;
+  const LightEval light_eval = area_light_eval_from_intersection(klight, P + D, -D, 1.0f);
+  if (light_eval.eval_fac == 0.0f) {
+    return false;
+  }
+  Spectrum emission;
+  if (light_sample_shader_eval_forward(kg, state, light_id, P + D, -D, 1.0f, time, emission) !=
+      SHADER_EVAL_OK)
+  {
+    return false;
+  }
+
+  *power = emission * (light_eval.eval_fac * cos_light /
+                       (pdf_area * pdf_direction * light_pdf) * emit->inv_num_paths);
+
+  ray->P = P;
+  ray->D = D;
+  ray->tmin = 0.0f;
+  ray->tmax = FLT_MAX;
+  ray->time = time;
+#ifdef __RAY_DIFFERENTIALS__
+  ray->dP = differential_zero_compact();
+  ray->dD = differential_zero_compact();
+#endif
+  ray->self.object = OBJECT_NONE;
+  ray->self.prim = PRIM_NONE;
+  ray->self.light_object = OBJECT_NONE;
+  ray->self.light_prim = PRIM_NONE;
+  return !is_zero(*power);
+}
+
+/* Shading-normal correction that turns Cycles' BSDF weight into its adjoint for light transport
+ * (Veach 1997, eq. 5.19). wi points toward the light side, wo is the sampled direction. */
+ccl_device_inline float photon_shading_normal_correction(const ccl_private ShaderData *sd,
+                                                         const float3 wi,
+                                                         const float3 wo)
+{
+  const float denom = fabsf(dot(wi, sd->Ng)) * fabsf(dot(wo, sd->N));
+  if (denom <= 1e-8f) {
+    return 0.0f;
+  }
+  return fabsf(dot(wi, sd->N)) * fabsf(dot(wo, sd->Ng)) / denom;
+}
+
+/* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
+ * photons and returns how many it stored. `state` is scratch space for shader evaluation. */
+ccl_device int integrator_photon_trace(KernelGlobals kg,
+                                       IntegratorState state,
+                                       const ccl_private KernelPhotonEmit *emit,
+                                       const uint photon_index,
+                                       ccl_private KernelPhoton *photons,
+                                       const int max_photons)
+{
+  if (emit->num_lights == 0) {
+    return 0;
+  }
+
+  /* Path state used by shader evaluation: random number seeds and bounce counts. */
+  INTEGRATOR_STATE_WRITE(state, path, sample) = emit->pass;
+  INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = hash_uint2(photon_index, emit->seed);
+  INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM;
+  INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_FLAG_NONE;
+  INTEGRATOR_STATE_WRITE(state, path, visibility) = PATH_RAY_VISIBILITY_NONE;
+  INTEGRATOR_STATE_WRITE(state, path, bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
+  INTEGRATOR_STATE_WRITE(state, path, throughput) = one_spectrum();
+
+  /* Pick a light in proportion to its estimated power. */
+  const float rand_light = photon_rng_1D(emit, photon_index, PHOTON_RNG_LIGHT);
+  int light = 0;
+  while (light < emit->num_lights - 1 && rand_light >= emit->light_cdf[light + 1]) {
+    light++;
+  }
+  const float light_pdf = emit->light_cdf[light + 1] - emit->light_cdf[light];
+  if (light_pdf <= 0.0f) {
+    return 0;
+  }
+  const int light_id = emit->light_ids[light];
+  if (kernel_data_fetch(lights, light_id).type != LIGHT_AREA) {
+    /* Point, spot, sun, mesh and background emitters come later. */
+    return 0;
+  }
+
+  Ray ray ccl_optional_struct_init;
+  Spectrum power;
+  if (!photon_emit_area_light(kg, state, emit, photon_index, light_id, light_pdf, &ray, &power)) {
+    return 0;
+  }
+
+  /* Throughput relative to the emitted power: through every closure, and through only the
+   * closures that the caustics cut keeps on camera paths. */
+  Spectrum throughput = one_spectrum();
+  Spectrum throughput_kept = one_spectrum();
+  const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
+  bool spectral = false;
+
+  int num_stored = 0;
+  int bounce = 0;
+  int diffuse_bounce = 0;
+  int glossy_bounce = 0;
+  int transmission_bounce = 0;
+  int transparent_bounce = 0;
+  bool terminate_after_store = false;
+
+  const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
+                          PATH_RAY_VISIBILITY_TRANSMIT;
+
+  for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
+    Intersection isect ccl_optional_struct_init;
+    if (!scene_intersect(kg, &ray, visibility, &isect)) {
+      break;
+    }
+
+    ShaderData sd;
+    shader_setup_from_ray(kg, &sd, &ray, &isect);
+#ifdef __SPECTRAL__
+    if (sd.shader_flag & SD_REQUIRES_WAVELENGTH) {
+      /* Same wavelength for the whole path, like camera paths. */
+      sd.rand_wavelength = rand_wavelength;
+    }
+#endif
+
+    /* Volume boundaries are passed through. */
+    if (sd.shader_flag & SD_HAS_ONLY_VOLUME) {
+      if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
+        break;
+      }
+      ray.P = sd.P;
+      ray.self.object = sd.object;
+      ray.self.prim = sd.prim;
+      continue;
+    }
+
+    INTEGRATOR_STATE_WRITE(state, path, bounce) = bounce;
+    INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = diffuse_bounce;
+    INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = glossy_bounce;
+    INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = transmission_bounce;
+    INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
+    INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
+
+    /* No diffuse visibility: photons must see every closure, the caustics cut is for camera
+     * paths only. */
+    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
+        kg, state, &sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_FLAG_NONE);
+
+#ifdef __SPECTRAL__
+    if ((sd.runtime_flag & SR_BSDF_HAS_DISPERSION) && !spectral) {
+      /* The photon is now monochromatic. */
+      const Spectrum weight = dispersion_throughput_weight(kg, rand_wavelength);
+      throughput *= weight;
+      throughput_kept *= weight;
+      spectral = true;
+    }
+#endif
+
+    /* Store the part of the flux that camera paths with the cut cannot reach. No clamping: after
+     * the dispersion switch the throughput can have negative channels (spectral colors lie
+     * outside the RGB gamut), and those must average out exactly as they do on camera paths. */
+    if (num_stored < max_photons && photon_shader_has_diffuse(&sd)) {
+      const Spectrum caustic = (throughput - throughput_kept) * power;
+      if (!is_zero(caustic)) {
+        ccl_private KernelPhoton &photon = photons[num_stored++];
+        photon.P = sd.P;
+        photon.N = sd.Ng;
+        photon.wi = sd.wi;
+        photon.power = spectrum_to_rgb(caustic);
+      }
+    }
+
+    if (terminate_after_store || !(sd.runtime_flag & SR_BSDF)) {
+      break;
+    }
+
+    /* Sample the next direction with Cycles' closure sampling. */
+    float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
+    const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
+    if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_RAY_PORTAL(sc->type)) {
+      /* Subsurface scattering and ray portals come later. */
+      break;
+    }
+
+    BsdfEval sample_eval ccl_optional_struct_init;
+    float3 wo ccl_optional_struct_init;
+    float pdf = 0.0f;
+    float2 sampled_roughness = make_float2(1.0f, 1.0f);
+    float eta = 1.0f;
+    float avg_roughness_squared = 0.0f;
+    const int label = surface_shader_bsdf_sample_closure(kg,
+                                                         &sd,
+                                                         sc,
+                                                         rand_bsdf,
+                                                         &sample_eval,
+                                                         &wo,
+                                                         &pdf,
+                                                         &sampled_roughness,
+                                                         &eta,
+                                                         avg_roughness_squared);
+    if (pdf == 0.0f || bsdf_eval_is_zero(&sample_eval)) {
+      break;
+    }
+
+    if (label & LABEL_TRANSPARENT) {
+      /* Straight through, like camera paths: not a bounce. */
+      const Spectrum weight = bsdf_eval_sum(&sample_eval) / pdf;
+      throughput *= weight;
+      throughput_kept *= weight;
+      if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
+        break;
+      }
+      ray.P = sd.P;
+      ray.self.object = sd.object;
+      ray.self.prim = sd.prim;
+      continue;
+    }
+
+    /* Weight through all closures (Cycles' one-sample MIS), and through the kept ones only. */
+    Spectrum eval_kept = zero_spectrum();
+    for (int i = 0; i < sd.num_closure; i++) {
+      const ccl_private ShaderClosure *sc_i = &sd.closure[i];
+      if (!CLOSURE_IS_BSDF(sc_i->type) || photon_closure_is_caustic(sc_i->type)) {
+        continue;
+      }
+      float pdf_i = 0.0f;
+      const Spectrum eval_i = bsdf_eval(kg, &sd, sc_i, wo, &pdf_i);
+      if (pdf_i != 0.0f) {
+        eval_kept += eval_i * sc_i->weight;
+      }
+    }
+
+    float correction = photon_shading_normal_correction(&sd, sd.wi, wo);
+    Spectrum weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
+    if ((label & LABEL_TRANSMIT) && !(label & LABEL_DIFFUSE) && eta != 1.0f) {
+      /* Only the refracting closure changes the measure; the kept closures are not refractive. */
+      weight /= sqr(eta);
+    }
+    throughput *= weight;
+    throughput_kept *= eval_kept * (correction / pdf);
+
+    /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
+     * next surface, but does not scatter again. */
+    bounce++;
+    if (bounce >= kernel_data.integrator.max_bounce) {
+      terminate_after_store = true;
+    }
+    if (label & LABEL_REFLECT) {
+      if (label & LABEL_DIFFUSE) {
+        if (++diffuse_bounce >= kernel_data.integrator.max_diffuse_bounce) {
+          terminate_after_store = true;
+        }
+      }
+      else if (++glossy_bounce >= kernel_data.integrator.max_glossy_bounce) {
+        terminate_after_store = true;
+      }
+    }
+    else if (++transmission_bounce >= kernel_data.integrator.max_transmission_bounce) {
+      terminate_after_store = true;
+    }
+
+    /* Russian roulette on the relative throughput, after the minimum number of bounces. */
+    if (bounce > kernel_data.integrator.min_bounce) {
+      const float continuation = fminf(reduce_max(fabs(throughput)), 1.0f);
+      if (continuation <= 0.0f) {
+        break;
+      }
+      if (continuation < 1.0f) {
+        const float rand_terminate = photon_rng_1D(
+            emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_TERMINATE));
+        if (rand_terminate >= continuation) {
+          break;
+        }
+        throughput /= continuation;
+        throughput_kept /= continuation;
+      }
+    }
+
+    const float3 D = normalize(wo);
+    ray.P = integrate_surface_ray_offset(kg, &sd, sd.P, D);
+    ray.D = D;
+    ray.tmin = 0.0f;
+    ray.tmax = FLT_MAX;
+    ray.self.object = sd.object;
+    ray.self.prim = sd.prim;
+  }
+
+  return num_stored;
+}
+
+CCL_NAMESPACE_END

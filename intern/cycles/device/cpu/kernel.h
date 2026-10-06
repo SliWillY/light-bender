@@ -12,6 +12,8 @@ CCL_NAMESPACE_BEGIN
 struct ThreadKernelGlobalsCPU;
 struct KernelFilmConvert;
 struct IntegratorStateCPU;
+struct KernelPhoton;
+struct KernelPhotonEmit;
 struct TileInfo;
 
 class CPUKernels {
@@ -31,6 +33,15 @@ class CPUKernels {
   IntegratorInitFunction integrator_init_from_camera;
   IntegratorInitFunction integrator_init_from_bake;
   IntegratorShadeFunction integrator_megakernel;
+
+  /* Caustic photon pass. */
+  using IntegratorPhotonTraceFunction = CPUKernelFunction<int (*)(const ThreadKernelGlobalsCPU *kg,
+                                                                  IntegratorStateCPU *state,
+                                                                  const KernelPhotonEmit *emit,
+                                                                  uint photon_index,
+                                                                  KernelPhoton *photons,
+                                                                  int max_photons)>;
+  IntegratorPhotonTraceFunction integrator_photon_trace;
 
   /* Shader evaluation. */
 
