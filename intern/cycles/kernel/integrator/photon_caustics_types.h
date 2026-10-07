@@ -38,8 +38,8 @@ struct KernelPhotonMap {
   uint num_photons = 0;
   /* Number of slots minus one, the number of slots being a power of two. */
   uint table_mask = 0;
-  /* One over the cell size. The cell size is twice the gather radius, so a gather visits at most
-   * two cells per axis. */
+  /* One over the cell size. The cell size is twice the gather radius, so a gather visits two
+   * cells per axis (photon_grid_gather_corner()). */
   float cell_size_inv = 0.0f;
   float radius_sq = 0.0f;
   /* 1 / (pi r^2): the disk kernel normalization. */
@@ -61,11 +61,35 @@ struct KernelPhotonEmit {
   float inv_num_paths = 0.0f;
 };
 
+/* Cell coordinates are clamped to +-2^30, so far away positions or tiny radii can't overflow the
+ * float to int conversion (or the +1 of a gather). Far away cells then share the boundary cell,
+ * which only makes it more crowded: the gather still checks the distance of every photon. */
+#define PHOTON_GRID_MAX_CELL 1073741824.0f
+
+ccl_device_inline int photon_grid_coord(const float x)
+{
+  /* fmaxf/fminf also map NaN to the boundary. */
+  return int(fminf(fmaxf(floorf(x), -PHOTON_GRID_MAX_CELL), PHOTON_GRID_MAX_CELL));
+}
+
+/* Cell containing P. */
 ccl_device_inline int3 photon_grid_cell(const float3 P, const float cell_size_inv)
 {
-  return make_int3(int(floorf(P.x * cell_size_inv)),
-                   int(floorf(P.y * cell_size_inv)),
-                   int(floorf(P.z * cell_size_inv)));
+  return make_int3(photon_grid_coord(P.x * cell_size_inv),
+                   photon_grid_coord(P.y * cell_size_inv),
+                   photon_grid_coord(P.z * cell_size_inv));
+}
+
+/* Lowest corner of the 2x2x2 block of cells that a gather around P visits. The cell size is twice
+ * the gather radius, so along each axis the disk [P - r, P + r] is [p - 1/2, p + 1/2] in cell
+ * units and covers exactly the cells floor(p - 1/2) and floor(p - 1/2) + 1. Computing the corner
+ * from P * cell_size_inv, the same product as photon_grid_cell(), means rounding can never make a
+ * gather need a third cell. */
+ccl_device_inline int3 photon_grid_gather_corner(const float3 P, const float cell_size_inv)
+{
+  return make_int3(photon_grid_coord(P.x * cell_size_inv - 0.5f),
+                   photon_grid_coord(P.y * cell_size_inv - 0.5f),
+                   photon_grid_coord(P.z * cell_size_inv - 0.5f));
 }
 
 ccl_device_inline uint photon_grid_slot(const int3 cell, const uint table_mask)

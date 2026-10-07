@@ -52,24 +52,22 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   const ccl_global KernelPhotonMap *map)
 {
   Spectrum L = zero_spectrum();
-  const float r = sqrtf(map->radius_sq);
   const float3 P = sd->P;
-  const int3 lo = photon_grid_cell(P - make_float3(r), map->cell_size_inv);
-  const int3 hi = photon_grid_cell(P + make_float3(r), map->cell_size_inv);
+  const int3 lo = photon_grid_gather_corner(P, map->cell_size_inv);
 
-  /* The cell size is twice the radius, so at most 2x2x2 cells. Different cells can share a slot;
+  /* The cell size is twice the radius, so exactly 2x2x2 cells. Different cells can share a slot;
    * visit each slot once so no photon is counted twice. */
   uint slots[8];
   int num_slots = 0;
-  for (int z = lo.z; z <= hi.z; z++) {
-    for (int y = lo.y; y <= hi.y; y++) {
-      for (int x = lo.x; x <= hi.x; x++) {
+  for (int z = lo.z; z <= lo.z + 1; z++) {
+    for (int y = lo.y; y <= lo.y + 1; y++) {
+      for (int x = lo.x; x <= lo.x + 1; x++) {
         const uint slot = photon_grid_slot(make_int3(x, y, z), map->table_mask);
         bool seen = false;
         for (int i = 0; i < num_slots; i++) {
           seen |= (slots[i] == slot);
         }
-        if (!seen && num_slots < 8) {
+        if (!seen) {
           slots[num_slots++] = slot;
         }
       }
