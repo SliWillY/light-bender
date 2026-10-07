@@ -118,6 +118,7 @@ void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius
   kernel_map_.num_photons = uint(num);
   kernel_map_.radius_sq = radius * radius;
   kernel_map_.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
+  kernel_map_.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
 }
 
 CCL_NAMESPACE_END

@@ -55,6 +55,17 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
   const float3 P = sd->P;
   const int3 lo = photon_grid_gather_corner(P, map->cell_size_inv);
 
+  /* The kernel is a disk on the receiver's surface, not a ball: a photon may lie off the tangent
+   * plane by the kernel's half thickness plus what the surface's curvature explains. On a sphere
+   * of radius R, a photon at distance d is d^2 / 2R off the plane and its normal is tilted by
+   * about d / R, so |d| * |N_photon - Ng| (about d^2 / R) covers it, also on faceted meshes. A
+   * photon on the other side of a closed thin shell has a parallel normal and is rejected once the
+   * shell is thicker than the half thickness; a curved shell must also be thicker than its sag
+   * r^2 / 2R. The ball's 1 / (pi r^2) normalization stays: a ball cuts exactly that area from a
+   * sphere. A few float steps of |P| are added to the half thickness, so that far from the origin
+   * the kernel gets thicker instead of losing photons on the receiver itself. */
+  const float half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(P));
+
   /* The cell size is twice the radius, so exactly 2x2x2 cells. Different cells can share a slot;
    * visit each slot once so no photon is counted twice. */
   uint slots[8];
@@ -80,13 +91,22 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     for (uint k = begin; k < end; k++) {
       const ccl_global KernelPhoton &photon = map->photons[k];
       const float3 d = float3(photon.P) - P;
-      if (dot(d, d) > map->radius_sq) {
+      const float dist_sq = dot(d, d);
+      if (dist_sq > map->radius_sq) {
         continue;
       }
       /* Same surface. Photons that arrived from either side are kept: the receiver's BSDF decides
        * what reaches the camera side, so a translucent closure picks up light arriving from
        * behind, while a diffuse one evaluates to zero for it. */
-      if (fabsf(dot(float3(photon.N), sd->Ng)) < 0.9f) {
+      const float3 photon_N = float3(photon.N);
+      const float cos_n = dot(photon_N, sd->Ng);
+      if (fabsf(cos_n) < 0.9f) {
+        continue;
+      }
+      const float3 photon_N_aligned = (cos_n < 0.0f) ? -photon_N : photon_N;
+      const float max_plane_distance = half_thickness +
+                                       sqrtf(dist_sq * len_squared(photon_N_aligned - sd->Ng));
+      if (fabsf(dot(d, sd->Ng)) > max_plane_distance) {
         continue;
       }
 
