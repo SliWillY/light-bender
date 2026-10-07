@@ -8,10 +8,22 @@
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
  * path, a photon switches to one sampled wavelength the first time it meets dispersive glass.
  *
- * Each photon carries two throughputs: through all closures, and through only the closures that
- * the caustics cut keeps. A photon stores the difference: the light that a camera path with the
- * cut can no longer reach. That makes the split between path tracer and photons exact, also for
- * materials that mix diffuse and glossy closures.
+ * Each vertex is shaded twice, as a camera path arriving there by a diffuse ray would shade it:
+ * without the caustics cut (full) and with it (kept). The cut does more than drop closures: under
+ * it Principled no longer attenuates its base by the specular layer and the coat, and smooth thin
+ * glass disappears instead of becoming transparent. A photon samples directions from the full
+ * closures and carries two throughputs, through the full and through the kept closures, and stores
+ * the difference: the light that camera paths with the cut can no longer reach. It can be negative
+ * (e.g. the brighter base under the cut). That makes the split between path tracer and photons
+ * exact for every shader that doesn't depend on the ray type.
+ *
+ * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
+ * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray =
+ * 0 and the kept one sees 1. Shaders that depend on it are approximate: a window that is Transparent
+ * for diffuse rays and Glass otherwise also gets a glass caustic (about +1.5% in the test scene).
+ * Ray Depth and the other depth outputs read the photon's own bounce counts, not the camera
+ * path's. The ray type is the one of the vertex next to the receiver; deeper vertices are reached
+ * by glossy or transmission rays on the camera side, which again only matters for such shaders.
  *
  * To be the exact reverse of a camera path through the same vertices, the photon weight at a
  * vertex is Cycles' BSDF weight with two corrections: the shading-normal adjoint factor (Veach,
@@ -163,6 +175,50 @@ ccl_device_inline float photon_shading_normal_correction(const ccl_private Shade
   return fabsf(dot(wi, sd->N)) * fabsf(dot(wo, sd->Ng)) / denom;
 }
 
+/* Kept weight for a transparent closure picked from the full closures: the kept closures' total
+ * transparent weight over the probability of picking any transparent closure from the full ones
+ * (surface_shader_bsdf_bssrdf_pick()), so that its expectation is the kept transparent weight.
+ * Thin glass is transparent in the full closures and absent from the kept ones. */
+ccl_device_inline Spectrum photon_kept_transparent_weight(const ccl_private ShaderData *sd,
+                                                          const ccl_private ShaderData *sd_kept)
+{
+  float sum_sample_weight = 0.0f;
+  float sum_transparent = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
+      sum_sample_weight += sc->sample_weight;
+      if (CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
+        sum_transparent += sc->sample_weight;
+      }
+    }
+  }
+  Spectrum kept = zero_spectrum();
+  for (int i = 0; i < sd_kept->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd_kept->closure[i];
+    if (CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
+      kept += sc->weight;
+    }
+  }
+  return (sum_transparent > 0.0f) ? kept * (sum_sample_weight / sum_transparent) : zero_spectrum();
+}
+
+/* Bound the kept weight of a vertex for shaders with a Light Path node. Their kept closures can
+ * include lobes that the full ones sample rarely or never (see the limit at the top), and dividing
+ * such a lobe by the full pdf has no bound. Other shaders are left exact: under the cut their kept
+ * closures are a subset of the full ones, at most re-weighted by the dropped layers. */
+ccl_device_inline Spectrum photon_bound_kept_weight(const ccl_private ShaderData *sd,
+                                                    const Spectrum weight,
+                                                    const Spectrum weight_kept)
+{
+  if (!(sd->shader_flag & SD_HAS_LIGHT_PATH_NODE)) {
+    return weight_kept;
+  }
+  const float kept_max = reduce_max(fabs(weight_kept));
+  const float bound = fmaxf(reduce_max(fabs(weight)), 1.0f);
+  return (kept_max > bound) ? weight_kept * (bound / kept_max) : weight_kept;
+}
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. `state` is scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
@@ -269,10 +325,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
     INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
 
-    /* No diffuse visibility: photons must see every closure, the caustics cut is for camera
-     * paths only. */
+    /* Shade as a camera path arriving by a diffuse reflection: the full closures without the
+     * diffuse visibility bit, so the cut doesn't apply, and the kept closures with it, which
+     * applies the cut since the kernel's caustics switches are off with photons. */
+    const uint32_t path_flag = PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR;
+    ShaderData sd_kept = sd;
     surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
-        kg, state, &sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_FLAG_NONE);
+        kg, state, &sd, nullptr, PATH_RAY_VISIBILITY_NONE, path_flag);
+    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
+        kg, state, &sd_kept, nullptr, PATH_RAY_VISIBILITY_DIFFUSE, path_flag);
 
 #ifdef __SPECTRAL__
     if ((sd.runtime_flag & SR_BSDF_HAS_DISPERSION) && !spectral) {
@@ -338,7 +399,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       /* Straight through, like camera paths: not a bounce. */
       const Spectrum weight = bsdf_eval_sum(&sample_eval) / pdf;
       throughput *= weight;
-      throughput_kept *= weight;
+      throughput_kept *= photon_bound_kept_weight(
+          &sd, weight, photon_kept_transparent_weight(&sd, &sd_kept));
       if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
         break;
       }
@@ -348,28 +410,30 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       continue;
     }
 
-    /* Weight through all closures (Cycles' one-sample MIS), and through the kept ones only. */
+    /* Weight through the full closures (Cycles' one-sample MIS), and through the kept closures for
+     * the same direction and pdf, which accumulate like _surface_shader_bsdf_eval_mis(). */
     Spectrum eval_kept = zero_spectrum();
-    for (int i = 0; i < sd.num_closure; i++) {
-      const ccl_private ShaderClosure *sc_i = &sd.closure[i];
-      if (!CLOSURE_IS_BSDF(sc_i->type) || photon_closure_is_caustic(sc_i->type)) {
+    for (int i = 0; i < sd_kept.num_closure; i++) {
+      const ccl_private ShaderClosure *sc_i = &sd_kept.closure[i];
+      if (!CLOSURE_IS_BSDF(sc_i->type)) {
         continue;
       }
       float pdf_i = 0.0f;
-      const Spectrum eval_i = bsdf_eval(kg, &sd, sc_i, wo, &pdf_i);
+      const Spectrum eval_i = bsdf_eval(kg, &sd_kept, sc_i, wo, &pdf_i);
       if (pdf_i != 0.0f) {
         eval_kept += eval_i * sc_i->weight;
       }
     }
 
-    float correction = photon_shading_normal_correction(&sd, sd.wi, wo);
+    const float correction = photon_shading_normal_correction(&sd, sd.wi, wo);
     Spectrum weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
     if ((label & LABEL_TRANSMIT) && !(label & LABEL_DIFFUSE) && eta != 1.0f) {
-      /* Only the refracting closure changes the measure; the kept closures are not refractive. */
+      /* Only the refracting closure changes the measure. The cut removes every refracting closure
+       * for diffuse rays, so the kept closures are not refractive. */
       weight /= sqr(eta);
     }
     throughput *= weight;
-    throughput_kept *= eval_kept * (correction / pdf);
+    throughput_kept *= photon_bound_kept_weight(&sd, weight, eval_kept * (correction / pdf));
 
     /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
      * next surface, but does not scatter again. */
@@ -391,9 +455,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       terminate_after_store = true;
     }
 
-    /* Russian roulette on the relative throughput, after the minimum number of bounces. */
+    /* Russian roulette on the relative throughputs, after the minimum number of bounces. The kept
+     * one can be the larger (e.g. Principled's base under the cut), so both count. */
     if (bounce > kernel_data.integrator.min_bounce) {
-      const float continuation = fminf(reduce_max(fabs(throughput)), 1.0f);
+      const float continuation = fminf(
+          fmaxf(reduce_max(fabs(throughput)), reduce_max(fabs(throughput_kept))), 1.0f);
       if (continuation <= 0.0f) {
         break;
       }

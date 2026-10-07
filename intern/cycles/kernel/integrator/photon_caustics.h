@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-/* Caustic photon pass: closure classification and the gather on camera paths.
+/* Caustic photon pass: diffuse closures and the gather on camera paths.
  *
  * With the photon pass enabled, camera paths run with the Reflective and Refractive Caustics
  * switches off: a glossy or transmission closure is dropped when the ray arriving at it was
@@ -27,13 +27,6 @@ CCL_NAMESPACE_BEGIN
 ccl_device_inline bool photon_closure_is_diffuse(const ClosureType type)
 {
   return CLOSURE_IS_BSDF_DIFFUSE(type) || type == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID;
-}
-
-/* Closures that the caustics cut removes in SVM shaders (svm/closure.h): every microfacet closure
- * (glossy, metallic, refraction, glass, thin glass, coat, specular) and the glossy toon. */
-ccl_device_inline bool photon_closure_is_caustic(const ClosureType type)
-{
-  return CLOSURE_IS_BSDF_MICROFACET(type) || type == CLOSURE_BSDF_GLOSSY_TOON_ID;
 }
 
 /* Whether the closure's sampler can return direction wo. The diffuse samplers reject directions on
