@@ -36,6 +36,23 @@ ccl_device_inline bool photon_closure_is_caustic(const ClosureType type)
   return CLOSURE_IS_BSDF_MICROFACET(type) || type == CLOSURE_BSDF_GLOSSY_TOON_ID;
 }
 
+/* Whether the closure's sampler can return direction wo. The diffuse samplers reject directions on
+ * the wrong side of the geometric normal (bsdf_diffuse.h and the others): below it for reflection,
+ * above it for translucency. bsdf_eval() doesn't test this, so with smooth shading it accepts
+ * directions that a camera path can't sample from the closure. */
+ccl_device_inline bool photon_closure_can_sample(const ccl_private ShaderData *sd,
+                                                 const ccl_private ShaderClosure *sc,
+                                                 const float3 wo)
+{
+  /* bsdf_sample() uses the closure's normal for curves. */
+  const float3 Ng = (sd->type & PRIMITIVE_CURVE) ? sc->N : sd->Ng;
+  const float cos_NgO = dot(Ng, wo);
+  if (sc->type == CLOSURE_BSDF_TRANSLUCENT_ID || sc->type == CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID) {
+    return cos_NgO < 0.0f;
+  }
+  return cos_NgO > 0.0f;
+}
+
 ccl_device_inline bool photon_shader_has_diffuse(const ccl_private ShaderData *sd)
 {
   for (int i = 0; i < sd->num_closure; i++) {
@@ -118,7 +135,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
 
       /* Cycles' one-sample MIS over closures: the camera path would have sampled this direction
        * from a diffuse closure with probability pdf_diffuse / pdf_all, and weighted it by the sum
-       * of all closures. */
+       * of all closures. A closure whose sampler rejects the direction contributes nothing to
+       * pdf_diffuse, but still to eval_all and pdf_all, as in surface_shader_bsdf_sample_closure()
+       * where a rejected sample ends the path and the MIS sums include every closure. */
       Spectrum eval_all = zero_spectrum();
       float pdf_all = 0.0f;
       float pdf_diffuse = 0.0f;
@@ -134,7 +153,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
         }
         eval_all += eval * sc->weight;
         pdf_all += pdf * sc->sample_weight;
-        if (photon_closure_is_diffuse(sc->type)) {
+        if (photon_closure_is_diffuse(sc->type) && photon_closure_can_sample(sd, sc, wo)) {
           pdf_diffuse += pdf * sc->sample_weight;
         }
       }
