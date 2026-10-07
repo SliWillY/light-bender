@@ -54,6 +54,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
 
 KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
                                                  const int sample,
+                                                 const uint scene_seed,
                                                  const int num_paths) const
 {
   KernelPhotonEmit emit;
@@ -61,7 +62,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.light_cdf = light_cdf_.data();
   emit.num_lights = int(light_ids_.size());
   emit.pass = uint(pass);
-  emit.seed = hash_uint2(uint(sample), 0x7a3c9e51);
+  emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;
   return emit;
 }

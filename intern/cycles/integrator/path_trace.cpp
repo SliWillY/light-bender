@@ -548,7 +548,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     const int pass = sample - sample_offset + 1;
 
     const double photon_start_time = time_dt();
-    const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(pass, sample, num_paths);
+    const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
+        pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
     photon_caustics_buffer_.clear();
     if (emit.num_lights > 0) {
       path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);

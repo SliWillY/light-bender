@@ -36,8 +36,10 @@ class PhotonCausticsPass {
   /* Choose the emitting lights and their probabilities from the scene's lights. */
   void update_lights(const DeviceScene *device_scene);
 
-  /* Emission parameters of pass `pass` (starting at 1); `sample` seeds the random numbers. */
-  KernelPhotonEmit emit_params(int pass, int sample, int num_paths) const;
+  /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
+   * sample index and the scene's seed (KernelIntegrator::seed), so a different seed or animated
+   * seed gives independent photon maps. */
+  KernelPhotonEmit emit_params(int pass, int sample, uint scene_seed, int num_paths) const;
 
   /* Radius of pass `pass`. */
   static float pass_radius(const PhotonCausticsParams &params, int pass);
