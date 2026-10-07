@@ -302,6 +302,24 @@ ccl_device_inline bool photon_kept_has_other_closures(const uint64_t full_types,
   return (kept_types & ~full_types) != 0;
 }
 
+/* Whether shading sd with the cut can give other closures than sd has without it. The cut drops
+ * glossy, transmission and coat closures (smooth thin glass shows up as Transparent without it),
+ * and only then re-weights what Principled layers under them. A Light Path node can change the
+ * closures in any way. Without either, the kept closures are the full ones and need no shading. */
+ccl_device_inline bool photon_cut_can_change(const ccl_private ShaderData *sd)
+{
+  if (sd->shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+    return true;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ClosureType type = sd->closure[i].type;
+    if (CLOSURE_IS_BSDF(type) && !photon_closure_is_diffuse(type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. `state` is scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
@@ -504,12 +522,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         weight /= sqr(eta);
       }
       /* The cut removes every singular closure for diffuse rays, so nothing is kept, unless the
-       * ray type swaps closures. */
-      const uint64_t full_types = photon_closure_types(&sd);
-      photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
-      weight_kept = photon_kept_has_other_closures(full_types, photon_closure_types(&sd)) ?
-                        weight :
-                        zero_spectrum();
+       * ray type swaps closures, which takes a Light Path node. */
+      weight_kept = zero_spectrum();
+      if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+        const uint64_t full_types = photon_closure_types(&sd);
+        photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
+        if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
+          weight_kept = weight;
+        }
+      }
     }
     else {
       /* Shade the vertex again as a camera path arriving from the sampled direction does, and
@@ -536,6 +557,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * rays are never cut, so camera paths still reach the light through transparency that
          * the cut removes (smooth thin glass) by light sampling, and only their BSDF-sampled
          * share is lost. Storing the whole of it would count the light sampling share twice. */
+        weight_kept = weight;
+      }
+      else if (!photon_cut_can_change(&sd)) {
         weight_kept = weight;
       }
       else {
