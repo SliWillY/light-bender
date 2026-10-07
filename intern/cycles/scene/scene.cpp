@@ -610,9 +610,13 @@ void Scene::update_kernel_features()
     }
   }
 
+  /* The caustic photon pass and MNEE both render refractive caustics, so MNEE is off while the
+   * photon pass is active (CPU only), or those caustics would be counted twice. */
+  const bool use_photon_caustics = integrator->get_photon_caustics_params(device).use;
+
   dscene.data.integrator.use_caustics = false;
   if (device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
-      has_caustics_light)
+      has_caustics_light && !use_photon_caustics)
   {
     dscene.data.integrator.use_caustics = true;
     kernel_features |= KERNEL_FEATURE_MNEE;
