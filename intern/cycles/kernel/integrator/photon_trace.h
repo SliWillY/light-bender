@@ -278,15 +278,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     /* Store the part of the flux that camera paths with the cut cannot reach. No clamping: after
      * the dispersion switch the throughput can have negative channels (spectral colors lie
-     * outside the RGB gamut), and those must average out exactly as they do on camera paths. */
+     * outside the RGB gamut), and those must average out exactly as they do on camera paths.
+     * Non-finite photons are not stored: one would make every gather that finds it non-finite. */
     if (num_stored < max_photons && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
-      if (!is_zero(caustic)) {
+      const float3 caustic_rgb = spectrum_to_rgb(caustic);
+      if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P)) {
         ccl_private KernelPhoton &photon = photons[num_stored++];
         photon.P = sd.P;
         photon.N = sd.Ng;
         photon.wi = sd.wi;
-        photon.power = spectrum_to_rgb(caustic);
+        photon.power = caustic_rgb;
       }
     }
 
