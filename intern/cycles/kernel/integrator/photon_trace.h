@@ -19,11 +19,12 @@
  *
  * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
  * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray =
- * 0 and the kept one sees 1. Shaders that depend on it are approximate: a window that is Transparent
- * for diffuse rays and Glass otherwise also gets a glass caustic (about +1.5% in the test scene).
- * Ray Depth and the other depth outputs read the photon's own bounce counts, not the camera
- * path's. The ray type is the one of the vertex next to the receiver; deeper vertices are reached
- * by glossy or transmission rays on the camera side, which again only matters for such shaders.
+ * 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
+ * that is Transparent for diffuse rays and Glass otherwise), kept follows full at that vertex: a
+ * camera's diffuse ray sees those closures with or without the cut, so the vertex adds no caustic.
+ * Other uses of the ray type stay approximate: shaders that only re-weight closures by it, and the
+ * other Light Path outputs (on the camera side, vertices beyond the first are reached by glossy or
+ * transmission rays; the depth outputs read the photon's own bounce counts).
  *
  * Limit: shadow rays are never cut, so camera paths reach the light through smooth thin glass
  * (transparent for non-camera rays) by light sampling. Before its first scattering bounce a photon
@@ -213,20 +214,30 @@ ccl_device_inline Spectrum photon_kept_transparent_weight(const ccl_private Shad
   return (sum_transparent > 0.0f) ? kept * (sum_sample_weight / sum_transparent) : zero_spectrum();
 }
 
-/* Bound the kept weight of a vertex for shaders with a Light Path node. Their kept closures can
- * include lobes that the full ones sample rarely or never (see the limit at the top), and dividing
- * such a lobe by the full pdf has no bound. Other shaders are left exact: under the cut their kept
- * closures are a subset of the full ones, at most re-weighted by the dropped layers. */
-ccl_device_inline Spectrum photon_bound_kept_weight(const ccl_private ShaderData *sd,
-                                                    const Spectrum weight,
-                                                    const Spectrum weight_kept)
+static_assert(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID < 64, "closure types must fit in 64 bits");
+
+/* The BSDF and BSSRDF closure types present in sd, one bit per type. */
+ccl_device_inline uint64_t photon_closure_types(const ccl_private ShaderData *sd)
 {
-  if (!(sd->shader_flag & SD_HAS_LIGHT_PATH_NODE)) {
-    return weight_kept;
+  uint64_t types = 0;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ClosureType type = sd->closure[i].type;
+    if (CLOSURE_IS_BSDF_OR_BSSRDF(type)) {
+      types |= uint64_t(1) << type;
+    }
   }
-  const float kept_max = reduce_max(fabs(weight_kept));
-  const float bound = fmaxf(reduce_max(fabs(weight)), 1.0f);
-  return (kept_max > bound) ? weight_kept * (bound / kept_max) : weight_kept;
+  return types;
+}
+
+/* Whether the kept closures include a type that the full ones don't have. The cut only drops and
+ * re-weights closures, so this is a shader that depends on the ray type (see the limit at the top),
+ * e.g. Transparent for diffuse rays and Glass otherwise. A camera's diffuse ray then sees the kept
+ * closures with or without the cut, so the vertex leaves no light to the photons: kept follows
+ * full there. Dividing the kept lobes by the full pdf would have no bound either. */
+ccl_device_inline bool photon_kept_has_other_closures(const uint64_t full_types,
+                                                      const uint64_t kept_types)
+{
+  return (kept_types & ~full_types) != 0;
 }
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
@@ -347,6 +358,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
         kg, state, &sd_kept, nullptr, PATH_RAY_VISIBILITY_DIFFUSE, path_flag);
 
+    const bool kept_follows_full = photon_kept_has_other_closures(photon_closure_types(&sd),
+                                                                  photon_closure_types(&sd_kept));
+
 #ifdef __SPECTRAL__
     if ((sd.runtime_flag & SR_BSDF_HAS_DISPERSION) && !spectral) {
       /* The photon is now monochromatic. */
@@ -415,9 +429,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * are never cut, so camera paths still reach the light through transparency that the cut
        * removes (smooth thin glass) by light sampling, and only their BSDF-sampled share is lost.
        * Storing the whole of it would count the light sampling share twice. */
-      throughput_kept *= scattered ? photon_bound_kept_weight(
-                                         &sd, weight, photon_kept_transparent_weight(&sd, &sd_kept)) :
-                                     weight;
+      throughput_kept *= (scattered && !kept_follows_full) ?
+                             photon_kept_transparent_weight(&sd, &sd_kept) :
+                             weight;
       if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
         break;
       }
@@ -450,7 +464,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       weight /= sqr(eta);
     }
     throughput *= weight;
-    throughput_kept *= photon_bound_kept_weight(&sd, weight, eval_kept * (correction / pdf));
+    throughput_kept *= kept_follows_full ? weight : eval_kept * (correction / pdf);
     scattered = true;
 
     /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
