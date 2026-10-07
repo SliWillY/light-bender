@@ -177,17 +177,19 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
 }
 
 /* Shading-normal correction that turns the weight of a delta closure, sampled from the photon's
- * side, into its adjoint for light transport (Veach 1997, eq. 5.19). wi points toward the light
- * side, wo is the sampled direction. */
-ccl_device_inline float photon_shading_normal_correction(const ccl_private ShaderData *sd,
+ * side, into its adjoint for light transport (Veach 1997, eq. 5.19), with the closure's own normal
+ * N: a bump or normal map gives each closure its own. wi points toward the light side, wo is the
+ * sampled direction. */
+ccl_device_inline float photon_shading_normal_correction(const float3 N,
+                                                         const float3 Ng,
                                                          const float3 wi,
                                                          const float3 wo)
 {
-  const float denom = fabsf(dot(wi, sd->Ng)) * fabsf(dot(wo, sd->N));
+  const float denom = fabsf(dot(wi, Ng)) * fabsf(dot(wo, N));
   if (denom <= 1e-8f) {
     return 0.0f;
   }
-  return fabsf(dot(wi, sd->N)) * fabsf(dot(wo, sd->Ng)) / denom;
+  return fabsf(dot(wi, N)) * fabsf(dot(wo, Ng)) / denom;
 }
 
 /* Probability that surface_shader_bsdf_bssrdf_pick() picks a transparent closure of sd. */
@@ -493,9 +495,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     Spectrum weight_kept;
     if (label & LABEL_SINGULAR) {
       /* A mirror or smooth refraction: a delta, which evaluation toward wi from the camera side
-       * can't see. The photon's own weight, with the shading-normal correction and, at
-       * refraction, 1 / eta^2. */
-      const float correction = photon_shading_normal_correction(&sd, wi, D);
+       * can't see. The photon's own weight, all of it the picked closure's (the others' MIS share
+       * is about 1e-6), with that closure's shading-normal correction and, if it refracts,
+       * 1 / eta^2. */
+      const float correction = photon_shading_normal_correction(sc->N, sd.Ng, wi, D);
       weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
       if ((label & LABEL_TRANSMIT) && eta != 1.0f) {
         weight /= sqr(eta);
