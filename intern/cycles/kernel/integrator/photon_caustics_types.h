@@ -87,7 +87,8 @@ ccl_device_inline float photon_area_light_area(const ccl_global KernelAreaLight 
 
 ccl_device_inline int photon_grid_coord(const float x)
 {
-  /* fmaxf/fminf also map NaN to the boundary. */
+  /* Positions are finite: photons with a non-finite position are never stored. No NaN handling is
+   * promised here: with fast math (/fp:fast) the compiler may assume there are none. */
   return int(fminf(fmaxf(floorf(x), -PHOTON_GRID_MAX_CELL), PHOTON_GRID_MAX_CELL));
 }
 
@@ -103,7 +104,9 @@ ccl_device_inline int3 photon_grid_cell(const float3 P, const float cell_size_in
  * the gather radius, so along each axis the disk [P - r, P + r] is [p - 1/2, p + 1/2] in cell
  * units and covers exactly the cells floor(p - 1/2) and floor(p - 1/2) + 1. Computing the corner
  * from P * cell_size_inv, the same product as photon_grid_cell(), means rounding can never make a
- * gather need a third cell. */
+ * gather need a third cell, as long as p - 1/2 is exact, i.e. |P| * cell_size_inv < 2^23. Beyond
+ * that (2^24 radii from the origin, 335 km at r = 2 cm) a photon at the edge of the disk can be
+ * missed. */
 ccl_device_inline int3 photon_grid_gather_corner(const float3 P, const float cell_size_inv)
 {
   return make_int3(photon_grid_coord(P.x * cell_size_inv - 0.5f),

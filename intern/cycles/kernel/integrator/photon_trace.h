@@ -231,6 +231,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                           PATH_RAY_VISIBILITY_TRANSMIT;
 
   for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
+    /* A degenerate sample can make the throughput non-finite; such a photon can't store anything
+     * that makes sense any more. */
+    if (!isfinite_safe(throughput) || !isfinite_safe(throughput_kept)) {
+      break;
+    }
+
     Intersection isect ccl_optional_struct_init;
     if (!scene_intersect(kg, &ray, visibility, &isect)) {
       break;
@@ -285,7 +291,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     if (num_stored < max_photons && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
-      if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P)) {
+      if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
+          isfinite_safe(sd.Ng))
+      {
         ccl_private KernelPhoton &photon = photons[num_stored++];
         photon.P = sd.P;
         photon.N = sd.Ng;
