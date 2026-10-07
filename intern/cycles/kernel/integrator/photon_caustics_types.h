@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include "kernel/types.h"
+
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/types.h"
@@ -60,6 +62,15 @@ struct KernelPhotonEmit {
   /* 1 / number of photon paths emitted in this pass. */
   float inv_num_paths = 0.0f;
 };
+
+/* Area of an area light. Its invarea is 1 / area only with Normalize on (and for portals); with
+ * Normalize off it is +-1, so photon emission takes the area from the light's size. */
+ccl_device_inline float photon_area_light_area(const ccl_global KernelAreaLight *light)
+{
+  const float area = light->len_u * light->len_v;
+  /* Negative invarea indicates an ellipse (area_light_is_ellipse()). */
+  return (light->invarea < 0.0f) ? area * M_PI_4_F : area;
+}
 
 /* Cell coordinates are clamped to +-2^30, so far away positions or tiny radii can't overflow the
  * float to int conversion (or the +1 of a gather). Far away cells then share the boundary cell,

@@ -16,24 +16,33 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
   light_ids_.clear();
   light_cdf_.clear();
 
-  /* Area lights only for now. Power estimate: strength times area; the emission shader and the
-   * spread angle are accounted for per photon, so they only affect efficiency. */
+  /* Area lights only for now. Power estimate: the flux of a white emitter with full spread,
+   * strength * |invarea| * area (|invarea| is 1 / area with Normalize on, 1 with it off). The
+   * emission shader and the spread angle are accounted for per photon, so they only affect
+   * efficiency.
+   *
+   * Only the real lights: portals are packed after them in the light array and most of their
+   * kernel data is never written. */
   vector<float> power;
   const KernelLight *lights = device_scene->lights.data();
-  for (size_t i = 0; i < device_scene->lights.size(); i++) {
+  const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
+                                device_scene->lights.size());
+  for (size_t i = 0; i < num_lights; i++) {
     const KernelLight &klight = lights[i];
     if (klight.type != LIGHT_AREA) {
       continue;
     }
     const float invarea = fabsf(klight.area.invarea);
+    const float area = photon_area_light_area(&klight.area);
     const float strength = (fabsf(klight.strength[0]) + fabsf(klight.strength[1]) +
                             fabsf(klight.strength[2])) /
                            3.0f;
-    if (invarea == 0.0f || strength == 0.0f) {
+    const float flux = strength * invarea * area;
+    if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
     }
     light_ids_.push_back(int(i));
-    power.push_back(strength / invarea);
+    power.push_back(flux);
   }
 
   double total = 0.0;

@@ -93,10 +93,12 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
                                        ccl_private Spectrum *power)
 {
   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
-  const float pdf_area = fabsf(klight->area.invarea);
-  if (pdf_area == 0.0f) {
+  /* Uniform on the light's real area: invarea is 1 / area only with Normalize on. */
+  const float area = photon_area_light_area(&klight->area);
+  if (!(area > 0.0f)) {
     return false;
   }
+  const float pdf_area = 1.0f / area;
 
   const float3 half_u = klight->area.axis_u * (0.5f * klight->area.len_u);
   const float3 half_v = klight->area.axis_v * (0.5f * klight->area.len_v);
