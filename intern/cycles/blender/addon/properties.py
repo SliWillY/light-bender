@@ -707,9 +707,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
         "and the photons supply it. CPU only. Only area lights emit photons for now, and Shadow "
         "Caustics are off for all lights while photons render, so point, spot and sun lights "
-        "get no caustics from either. Shaders that swap closures with the Light Path node's "
-        "Is Diffuse Ray are handled; other uses of the Light Path node, OSL raytype() "
-        "and hair give approximate caustics",
+        "get no caustics from either. Light Path node tricks (such as windows that are "
+        "Transparent for diffuse rays), OSL raytype() and hair give approximate caustics",
         default=False,
     )
 

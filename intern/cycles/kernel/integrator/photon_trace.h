@@ -32,7 +32,9 @@
  * 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
  * that is Transparent for diffuse rays and Glass otherwise), kept follows full at that vertex: a
  * camera's diffuse ray sees those closures with or without the cut, so the vertex adds no caustic.
- * Other uses of the ray type stay approximate: shaders that only re-weight closures by it, the
+ * Light that reaches it after an earlier caustic bounce still crosses it with the full closures
+ * where a camera's diffuse ray sees the kept ones (Glass, not Transparent: in the window test the
+ * floor behind the window is about 7% too dark). Other uses of the ray type stay approximate: shaders that only re-weight closures by it, the
  * other Light Path outputs (on the camera side, vertices beyond the first are reached by glossy or
  * transmission rays; the depth outputs read the photon's own bounce counts), and OSL raytype(),
  * which doesn't flag the shader, so its closure swaps are missed at mirrors and smooth refraction.
