@@ -705,8 +705,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. Shadow Caustics are disabled while photons render. "
-        "CPU only, area lights only for now",
+        "and the photons supply it. CPU only. Only area lights emit photons for now, and Shadow "
+        "Caustics are off for all lights while photons render, so point, spot and sun lights "
+        "get no caustics from either",
         default=False,
     )
 

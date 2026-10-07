@@ -698,8 +698,10 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         sub.prop(cscene, "photon_caustics_photons")
         sub.prop(cscene, "photon_caustics_radius")
         if cscene.use_photon_caustics and use_cpu(context):
-            # Photons and MNEE render the same refractive caustics, so MNEE is off with photons.
-            sub.label(text="Shadow Caustics are disabled", icon='INFO')
+            # Photons and MNEE render the same refractive caustics, so MNEE is off with photons,
+            # for all lights. Only area lights emit photons so far.
+            sub.label(text="Shadow Caustics are off for all lights", icon='INFO')
+            sub.label(text="Point, spot and sun lights: no caustics yet", icon='BLANK1')
 
 
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
