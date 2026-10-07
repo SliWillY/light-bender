@@ -83,13 +83,15 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       if (dot(d, d) > map->radius_sq) {
         continue;
       }
-      /* Same surface, same side (sd->Ng faces the camera side). */
-      if (dot(float3(photon.N), sd->Ng) < 0.9f) {
+      /* Same surface. Photons that arrived from either side are kept: the receiver's BSDF decides
+       * what reaches the camera side, so a translucent closure picks up light arriving from
+       * behind, while a diffuse one evaluates to zero for it. */
+      if (fabsf(dot(float3(photon.N), sd->Ng)) < 0.9f) {
         continue;
       }
 
       const float3 wo = float3(photon.wi);
-      const float cos_g = dot(sd->Ng, wo);
+      const float cos_g = fabsf(dot(sd->Ng, wo));
       if (cos_g <= 1e-4f) {
         continue;
       }
