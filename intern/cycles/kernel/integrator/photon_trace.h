@@ -32,9 +32,10 @@
  * 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
  * that is Transparent for diffuse rays and Glass otherwise), kept follows full at that vertex: a
  * camera's diffuse ray sees those closures with or without the cut, so the vertex adds no caustic.
- * Other uses of the ray type stay approximate: shaders that only re-weight closures by it, and the
+ * Other uses of the ray type stay approximate: shaders that only re-weight closures by it, the
  * other Light Path outputs (on the camera side, vertices beyond the first are reached by glossy or
- * transmission rays; the depth outputs read the photon's own bounce counts).
+ * transmission rays; the depth outputs read the photon's own bounce counts), and OSL raytype(),
+ * which doesn't flag the shader, so its closure swaps are missed at mirrors and smooth refraction.
  *
  * Limit: shadow rays are never cut, so camera paths reach the light through smooth thin glass
  * (transparent for non-camera rays) by light sampling. Before its first scattering bounce a photon
@@ -42,7 +43,15 @@
  * through smooth thin glass is lost (within noise in the thin pane test: -0.08%, z -0.9).
  *
  * Limit: deltas use the photon's side of the shading, exact for their Fresnel terms, approximate
- * where a node makes them depend on the side (e.g. a Backfacing mix into a smooth Glass). */
+ * where a node makes them depend on the side (e.g. a Backfacing mix into a smooth Glass).
+ *
+ * Limit: hair closures are never cut, so a camera path continues uncut after a hair bounce, while
+ * photons always apply the cut there: caustics seen via hair are counted twice.
+ *
+ * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
+ * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible).
+ * Photons are also stored on Burley subsurface surfaces (diffuse after a diffuse bounce), which
+ * camera paths don't gather from yet: wasted photons, no bias. */
 
 #pragma once
 
