@@ -8,14 +8,24 @@
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
  * path, a photon switches to one sampled wavelength the first time it meets dispersive glass.
  *
- * Each vertex is shaded twice, as a camera path arriving there by a diffuse ray would shade it:
- * without the caustics cut (full) and with it (kept). The cut does more than drop closures: under
- * it Principled no longer attenuates its base by the specular layer and the coat, and smooth thin
- * glass disappears instead of becoming transparent. A photon samples directions from the full
- * closures and carries two throughputs, through the full and through the kept closures, and stores
- * the difference: the light that camera paths with the cut can no longer reach. It can be negative
- * (e.g. the brighter base under the cut). That makes the split between path tracer and photons
- * exact for every shader that doesn't depend on the ray type.
+ * A photon carries two throughputs, through the closures that a camera path arriving by a diffuse
+ * ray sees without the caustics cut (full) and with it (kept), and stores the difference: the
+ * light that camera paths with the cut can no longer reach. The cut does more than drop closures:
+ * under it Principled no longer attenuates its base by the specular layer and the coat, and smooth
+ * thin glass disappears instead of becoming transparent, so the difference can be negative.
+ *
+ * A photon samples its next direction from the full closures shaded from its own side. Cycles'
+ * BSDFs are not reciprocal (Principled's layering albedos and coat tint, the multi-GGX energy
+ * scale, Fresnel and Layer Weight nodes, backfacing), so the weights come from the camera's side:
+ * the vertex is shaded again as a camera path arriving from the sampled direction wo sees it, and
+ * its closures are evaluated toward the photon's incoming direction wi, without and with the cut.
+ * Each closure's value includes the cosine to its own normal at wi, so the camera path's
+ * measurement over the photon's pdf is f * |wo.Ng| / (|wi.Ng| pdf) (the shading-normal adjoint,
+ * Veach 1997, eq. 5.19), with no eta^2 at refraction: the camera's own BSDF values are used. That
+ * makes the split between path tracer and photons exact for every shader that doesn't depend on
+ * the ray type. Mirrors and smooth refraction are deltas that evaluation toward wi can't see: they
+ * keep the photon's own weight, with the shading-normal correction and, at refraction, 1 / eta^2
+ * (sampling from the other side changes the solid-angle measure by eta^2).
  *
  * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
  * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray =
@@ -31,15 +41,8 @@
  * therefore stores nothing for such transparency, and the BSDF-sampled MIS share of direct light
  * through smooth thin glass is lost (within noise in the thin pane test: -0.08%, z -0.9).
  *
- * Limit: Cycles' BSDFs are not all reciprocal. Principled computes its layering albedo (specular
- * and coat), coat tint and the multi-GGX energy scale from sd->wi, which for photons is the light
- * side and for camera paths the camera side, so photons don't evaluate the exact adjoint there
- * (the Principled test room renders about 1.1% too bright).
- *
- * To be the exact reverse of a camera path through the same vertices, the photon weight at a
- * vertex is Cycles' BSDF weight with two corrections: the shading-normal adjoint factor (Veach,
- * 1997, eq. 5.19) and, at refraction, 1 / eta^2 (Cycles' camera weights carry no radiance
- * scaling, and sampling from the other side changes the solid-angle measure by eta^2). */
+ * Limit: deltas use the photon's side of the shading, exact for their Fresnel terms, approximate
+ * where a node makes them depend on the side (e.g. a Backfacing mix into a smooth Glass). */
 
 #pragma once
 
@@ -173,8 +176,9 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
   return !is_zero(*power);
 }
 
-/* Shading-normal correction that turns Cycles' BSDF weight into its adjoint for light transport
- * (Veach 1997, eq. 5.19). wi points toward the light side, wo is the sampled direction. */
+/* Shading-normal correction that turns the weight of a delta closure, sampled from the photon's
+ * side, into its adjoint for light transport (Veach 1997, eq. 5.19). wi points toward the light
+ * side, wo is the sampled direction. */
 ccl_device_inline float photon_shading_normal_correction(const ccl_private ShaderData *sd,
                                                          const float3 wi,
                                                          const float3 wo)
@@ -186,12 +190,8 @@ ccl_device_inline float photon_shading_normal_correction(const ccl_private Shade
   return fabsf(dot(wi, sd->N)) * fabsf(dot(wo, sd->Ng)) / denom;
 }
 
-/* Kept weight for a transparent closure picked from the full closures: the kept closures' total
- * transparent weight over the probability of picking any transparent closure from the full ones
- * (surface_shader_bsdf_bssrdf_pick()), so that its expectation is the kept transparent weight.
- * Thin glass is transparent in the full closures and absent from the kept ones. */
-ccl_device_inline Spectrum photon_kept_transparent_weight(const ccl_private ShaderData *sd,
-                                                          const ccl_private ShaderData *sd_kept)
+/* Probability that surface_shader_bsdf_bssrdf_pick() picks a transparent closure of sd. */
+ccl_device_inline float photon_transparent_pick_pdf(const ccl_private ShaderData *sd)
 {
   float sum_sample_weight = 0.0f;
   float sum_transparent = 0.0f;
@@ -204,14 +204,74 @@ ccl_device_inline Spectrum photon_kept_transparent_weight(const ccl_private Shad
       }
     }
   }
-  Spectrum kept = zero_spectrum();
-  for (int i = 0; i < sd_kept->num_closure; i++) {
-    const ccl_private ShaderClosure *sc = &sd_kept->closure[i];
-    if (CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
-      kept += sc->weight;
+  return (sum_sample_weight > 0.0f) ? sum_transparent / sum_sample_weight : 0.0f;
+}
+
+/* Set up and shade the photon's vertex as a path arriving along `ray` sees it, with the photon's
+ * wavelength and as reached by a diffuse reflection. */
+ccl_device_inline void photon_shade(KernelGlobals kg,
+                                    IntegratorState state,
+                                    ccl_private ShaderData *sd,
+                                    const ccl_private Ray *ray,
+                                    const ccl_private Intersection *isect,
+                                    const float rand_wavelength,
+                                    const PathRayVisibility visibility)
+{
+  shader_setup_from_ray(kg, sd, ray, isect);
+#ifdef __SPECTRAL__
+  if (sd->shader_flag & SD_REQUIRES_WAVELENGTH) {
+    /* Same wavelength for the whole path, like camera paths. */
+    sd->rand_wavelength = rand_wavelength;
+  }
+#endif
+  surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
+      kg, state, sd, nullptr, visibility, PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR);
+#ifndef __SPECTRAL__
+  (void)rand_wavelength;
+#endif
+}
+
+/* The ray along which a camera path arrives at P from direction wo. Shader setup from it is the
+ * camera path's: for triangles only the incoming direction and the side the normals face change. */
+ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
+                                             const ccl_private Intersection *isect,
+                                             const float3 P,
+                                             const float3 wo)
+{
+  Ray camera_ray = *ray;
+  camera_ray.P = P + wo * isect->t;
+  camera_ray.D = -wo;
+  return camera_ray;
+}
+
+/* What a camera path arriving at sd (shaded from its side) takes toward the light side wi. For a
+ * transparent sample, the sum of the transparent closures: their delta goes straight through. For
+ * other samples, the BSDF closures evaluated toward wi, each with the cosine to its own normal, as
+ * _surface_shader_bsdf_eval_mis() accumulates them. Singular closures evaluate to zero here. */
+ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
+                                                   ccl_private ShaderData *sd,
+                                                   const float3 wi,
+                                                   const bool transparent)
+{
+  Spectrum eval = zero_spectrum();
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (transparent) {
+      if (CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
+        eval += sc->weight;
+      }
+      continue;
+    }
+    if (!CLOSURE_IS_BSDF(sc->type)) {
+      continue;
+    }
+    float pdf = 0.0f;
+    const Spectrum eval_i = bsdf_eval(kg, sd, sc, wi, &pdf);
+    if (pdf != 0.0f) {
+      eval += eval_i * sc->weight;
     }
   }
-  return (sum_transparent > 0.0f) ? kept * (sum_sample_weight / sum_transparent) : zero_spectrum();
+  return eval;
 }
 
 static_assert(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID < 64, "closure types must fit in 64 bits");
@@ -348,18 +408,16 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
     INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
 
-    /* Shade as a camera path arriving by a diffuse reflection: the full closures without the
-     * diffuse visibility bit, so the cut doesn't apply, and the kept closures with it, which
-     * applies the cut since the kernel's caustics switches are off with photons. */
-    const uint32_t path_flag = PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR;
-    ShaderData sd_kept = sd;
-    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
-        kg, state, &sd, nullptr, PATH_RAY_VISIBILITY_NONE, path_flag);
-    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
-        kg, state, &sd_kept, nullptr, PATH_RAY_VISIBILITY_DIFFUSE, path_flag);
-
-    const bool kept_follows_full = photon_kept_has_other_closures(photon_closure_types(&sd),
-                                                                  photon_closure_types(&sd_kept));
+    /* Shade from the photon's side, as a camera path arriving by a diffuse reflection would without
+     * the cut: the diffuse visibility bit is left out, since it is what applies the cut (the
+     * kernel's caustics switches are off with photons). */
+    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(kg,
+                                                          state,
+                                                          &sd,
+                                                          nullptr,
+                                                          PATH_RAY_VISIBILITY_NONE,
+                                                          PATH_RAY_REFLECT |
+                                                              PATH_RAY_DIFFUSE_ANCESTOR);
 
 #ifdef __SPECTRAL__
     if ((sd.runtime_flag & SR_BSDF_HAS_DISPERSION) && !spectral) {
@@ -393,7 +451,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       break;
     }
 
-    /* Sample the next direction with Cycles' closure sampling. */
+    /* Sample the next direction with Cycles' closure sampling, from the photon's side. */
     float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
     const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
     if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_RAY_PORTAL(sc->type)) {
@@ -421,50 +479,85 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       break;
     }
 
-    if (label & LABEL_TRANSPARENT) {
+    /* The vertex as the photon sees it; sd is shaded again below. */
+    const float3 wi = sd.wi;
+    const float3 P = sd.P;
+    const int object = sd.object;
+    const int prim = sd.prim;
+    const bool transparent = (label & LABEL_TRANSPARENT);
+    const float3 D = normalize(wo);
+    const float3 next_P = transparent ? P : integrate_surface_ray_offset(kg, &sd, P, D);
+
+    /* The vertex's factors for the full and the kept throughput. */
+    Spectrum weight;
+    Spectrum weight_kept;
+    if (label & LABEL_SINGULAR) {
+      /* A mirror or smooth refraction: a delta, which evaluation toward wi from the camera side
+       * can't see. The photon's own weight, with the shading-normal correction and, at
+       * refraction, 1 / eta^2. */
+      const float correction = photon_shading_normal_correction(&sd, wi, D);
+      weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
+      if ((label & LABEL_TRANSMIT) && eta != 1.0f) {
+        weight /= sqr(eta);
+      }
+      /* The cut removes every singular closure for diffuse rays, so nothing is kept, unless the
+       * ray type swaps closures. */
+      const uint64_t full_types = photon_closure_types(&sd);
+      photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
+      weight_kept = photon_kept_has_other_closures(full_types, photon_closure_types(&sd)) ?
+                        weight :
+                        zero_spectrum();
+    }
+    else {
+      /* Shade the vertex again as a camera path arriving from the sampled direction does, and
+       * evaluate its closures toward the photon's incoming direction. The camera's measurement
+       * over the photon's pdf: for a transparent closure, one over the probability of picking
+       * one; otherwise |D.Ng| / (|wi.Ng| pdf), since the camera's evaluation already has the
+       * cosine to each closure's own normal at wi. */
+      float factor = 0.0f;
+      if (transparent) {
+        const float pick_pdf = photon_transparent_pick_pdf(&sd);
+        factor = (pick_pdf > 0.0f) ? 1.0f / pick_pdf : 0.0f;
+      }
+      else {
+        const float cos_wi = fabsf(dot(wi, sd.Ng));
+        factor = (cos_wi > 1e-8f) ? fabsf(dot(D, sd.Ng)) / (cos_wi * pdf) : 0.0f;
+      }
+
+      const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
+      photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
+      weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+
+      if (transparent && !scattered) {
+        /* Before the first scattering bounce the kept throughput follows the full one: shadow
+         * rays are never cut, so camera paths still reach the light through transparency that
+         * the cut removes (smooth thin glass) by light sampling, and only their BSDF-sampled
+         * share is lost. Storing the whole of it would count the light sampling share twice. */
+        weight_kept = weight;
+      }
+      else {
+        const uint64_t full_types = photon_closure_types(&sd);
+        photon_shade(
+            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
+        weight_kept = photon_kept_has_other_closures(full_types, photon_closure_types(&sd)) ?
+                          weight :
+                          photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+      }
+    }
+
+    throughput *= weight;
+    throughput_kept *= weight_kept;
+
+    if (transparent) {
       /* Straight through, like camera paths: not a bounce. */
-      const Spectrum weight = bsdf_eval_sum(&sample_eval) / pdf;
-      throughput *= weight;
-      /* Before the first scattering bounce the kept throughput follows the full one: shadow rays
-       * are never cut, so camera paths still reach the light through transparency that the cut
-       * removes (smooth thin glass) by light sampling, and only their BSDF-sampled share is lost.
-       * Storing the whole of it would count the light sampling share twice. */
-      throughput_kept *= (scattered && !kept_follows_full) ?
-                             photon_kept_transparent_weight(&sd, &sd_kept) :
-                             weight;
       if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
         break;
       }
-      ray.P = sd.P;
-      ray.self.object = sd.object;
-      ray.self.prim = sd.prim;
+      ray.P = P;
+      ray.self.object = object;
+      ray.self.prim = prim;
       continue;
     }
-
-    /* Weight through the full closures (Cycles' one-sample MIS), and through the kept closures for
-     * the same direction and pdf, which accumulate like _surface_shader_bsdf_eval_mis(). */
-    Spectrum eval_kept = zero_spectrum();
-    for (int i = 0; i < sd_kept.num_closure; i++) {
-      const ccl_private ShaderClosure *sc_i = &sd_kept.closure[i];
-      if (!CLOSURE_IS_BSDF(sc_i->type)) {
-        continue;
-      }
-      float pdf_i = 0.0f;
-      const Spectrum eval_i = bsdf_eval(kg, &sd_kept, sc_i, wo, &pdf_i);
-      if (pdf_i != 0.0f) {
-        eval_kept += eval_i * sc_i->weight;
-      }
-    }
-
-    const float correction = photon_shading_normal_correction(&sd, sd.wi, wo);
-    Spectrum weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
-    if ((label & LABEL_TRANSMIT) && !(label & LABEL_DIFFUSE) && eta != 1.0f) {
-      /* Only the refracting closure changes the measure. The cut removes every refracting closure
-       * for diffuse rays, so the kept closures are not refractive. */
-      weight /= sqr(eta);
-    }
-    throughput *= weight;
-    throughput_kept *= kept_follows_full ? weight : eval_kept * (correction / pdf);
     scattered = true;
 
     /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
@@ -506,13 +599,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
     }
 
-    const float3 D = normalize(wo);
-    ray.P = integrate_surface_ray_offset(kg, &sd, sd.P, D);
+    ray.P = next_P;
     ray.D = D;
     ray.tmin = 0.0f;
     ray.tmax = FLT_MAX;
-    ray.self.object = sd.object;
-    ray.self.prim = sd.prim;
+    ray.self.object = object;
+    ray.self.prim = prim;
   }
 
   return num_stored;
