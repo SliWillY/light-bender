@@ -25,6 +25,16 @@
  * path's. The ray type is the one of the vertex next to the receiver; deeper vertices are reached
  * by glossy or transmission rays on the camera side, which again only matters for such shaders.
  *
+ * Limit: shadow rays are never cut, so camera paths reach the light through smooth thin glass
+ * (transparent for non-camera rays) by light sampling. Before its first scattering bounce a photon
+ * therefore stores nothing for such transparency, and the BSDF-sampled MIS share of direct light
+ * through smooth thin glass is lost (within noise in the thin pane test: -0.08%, z -0.9).
+ *
+ * Limit: Cycles' BSDFs are not all reciprocal. Principled computes its layering albedo (specular
+ * and coat), coat tint and the multi-GGX energy scale from sd->wi, which for photons is the light
+ * side and for camera paths the camera side, so photons don't evaluate the exact adjoint there
+ * (the Principled test room renders about 1.1% too bright).
+ *
  * To be the exact reverse of a camera path through the same vertices, the photon weight at a
  * vertex is Cycles' BSDF weight with two corrections: the shading-normal adjoint factor (Veach,
  * 1997, eq. 5.19) and, at refraction, 1 / eta^2 (Cycles' camera weights carry no radiance
@@ -282,6 +292,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int transmission_bounce = 0;
   int transparent_bounce = 0;
   bool terminate_after_store = false;
+  /* Whether the photon has scattered off a surface yet (transparent pass-through doesn't count). */
+  bool scattered = false;
 
   const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
                           PATH_RAY_VISIBILITY_TRANSMIT;
@@ -399,8 +411,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       /* Straight through, like camera paths: not a bounce. */
       const Spectrum weight = bsdf_eval_sum(&sample_eval) / pdf;
       throughput *= weight;
-      throughput_kept *= photon_bound_kept_weight(
-          &sd, weight, photon_kept_transparent_weight(&sd, &sd_kept));
+      /* Before the first scattering bounce the kept throughput follows the full one: shadow rays
+       * are never cut, so camera paths still reach the light through transparency that the cut
+       * removes (smooth thin glass) by light sampling, and only their BSDF-sampled share is lost.
+       * Storing the whole of it would count the light sampling share twice. */
+      throughput_kept *= scattered ? photon_bound_kept_weight(
+                                         &sd, weight, photon_kept_transparent_weight(&sd, &sd_kept)) :
+                                     weight;
       if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
         break;
       }
@@ -434,6 +451,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
     throughput *= weight;
     throughput_kept *= photon_bound_kept_weight(&sd, weight, eval_kept * (correction / pdf));
+    scattered = true;
 
     /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
      * next surface, but does not scatter again. */
