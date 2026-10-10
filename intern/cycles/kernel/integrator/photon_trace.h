@@ -331,6 +331,108 @@ ccl_device_inline bool photon_cut_can_change(const ccl_private ShaderData *sd)
   return false;
 }
 
+/* A Light Path node can weight a closure type more for a camera's diffuse ray (the kept shading)
+ * than for other rays (the full one). The photon samples the full closures, so a kept weight far
+ * above the full one makes the kept throughput heavy-tailed: negative blotches in the caustic.
+ * Where a closure type's kept sample weight exceeds the full one by more than this factor, kept
+ * follows full for that type, as for closure types that only the kept shading has. */
+#define PHOTON_LIGHT_PATH_MAX_KEPT_RATIO 4.0f
+
+/* Closure types summed separately; further types share the last entry, which is never capped. */
+#define PHOTON_MAX_CLOSURE_TYPES 8
+
+/* photon_camera_side_eval() per closure type. */
+struct PhotonClosureSums {
+  int num_types;
+  ClosureType type[PHOTON_MAX_CLOSURE_TYPES];
+  /* Sample weights of the BSDF and BSSRDF closures of the type. */
+  float sample_weight[PHOTON_MAX_CLOSURE_TYPES];
+  /* What the closures of the type contribute to photon_camera_side_eval(). */
+  Spectrum eval[PHOTON_MAX_CLOSURE_TYPES];
+};
+
+ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *sums,
+                                                const ClosureType type)
+{
+  for (int i = 0; i < sums->num_types; i++) {
+    if (sums->type[i] == type) {
+      return i;
+    }
+  }
+  if (sums->num_types < PHOTON_MAX_CLOSURE_TYPES) {
+    const int i = sums->num_types++;
+    sums->type[i] = type;
+    sums->sample_weight[i] = 0.0f;
+    sums->eval[i] = zero_spectrum();
+    return i;
+  }
+  /* Out of entries: the last one takes the remaining types, marked as no single type. */
+  sums->type[PHOTON_MAX_CLOSURE_TYPES - 1] = CLOSURE_NONE_ID;
+  return PHOTON_MAX_CLOSURE_TYPES - 1;
+}
+
+ccl_device void photon_camera_side_sums(KernelGlobals kg,
+                                        ccl_private ShaderData *sd,
+                                        const float3 wi,
+                                        const bool transparent,
+                                        ccl_private PhotonClosureSums *sums)
+{
+  sums->num_types = 0;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
+      continue;
+    }
+    const int entry = photon_closure_sums_entry(sums, sc->type);
+    sums->sample_weight[entry] += sc->sample_weight;
+    if (transparent) {
+      if (CLOSURE_IS_BSDF_TRANSPARENT(sc->type)) {
+        sums->eval[entry] += sc->weight;
+      }
+      continue;
+    }
+    if (!CLOSURE_IS_BSDF(sc->type)) {
+      continue;
+    }
+    float pdf = 0.0f;
+    const Spectrum eval_i = bsdf_eval(kg, sd, sc, wi, &pdf);
+    if (pdf != 0.0f) {
+      sums->eval[entry] += eval_i * sc->weight;
+    }
+  }
+}
+
+/* Kept follows full for the closure types whose kept sample weight exceeds the full one by more
+ * than PHOTON_LIGHT_PATH_MAX_KEPT_RATIO. */
+ccl_device_inline void photon_closure_sums_cap(ccl_private PhotonClosureSums *kept,
+                                               const ccl_private PhotonClosureSums *full)
+{
+  for (int k = 0; k < kept->num_types; k++) {
+    if (kept->type[k] == CLOSURE_NONE_ID) {
+      continue;
+    }
+    for (int f = 0; f < full->num_types; f++) {
+      if (full->type[f] != kept->type[k]) {
+        continue;
+      }
+      if (kept->sample_weight[k] > PHOTON_LIGHT_PATH_MAX_KEPT_RATIO * full->sample_weight[f]) {
+        kept->sample_weight[k] = full->sample_weight[f];
+        kept->eval[k] = full->eval[f];
+      }
+      break;
+    }
+  }
+}
+
+ccl_device_inline Spectrum photon_closure_sums_eval(const ccl_private PhotonClosureSums *sums)
+{
+  Spectrum eval = zero_spectrum();
+  for (int i = 0; i < sums->num_types; i++) {
+    eval += sums->eval[i];
+  }
+  return eval;
+}
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. `state` is scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
@@ -561,7 +663,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
       const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
       photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
-      weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+      /* With a Light Path node, sum per closure type so the kept weights can be capped. */
+      const bool per_type = (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
+      PhotonClosureSums full_sums;
+      full_sums.num_types = 0;
+      if (per_type) {
+        photon_camera_side_sums(kg, &sd, wi, transparent, &full_sums);
+        weight = photon_closure_sums_eval(&full_sums) * factor;
+      }
+      else {
+        weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+      }
 
       if (transparent && !scattered) {
         /* Before the first scattering bounce the kept throughput follows the full one: shadow
@@ -577,9 +689,18 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         const uint64_t full_types = photon_closure_types(&sd);
         photon_shade(
             kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
-        weight_kept = photon_kept_has_other_closures(full_types, photon_closure_types(&sd)) ?
-                          weight :
-                          photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+        if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
+          weight_kept = weight;
+        }
+        else if (per_type) {
+          PhotonClosureSums kept_sums;
+          photon_camera_side_sums(kg, &sd, wi, transparent, &kept_sums);
+          photon_closure_sums_cap(&kept_sums, &full_sums);
+          weight_kept = photon_closure_sums_eval(&kept_sums) * factor;
+        }
+        else {
+          weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+        }
       }
     }
 
