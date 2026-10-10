@@ -23,9 +23,11 @@
  * measurement over the photon's pdf is f * |wo.Ng| / (|wi.Ng| pdf) (the shading-normal adjoint,
  * Veach 1997, eq. 5.19), with no eta^2 at refraction: the camera's own BSDF values are used. That
  * makes the split between path tracer and photons exact for every shader that doesn't depend on
- * the ray type. Mirrors and smooth refraction are deltas that evaluation toward wi can't see: they
- * keep the photon's own weight, with the shading-normal correction and, at refraction, 1 / eta^2
- * (sampling from the other side changes the solid-angle measure by eta^2).
+ * the ray type, up to slivers (see the notes) and closure sets that depend on the side a vertex is
+ * seen from (Backfacing ? Translucent : Diffuse): photons sample only their own side's closures.
+ * Mirrors and smooth refraction are deltas that evaluation toward wi can't see: they keep the
+ * photon's own weight, with the shading-normal correction and, at refraction, 1 / eta^2 (sampling
+ * from the other side changes the solid-angle measure by eta^2).
  *
  * A light's ray visibility (Diffuse, Glossy, Transmission off) and Multiple Importance act where
  * camera paths connect to the light, which for photons is their first scattering vertex: there the
@@ -34,27 +36,35 @@
  * only if a BSDF-sampled ray of its type hits the light (photon_light_reached_by_delta()).
  *
  * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
- * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray =
- * 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
+ * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray
+ * = 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
  * that is Transparent for diffuse rays and Glass otherwise), kept follows full at that vertex: a
  * camera's diffuse ray sees those closures with or without the cut, so the vertex adds no caustic.
  * Light that reaches it after an earlier caustic bounce still crosses it with the full closures
  * where a camera's diffuse ray sees the kept ones (Glass, not Transparent: in the window test the
- * floor behind the window is about 7% too dark). Other uses of the ray type stay approximate: shaders that only re-weight closures by it, the
- * other Light Path outputs (on the camera side, vertices beyond the first are reached by glossy or
- * transmission rays; the depth outputs read the photon's own bounce counts), and OSL raytype(),
- * which doesn't flag the shader, so its closure swaps are missed at mirrors and smooth refraction.
+ * floor behind the window is about 7% too dark). Other uses of the ray type stay approximate:
+ * shaders that only re-weight closures by it (kept is capped at 4x full per closure type,
+ * PHOTON_LIGHT_PATH_MAX_KEPT_RATIO), the other Light Path outputs (on the camera side, vertices
+ * beyond the first are reached by glossy or transmission rays; the depth outputs read the photon's
+ * own bounce counts), and OSL raytype(), which doesn't flag the shader, so its closure swaps are
+ * missed at mirrors and smooth refraction.
  *
  * Limit: shadow rays are never cut, so camera paths reach the light through smooth thin glass
  * (transparent for non-camera rays) by light sampling. Before its first scattering bounce a photon
  * therefore stores nothing for such transparency, and the BSDF-sampled MIS share of direct light
  * through smooth thin glass is lost (within noise in the thin pane test: -0.08%, z -0.9).
  *
- * Limit: deltas use the photon's side of the shading, exact for their Fresnel terms, approximate
- * where a node makes them depend on the side (e.g. a Backfacing mix into a smooth Glass).
+ * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
+ * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
+ * Backfacing mix into a smooth Glass), Principled's coat and sheen albedos above a smooth lobe,
+ * and ensure_valid_specular_reflection(), which bends a closure normal per side at grazing angles.
  *
- * Limit: hair closures are never cut, so a camera path continues uncut after a hair bounce, while
- * photons always apply the cut there: caustics seen via hair are counted twice.
+ * Limit: OSL's singular reflection() and refraction() closures are never cut, so caustics through
+ * them are counted twice, by camera paths and by photons.
+ *
+ * Limit: SVM hair closures are never cut, so a camera path continues uncut after a hair bounce,
+ * while photons always apply the cut there: caustics seen via hair are counted twice (OSL hair
+ * closures are cut).
  *
  * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
  * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible).

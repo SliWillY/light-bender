@@ -708,7 +708,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "and the photons supply it. CPU only. Only area lights emit photons for now, and Shadow "
         "Caustics are off for all lights while photons render, so point, spot and sun lights "
         "get no caustics from either. Light Path node tricks (such as windows that are "
-        "Transparent for diffuse rays), OSL raytype() and hair give approximate caustics",
+        "Transparent for diffuse rays), OSL raytype() and hair give approximate caustics, and "
+        "OSL's singular reflection() and refraction() count theirs twice",
         default=False,
     )
 
