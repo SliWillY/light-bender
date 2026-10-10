@@ -184,8 +184,8 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
     return false;
   }
 
-  *power = emission * (light_eval.eval_fac * cos_light /
-                       (pdf_area * pdf_direction * light_pdf) * emit->inv_num_paths);
+  *power = emission * (light_eval.eval_fac * cos_light / (pdf_area * pdf_direction * light_pdf) *
+                       emit->inv_num_paths);
 
   ray->P = P;
   ray->D = D;
@@ -261,7 +261,7 @@ ccl_device_inline void photon_shade(KernelGlobals kg,
 }
 
 /* The ray along which a camera path arrives at P from direction wo. Shader setup from it is the
- * camera path's: for triangles only the incoming direction and the side the normals face change. */
+ * camera path's: for triangles only wi and the side the normals face change. */
 ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
                                              const ccl_private Intersection *isect,
                                              const float3 P,
@@ -319,10 +319,10 @@ ccl_device_inline uint64_t photon_closure_types(const ccl_private ShaderData *sd
 }
 
 /* Whether the kept closures include a type that the full ones don't have. The cut only drops and
- * re-weights closures, so this is a shader that depends on the ray type (see the limit at the top),
- * e.g. Transparent for diffuse rays and Glass otherwise. A camera's diffuse ray then sees the kept
- * closures with or without the cut, so the vertex leaves no light to the photons: kept follows
- * full there. Dividing the kept lobes by the full pdf would have no bound either. */
+ * re-weights closures, so this is a shader that depends on the ray type (see the limit at the
+ * top), e.g. Transparent for diffuse rays and Glass otherwise. A camera's diffuse ray then sees
+ * the kept closures with or without the cut, so the vertex leaves no light to the photons: kept
+ * follows full there. Dividing the kept lobes by the full pdf would have no bound either. */
 ccl_device_inline bool photon_kept_has_other_closures(const uint64_t full_types,
                                                       const uint64_t kept_types)
 {
@@ -396,7 +396,8 @@ ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *s
 }
 
 /* The light ray visibility flags that change what a camera path gets from a light. */
-#define PHOTON_LIGHT_EXCLUDE (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY | SHADER_EXCLUDE_TRANSMIT)
+#define PHOTON_LIGHT_EXCLUDE \
+  (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY | SHADER_EXCLUDE_TRANSMIT)
 
 /* Whether a BSDF-sampled camera ray with this label sees a light with these shader flags: the ray
  * type as path_state_next() sets it, tested as integrate_light_forward() does. */
@@ -511,11 +512,11 @@ struct PhotonLight {
   float3 D;
 };
 
-/* Whether a camera path that samples a delta closure (mirror, smooth refraction) with this label at
- * the photon's first scattering vertex reaches the light. Light sampling can't evaluate a delta, so
- * only the BSDF-sampled ray can: it hits only lights with Multiple Importance on, and only if the
- * light is visible to its ray type. A delta light can't be hit at all: photons still give its
- * caustics, the limit of a small light. */
+/* Whether a camera path that samples a delta closure (mirror, smooth refraction) with this label
+ * at the photon's first scattering vertex reaches the light. Light sampling can't evaluate a
+ * delta, so only the BSDF-sampled ray can: it hits only lights with Multiple Importance on, and
+ * only if the light is visible to its ray type. A delta light can't be hit at all: photons still
+ * give its caustics, the limit of a small light. */
 ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLight *light,
                                                      const int label)
 {
@@ -528,19 +529,18 @@ ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLig
 /* What a camera path at the photon's first scattering vertex sd gets from a light with ray
  * visibility flags along wi, the light being at distance t: photon_closure_sums_eval() for a light
  * without them. Light sampling sees the closures the light doesn't exclude
- * (_surface_shader_exclude()); a BSDF-sampled ray sees all closures, but only when its sample has a
- * ray type the light is visible to, and only for lights with Multiple Importance. The camera path
- * weights the two by multiple importance sampling, with its own BSDF pdf and the light's pdf from
- * this vertex. So the expected value at wi, as a factor on the light, is
- *   (1 - w) * eval_nee + w * eval * pdf_visible / pdf,
- * w being the BSDF hit's MIS weight. */
+ * (_surface_shader_exclude()); a BSDF-sampled ray sees all closures, but only when its sample has
+ * a ray type the light is visible to, and only for lights with Multiple Importance. The camera
+ * path weights the two by multiple importance sampling, with its own BSDF pdf and the light's pdf
+ * from this vertex. So the expected value at wi, as a factor on the light, is (1 - w) * eval_nee +
+ * w * eval * pdf_visible / pdf, w being the BSDF hit's MIS weight. */
 ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
-                                                  IntegratorState state,
-                                                  const ccl_private ShaderData *sd,
-                                                  const ccl_private PhotonClosureSums *sums,
-                                                  const ccl_private PhotonLight *light,
-                                                  const float3 wi,
-                                                  const float t)
+                                                   IntegratorState state,
+                                                   const ccl_private ShaderData *sd,
+                                                   const ccl_private PhotonClosureSums *sums,
+                                                   const ccl_private PhotonLight *light,
+                                                   const float3 wi,
+                                                   const float t)
 {
   Spectrum eval = zero_spectrum();
   Spectrum eval_nee = zero_spectrum();
@@ -581,7 +581,8 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
   isect.prim = light->id;
   isect.object = klight->object_id;
   isect.type = PRIMITIVE_LAMP;
-  const LightEval light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+  const LightEval light_eval = light_eval_from_intersection(
+      kg, &isect, sd->P, wi, sd->N, path_flag);
   const float mis_weight = light_sample_mis_weight_forward_lamp(
       kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
 
@@ -671,7 +672,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int transmission_bounce = 0;
   int transparent_bounce = 0;
   bool terminate_after_store = false;
-  /* Whether the photon has scattered off a surface yet (transparent pass-through doesn't count). */
+  /* Whether the photon has scattered off a surface (transparent pass-through doesn't count). */
   bool scattered = false;
 
   const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
@@ -716,9 +717,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
     INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
 
-    /* Shade from the photon's side, as a camera path arriving by a diffuse reflection would without
-     * the cut: the diffuse visibility bit is left out, since it is what applies the cut (the
-     * kernel's caustics switches are off with photons). */
+    /* Shade from the photon's side, as a camera path arriving by a diffuse reflection would
+     * without the cut: the diffuse visibility bit is left out, since it is what applies the cut
+     * (the kernel's caustics switches are off with photons). */
     surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(kg,
                                                           state,
                                                           &sd,

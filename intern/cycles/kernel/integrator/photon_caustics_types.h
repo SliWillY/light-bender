@@ -52,8 +52,8 @@ struct KernelPhotonMap {
 
 /* Half thickness of the gather kernel as a fraction of its radius. Photons farther than this from
  * the receiver's tangent plane, beyond what the surface's curvature explains, lie on another
- * surface: e.g. the other side of a closed thin shell (Solidify). Shells thinner than this can't be
- * separated: 1.25 mm at the default first radius of 2 cm, and less as the radius shrinks. */
+ * surface: e.g. the other side of a closed thin shell (Solidify). Shells thinner than this can't
+ * be separated: 1.25 mm at the default first radius of 2 cm, and less as the radius shrinks. */
 #define PHOTON_GATHER_HALF_THICKNESS 0.0625f
 
 /* What the photon tracing kernel needs to emit the photons of one pass. */
