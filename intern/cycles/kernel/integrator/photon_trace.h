@@ -27,6 +27,12 @@
  * keep the photon's own weight, with the shading-normal correction and, at refraction, 1 / eta^2
  * (sampling from the other side changes the solid-angle measure by eta^2).
  *
+ * A light's ray visibility (Diffuse, Glossy, Transmission off) and Multiple Importance act where
+ * camera paths connect to the light, which for photons is their first scattering vertex: there the
+ * camera-side weight is what a camera path gets from that light, light sampling and BSDF sampling
+ * weighted as the camera path weights them (photon_closure_sums_light_eval()), and a delta is kept
+ * only if a BSDF-sampled ray of its type hits the light (photon_light_reached_by_delta()).
+ *
  * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
  * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray =
  * 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
@@ -349,6 +355,11 @@ struct PhotonClosureSums {
   float sample_weight[PHOTON_MAX_CLOSURE_TYPES];
   /* What the closures of the type contribute to photon_camera_side_eval(). */
   Spectrum eval[PHOTON_MAX_CLOSURE_TYPES];
+  /* For photon_closure_sums_light_eval(): the part of eval that light sampling sees, the BSDF
+   * pdfs toward wi times the sample weights, and the part of those whose samples see the light. */
+  Spectrum eval_nee[PHOTON_MAX_CLOSURE_TYPES];
+  float pdf[PHOTON_MAX_CLOSURE_TYPES];
+  float pdf_visible[PHOTON_MAX_CLOSURE_TYPES];
 };
 
 ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *sums,
@@ -364,6 +375,9 @@ ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *s
     sums->type[i] = type;
     sums->sample_weight[i] = 0.0f;
     sums->eval[i] = zero_spectrum();
+    sums->eval_nee[i] = zero_spectrum();
+    sums->pdf[i] = 0.0f;
+    sums->pdf_visible[i] = 0.0f;
     return i;
   }
   /* Out of entries: the last one takes the remaining types, marked as no single type. */
@@ -371,12 +385,36 @@ ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *s
   return PHOTON_MAX_CLOSURE_TYPES - 1;
 }
 
+/* The light ray visibility flags that change what a camera path gets from a light. */
+#define PHOTON_LIGHT_EXCLUDE (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY | SHADER_EXCLUDE_TRANSMIT)
+
+/* Whether a BSDF-sampled camera ray with this label sees a light with these shader flags: the ray
+ * type as path_state_next() sets it, tested as integrate_light_forward() does. */
+ccl_device_inline bool photon_label_sees_light(const int light_shader_flags, const int label)
+{
+  PathRayVisibility visibility = PATH_RAY_VISIBILITY_NONE;
+  uint32_t path_flag = PATH_RAY_FLAG_NONE;
+  if (label & LABEL_REFLECT) {
+    path_flag |= PATH_RAY_REFLECT;
+  }
+  else {
+    visibility |= PATH_RAY_VISIBILITY_TRANSMIT;
+  }
+  /* Glossy and singular samples are both glossy rays. */
+  visibility |= (label & LABEL_DIFFUSE) ? PATH_RAY_VISIBILITY_DIFFUSE : PATH_RAY_VISIBILITY_GLOSSY;
+  return is_light_shader_visible_to_path(light_shader_flags, visibility, path_flag);
+}
+
+/* Sums for the camera side of sd toward wi. With light ray visibility flags, also the parts that
+ * light sampling and BSDF sampling see of that light (photon_closure_sums_light_eval()). */
 ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         ccl_private ShaderData *sd,
                                         const float3 wi,
                                         const bool transparent,
+                                        const int light_shader_flags,
                                         ccl_private PhotonClosureSums *sums)
 {
+  const bool light_excludes = (light_shader_flags & PHOTON_LIGHT_EXCLUDE);
   sums->num_types = 0;
   for (int i = 0; i < sd->num_closure; i++) {
     const ccl_private ShaderClosure *sc = &sd->closure[i];
@@ -396,8 +434,23 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
     }
     float pdf = 0.0f;
     const Spectrum eval_i = bsdf_eval(kg, sd, sc, wi, &pdf);
-    if (pdf != 0.0f) {
-      sums->eval[entry] += eval_i * sc->weight;
+    if (pdf == 0.0f) {
+      continue;
+    }
+    const Spectrum contribution = eval_i * sc->weight;
+    const float pdf_weighted = pdf * sc->sample_weight;
+    sums->eval[entry] += contribution;
+    sums->pdf[entry] += pdf_weighted;
+    if (!light_excludes) {
+      sums->eval_nee[entry] += contribution;
+      sums->pdf_visible[entry] += pdf_weighted;
+      continue;
+    }
+    if (!_surface_shader_exclude(sc->type, light_shader_flags)) {
+      sums->eval_nee[entry] += contribution;
+    }
+    if (photon_label_sees_light(light_shader_flags, bsdf_label(kg, sc, wi))) {
+      sums->pdf_visible[entry] += pdf_weighted;
     }
   }
 }
@@ -418,6 +471,9 @@ ccl_device_inline void photon_closure_sums_cap(ccl_private PhotonClosureSums *ke
       if (kept->sample_weight[k] > PHOTON_LIGHT_PATH_MAX_KEPT_RATIO * full->sample_weight[f]) {
         kept->sample_weight[k] = full->sample_weight[f];
         kept->eval[k] = full->eval[f];
+        kept->eval_nee[k] = full->eval_nee[f];
+        kept->pdf[k] = full->pdf[f];
+        kept->pdf_visible[k] = full->pdf_visible[f];
       }
       break;
     }
@@ -431,6 +487,108 @@ ccl_device_inline Spectrum photon_closure_sums_eval(const ccl_private PhotonClos
     eval += sums->eval[i];
   }
   return eval;
+}
+
+/* The light a photon path starts from. */
+struct PhotonLight {
+  int id;
+  /* KernelLight::shader_id: SHADER_USE_MIS and the light's ray visibility (SHADER_EXCLUDE_*). */
+  int shader_flags;
+  /* A point or spot light of radius 0: camera paths reach it by light sampling only. */
+  bool is_delta;
+  /* Start and direction of the photon's first segment. */
+  float3 P;
+  float3 D;
+};
+
+/* Whether a camera path that samples a delta closure (mirror, smooth refraction) with this label at
+ * the photon's first scattering vertex reaches the light. Light sampling can't evaluate a delta, so
+ * only the BSDF-sampled ray can: it hits only lights with Multiple Importance on, and only if the
+ * light is visible to its ray type. A delta light can't be hit at all: photons still give its
+ * caustics, the limit of a small light. */
+ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLight *light,
+                                                     const int label)
+{
+  if (!light->is_delta && !(light->shader_flags & SHADER_USE_MIS)) {
+    return false;
+  }
+  return photon_label_sees_light(light->shader_flags, label);
+}
+
+/* What a camera path at the photon's first scattering vertex sd gets from a light with ray
+ * visibility flags along wi, the light being at distance t: photon_closure_sums_eval() for a light
+ * without them. Light sampling sees the closures the light doesn't exclude
+ * (_surface_shader_exclude()); a BSDF-sampled ray sees all closures, but only when its sample has a
+ * ray type the light is visible to, and only for lights with Multiple Importance. The camera path
+ * weights the two by multiple importance sampling, with its own BSDF pdf and the light's pdf from
+ * this vertex. So the expected value at wi, as a factor on the light, is
+ *   (1 - w) * eval_nee + w * eval * pdf_visible / pdf,
+ * w being the BSDF hit's MIS weight. */
+ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
+                                                  IntegratorState state,
+                                                  const ccl_private ShaderData *sd,
+                                                  const ccl_private PhotonClosureSums *sums,
+                                                  const ccl_private PhotonLight *light,
+                                                  const float3 wi,
+                                                  const float t)
+{
+  Spectrum eval = zero_spectrum();
+  Spectrum eval_nee = zero_spectrum();
+  float pdf = 0.0f;
+  float pdf_visible = 0.0f;
+  float sample_weight = 0.0f;
+  for (int i = 0; i < sums->num_types; i++) {
+    eval += sums->eval[i];
+    eval_nee += sums->eval_nee[i];
+    pdf += sums->pdf[i];
+    pdf_visible += sums->pdf_visible[i];
+    sample_weight += sums->sample_weight[i];
+  }
+  if (!(light->shader_flags & SHADER_USE_MIS) || pdf == 0.0f || sample_weight == 0.0f) {
+    /* Only light sampling reaches the light. */
+    return eval_nee;
+  }
+
+  /* The camera path's state after sampling wi here, as integrate_surface_bsdf_bssrdf_bounce()
+   * and path_state_next() leave it, for the forward MIS weight of hitting the light. */
+  const uint32_t path_flag = (sd->runtime_flag & SR_BSDF_HAS_TRANSMISSION) ?
+                                 PATH_RAY_MIS_HAD_TRANSMISSION :
+                                 PATH_RAY_FLAG_NONE;
+  INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = pdf / sample_weight;
+  INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->N;
+  INTEGRATOR_STATE_WRITE(state, ray, previous_dt) = 0.0f;
+#ifdef __LIGHT_LINKING__
+  if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
+    INTEGRATOR_STATE_WRITE(state, path, mis_ray_object) = sd->object;
+  }
+#endif
+
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
+  Intersection isect ccl_optional_struct_init;
+  isect.t = t;
+  isect.u = 0.0f;
+  isect.v = 0.0f;
+  isect.prim = light->id;
+  isect.object = klight->object_id;
+  isect.type = PRIMITIVE_LAMP;
+  const LightEval light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+  const float mis_weight = light_sample_mis_weight_forward_lamp(
+      kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
+
+  return eval_nee * (1.0f - mis_weight) + eval * (mis_weight * pdf_visible / pdf);
+}
+
+/* photon_closure_sums_light_eval() at the light side (light is not null), else the plain sum. */
+ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
+                                                     IntegratorState state,
+                                                     const ccl_private ShaderData *sd,
+                                                     const ccl_private PhotonClosureSums *sums,
+                                                     const ccl_private PhotonLight *light,
+                                                     const float3 wi,
+                                                     const float t)
+{
+  return light ? photon_closure_sums_light_eval(kg, state, sd, sums, light, wi, t) :
+                 photon_closure_sums_eval(sums);
 }
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
@@ -462,15 +620,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
   /* Pick a light in proportion to its estimated power. */
   const float rand_light = photon_rng_1D(emit, photon_index, PHOTON_RNG_LIGHT);
-  int light = 0;
-  while (light < emit->num_lights - 1 && rand_light >= emit->light_cdf[light + 1]) {
-    light++;
+  int light_index = 0;
+  while (light_index < emit->num_lights - 1 && rand_light >= emit->light_cdf[light_index + 1]) {
+    light_index++;
   }
-  const float light_pdf = emit->light_cdf[light + 1] - emit->light_cdf[light];
+  const float light_pdf = emit->light_cdf[light_index + 1] - emit->light_cdf[light_index];
   if (light_pdf <= 0.0f) {
     return 0;
   }
-  const int light_id = emit->light_ids[light];
+  const int light_id = emit->light_ids[light_index];
   if (kernel_data_fetch(lights, light_id).type != LIGHT_AREA) {
     /* Point, spot, sun, mesh and background emitters come later. */
     return 0;
@@ -481,6 +639,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   if (!photon_emit_area_light(kg, state, emit, photon_index, light_id, light_pdf, &ray, &power)) {
     return 0;
   }
+
+  PhotonLight light;
+  light.id = light_id;
+  light.shader_flags = kernel_data_fetch(lights, light_id).shader_id;
+  light.is_delta = false;
+  light.P = ray.P;
+  light.D = ray.D;
 
   /* Throughput relative to the emitted power: through every closure, and through only the
    * closures that the caustics cut keeps on camera paths. */
@@ -621,10 +786,19 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const float3 D = normalize(wo);
     const float3 next_P = transparent ? P : integrate_surface_ray_offset(kg, &sd, P, D);
 
+    /* At the photon's first scattering vertex, camera paths connect to the light. If the light's
+     * ray visibility hides it from some rays, what they get depends on how they connect. */
+    const bool light_side = !scattered && !transparent &&
+                            (light.shader_flags & PHOTON_LIGHT_EXCLUDE);
+
     /* The vertex's factors for the full and the kept throughput. */
     Spectrum weight;
     Spectrum weight_kept;
     if (label & LABEL_SINGULAR) {
+      if (!scattered && !photon_light_reached_by_delta(&light, label)) {
+        /* No camera path gets this light through the delta. */
+        break;
+      }
       /* A mirror or smooth refraction: a delta, which evaluation toward wi from the camera side
        * can't see. The photon's own weight, all of it the picked closure's (the others' MIS share
        * is about 1e-6), with that closure's shading-normal correction and, if it refracts,
@@ -663,13 +837,18 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
       const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
       photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
-      /* With a Light Path node, sum per closure type so the kept weights can be capped. */
-      const bool per_type = (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
+      /* Sums per closure type: with a Light Path node, so the kept weights can be capped, and on
+       * the light side, for the light's ray visibility. */
+      const bool per_type = light_side || (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
+      const int light_shader_flags = light_side ? light.shader_flags : 0;
+      const ccl_private PhotonLight *side_light = light_side ? &light : nullptr;
+      const float light_t = light_side ? dot(P - light.P, light.D) : 0.0f;
       PhotonClosureSums full_sums;
       full_sums.num_types = 0;
       if (per_type) {
-        photon_camera_side_sums(kg, &sd, wi, transparent, &full_sums);
-        weight = photon_closure_sums_eval(&full_sums) * factor;
+        photon_camera_side_sums(kg, &sd, wi, transparent, light_shader_flags, &full_sums);
+        weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
+                 factor;
       }
       else {
         weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
@@ -694,9 +873,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         }
         else if (per_type) {
           PhotonClosureSums kept_sums;
-          photon_camera_side_sums(kg, &sd, wi, transparent, &kept_sums);
-          photon_closure_sums_cap(&kept_sums, &full_sums);
-          weight_kept = photon_closure_sums_eval(&kept_sums) * factor;
+          photon_camera_side_sums(kg, &sd, wi, transparent, light_shader_flags, &kept_sums);
+          if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+            photon_closure_sums_cap(&kept_sums, &full_sums);
+          }
+          weight_kept = photon_closure_sums_total(
+                            kg, state, &sd, &kept_sums, side_light, wi, light_t) *
+                        factor;
         }
         else {
           weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
