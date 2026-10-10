@@ -585,6 +585,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     throughput *= weight;
     throughput_kept *= weight_kept;
+    if (is_zero(throughput) && is_zero(throughput_kept)) {
+      /* Nothing left to store. Stop here instead of following the photon through every
+       * transparent surface up to the bounce limit (e.g. alpha cards). */
+      break;
+    }
 
     if (transparent) {
       /* Straight through, like camera paths: not a bounce. */
