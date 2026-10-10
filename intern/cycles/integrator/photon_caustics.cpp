@@ -16,10 +16,15 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
   light_ids_.clear();
   light_cdf_.clear();
 
-  /* Area lights only for now. Power estimate: the flux of a white emitter with full spread,
-   * strength * |invarea| * area (|invarea| is 1 / area with Normalize on, 1 with it off). The
-   * emission shader and the spread angle are accounted for per photon, so they only affect
-   * efficiency.
+  /* Area, point and spot lights. Each photon path picks a light with probability proportional to
+   * an estimate of its flux and divides its power by that probability, so any estimate that is
+   * non-zero for every light that emits keeps the result unbiased; a better one only spends the
+   * photons more evenly. The estimate is the flux of the light with a white constant shader:
+   * strength * |invarea| * area for area lights with full spread (|invarea| is 1 / area with
+   * Normalize on, 1 with it off), and strength * pi * eval_fac * area for point lights, eval_fac
+   * being invarea / pi and the area 4 pi r^2, or 4 for radius 0 (PointLight::area()). Spot lights
+   * take the fraction of directions inside their cone. The shader, spread and blend are accounted
+   * for per photon.
    *
    * Only the real lights: portals are packed after them in the light array and most of their
    * kernel data is never written. */
@@ -29,15 +34,21 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
                                 device_scene->lights.size());
   for (size_t i = 0; i < num_lights; i++) {
     const KernelLight &klight = lights[i];
-    if (klight.type != LIGHT_AREA) {
-      continue;
-    }
-    const float invarea = fabsf(klight.area.invarea);
-    const float area = photon_area_light_area(&klight.area);
     const float strength = (fabsf(klight.strength[0]) + fabsf(klight.strength[1]) +
                             fabsf(klight.strength[2])) /
                            3.0f;
-    const float flux = strength * invarea * area;
+    float flux = 0.0f;
+    if (klight.type == LIGHT_AREA) {
+      flux = strength * fabsf(klight.area.invarea) * photon_area_light_area(&klight.area);
+    }
+    else if (klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT) {
+      const float radius = klight.spot.radius;
+      const float area = (radius > 0.0f) ? 4.0f * M_PI_F * sqr(radius) : 4.0f;
+      flux = strength * M_PI_F * klight.spot.eval_fac * area;
+      if (klight.type == LIGHT_SPOT) {
+        flux *= 0.5f * (1.0f - klight.spot.cos_half_spot_angle);
+      }
+    }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
     }
