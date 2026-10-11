@@ -829,7 +829,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = one_spectrum();
 
-  /* Pick a light in proportion to its estimated power. */
+  /* Pick a light, mostly in proportion to its estimated power (see
+   * PhotonCausticsPass::update_lights()). */
   const float rand_light = photon_rng_1D(emit, photon_index, PHOTON_RNG_LIGHT);
   int light_index = 0;
   while (light_index < emit->num_lights - 1 && rand_light >= emit->light_cdf[light_index + 1]) {

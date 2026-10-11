@@ -58,7 +58,8 @@ struct KernelPhotonMap {
 
 /* What the photon tracing kernel needs to emit the photons of one pass. */
 struct KernelPhotonEmit {
-  /* Lights to emit from, chosen with probability proportional to an estimate of their power. */
+  /* Lights to emit from, chosen with probability mostly proportional to an estimate of their
+   * power. */
   const int *light_ids = nullptr;
   /* num_lights + 1 entries, from 0 to 1. */
   const float *light_cdf = nullptr;

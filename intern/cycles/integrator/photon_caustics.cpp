@@ -16,10 +16,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
   light_ids_.clear();
   light_cdf_.clear();
 
-  /* Area, point and spot lights. Each photon path picks a light with probability proportional to
-   * an estimate of its flux and divides its power by that probability, so any estimate that is
-   * non-zero for every light that emits keeps the result unbiased; a better one only spends the
-   * photons more evenly. The estimate is the flux of the light with a white constant shader:
+  /* Area, point and spot lights. Each photon path picks a light with probability mostly
+   * proportional to an estimate of its flux and divides its power by that probability, so any
+   * estimate that is non-zero for every light that emits keeps the result unbiased; a better one
+   * only spends the photons more evenly. The estimate is the flux of the light with a white
+   * constant shader:
    * strength * |invarea| * area for area lights with full spread (|invarea| is 1 / area with
    * Normalize on, 1 with it off), and strength * pi * eval_fac * area for point lights, eval_fac
    * being invarea / pi and the area 4 pi r^2, or 4 for radius 0 (PointLight::area()). Spot lights
@@ -56,16 +57,20 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
     power.push_back(flux);
   }
 
+  /* Light i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no light gets a
+   * probability that rounds to zero in the float CDF (its caustics would be lost), and a light
+   * whose node tree makes it far brighter than its estimate still gets photons. */
   double total = 0.0;
   for (const float p : power) {
     total += p;
   }
+  const double uniform = 1.0 / double(max(power.size(), size_t(1)));
   light_cdf_.resize(light_ids_.size() + 1);
   light_cdf_[0] = 0.0f;
   double sum = 0.0;
   for (size_t i = 0; i < power.size(); i++) {
-    sum += power[i];
-    light_cdf_[i + 1] = float(sum / total);
+    sum += 0.9 * (power[i] / total) + 0.1 * uniform;
+    light_cdf_[i + 1] = float(sum);
   }
   if (!light_ids_.empty()) {
     light_cdf_.back() = 1.0f;
