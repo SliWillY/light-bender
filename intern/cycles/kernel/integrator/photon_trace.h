@@ -124,7 +124,7 @@
  * camera path's counts (photon_gather_bounces_allow()), and the trace stops where no camera path
  * could use its photons any more (photon_trace_bounces_allow()).
  *
- * Object ray visibility, a light's Cast Shadow and shadow linking (decision D30: as stock).
+ * Object ray visibility, a light's Cast Shadow, light and shadow linking (decision D30: as stock).
  * Segment k of the photon runs from x(k-1) to xk (x0 on the light). The camera path runs it
  * backwards with the ray of its bounce at xk: a diffuse reflection (D), a glossy reflection,
  * mirrors included (G), or any transmission (T), which tests only Transmission visibility
@@ -142,7 +142,8 @@
  * surface; a scattering ends it, weighted by the part of the camera's closure sampling toward wi
  * whose ray kind can carry the segment (photon_closure_sums_total()), and at x1 by light sampling
  * only if S can and by BSDF sampling only for those kinds (photon_closure_sums_light_eval()); a
- * delta is kept only if its own kind can. A photon is stored only if
+ * delta is kept only if its own kind can. At x1 the light must also be linked to x1's object
+ * (light_link_object_match()); where the caustic lands doesn't matter. A photon is stored only if
  * a diffuse reflection or a transmission at the receiver can carry it, and the record says which
  * (PHOTON_FLAG_NO_REFLECT_RECEIVER, PHOTON_FLAG_NO_TRANSMIT_RECEIVER, tested in the gather); the
  * receiver's own visibility is the camera path's business, but nothing is stored on objects that
@@ -1807,6 +1808,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const bool first_vertex = !scattered && !transparent;
     float light_t = 0.0f;
     if (first_vertex) {
+      /* Light linking: camera paths at this vertex sample the light and hit it only if it is
+       * linked to this object (light_sample(), lights_intersect_impl()). */
+      if (!light_link_object_match(kg, object, light.object)) {
+        break;
+      }
       Spectrum light_eval;
       if (!photon_light_connect(kg, state, &light, P, &light_eval, &light_t)) {
         break;
