@@ -70,8 +70,16 @@
  *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
- * Backfacing mix into a smooth Glass), Principled's coat and sheen albedos above a smooth lobe,
- * and ensure_valid_specular_reflection(), which bends a closure normal per side at grazing angles.
+ * Backfacing mix into a smooth Glass) and Principled's coat and sheen albedos above a smooth lobe.
+ *
+ * Limit (decision D29): Bump Map Correction, a material setting that is on by default and needs no
+ * bump map, only smooth shading on a coarse mesh, bends a closure's normal by the arriving
+ * direction (maybe_ensure_valid_specular_reflection()) when that direction is within about twice
+ * the angle between N and Ng of grazing. The path-traced sub-path and the photon's are then not
+ * each other's reverse: light that path tracing gets by reflection or total internal reflection
+ * there can be missing from photons, and refracted light is distributed differently. In the bottle
+ * room 4 pixels are 39% darker than path tracing and a face seen through the glass 2% darker.
+ * Workaround: a finer mesh, or Bump Map Correction off on the caster's material.
  *
  * Limit: OSL's singular reflection() and refraction() closures are never cut, so caustics through
  * them are counted twice, by camera paths and by photons.

@@ -292,10 +292,15 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   object->set_shadow_terminator_geometry_offset(b_ob.shadow_terminator_geometry_offset);
 
+  /* Cycles settings of the instancer, for an instance. */
+  blender::PointerRNA cparent;
+  if (b_parent != &b_ob) {
+    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
+    cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
+  }
+
   float ao_distance = get_float(cobject, "ao_distance");
   if (ao_distance == 0.0f && b_parent != &b_ob) {
-    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
-    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
     ao_distance = get_float(cparent, "ao_distance");
   }
   object->set_ao_distance(ao_distance);
@@ -308,12 +313,11 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   /* For an instance the instancer's settings count too, as for the shadow catcher: Cast on an
    * Empty that instances a collection makes every object of the instance a caster, Receive off
-   * there turns it off for all of them. */
+   * there turns it off for all of them. With nested instancing the instancer is the outermost
+   * one (the depsgraph's dupli parent): settings on an inner instancer do nothing. */
   bool photon_caustics_cast = get_boolean(cobject, "photon_caustics_cast");
   bool photon_caustics_receive = get_boolean(cobject, "photon_caustics_receive");
   if (b_parent != &b_ob) {
-    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
-    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
     photon_caustics_cast |= get_boolean(cparent, "photon_caustics_cast");
     photon_caustics_receive &= get_boolean(cparent, "photon_caustics_receive");
   }

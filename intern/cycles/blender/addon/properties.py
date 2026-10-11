@@ -716,7 +716,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "Camera and Shadow visibility: objects visible only to the camera get no caustics, and "
         "shadow-only light blockers don't block photons. Photons count their bounces from the "
         "light only: with lowered Light Paths limits they add caustics that path tracing would "
-        "cut (the default limits are unaffected; to be fixed in M2)",
+        "cut (the default limits are unaffected; to be fixed in M2). On coarse smooth-shaded glass "
+        "or metal, the material's Bump Map Correction can make caustics there slightly darker than "
+        "path tracing: use a finer mesh or turn it off on that material",
         default=False,
     )
 
@@ -750,8 +752,10 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
              "Only ticked casters make caustics, by what they reflect glossily, refract or let through "
              "(not by what they scatter diffusely), only from lights with Cast Photon Caustics and only "
              "on objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
-             "Refractive Caustics off. All photons aim at the casters' bounds from the ticked lights, so "
-             "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic"),
+             "Refractive Caustics off. Letting through includes plain transparency: behind a ticked "
+             "alpha cut-out, the caustics of unticked glass or metal stay. All photons aim at the "
+             "casters' bounds from the ticked lights, so a caster lit only indirectly (via a wall or an "
+             "unticked mirror) gets no caustic"),
         ),
         default='ALL',
     )
@@ -1609,7 +1613,8 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
     photon_caustics_cast: BoolProperty(
         name="Cast Photon Caustics",
         description="This object is a photon caustic caster, whatever its materials; on an object that "
-        "instances a collection, every object of the instance is one. With Casters All, "
+        "instances a collection, every object of the instance is one (with nested instances, only "
+        "the outermost instancer's setting counts). With Casters All, "
         "most photons aim at the casters; with Selected, only casters make caustics, and only from "
         "light that reaches the caster's bounds directly from a ticked light: a caster lit only "
         "indirectly (via a wall or an unticked mirror) gets no caustic",
@@ -1619,8 +1624,8 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
     photon_caustics_receive: BoolProperty(
         name="Receive Photon Caustics",
         description="With photon caustics Casters set to Selected, caustics land on this object; off on "
-        "an object that instances a collection, they land on no object of the instance. "
-        "No effect with Casters All",
+        "an object that instances a collection, they land on no object of the instance (with nested "
+        "instances, only the outermost instancer's setting counts). No effect with Casters All",
         default=True,
     )
 

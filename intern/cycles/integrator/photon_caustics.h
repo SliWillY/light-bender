@@ -35,6 +35,9 @@ struct PhotonCausticsSceneData {
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
   /* Cast Photon Caustics per light of the device scene's light array (Casters: Selected). */
   vector<bool> light_cast;
+  /* Per light of the device scene's light array: whether it can reach a caster's bounding sphere
+   * directly, so that its photons can aim. */
+  vector<bool> light_reaches;
 };
 
 /* Settings of the caustic photon pass. */
@@ -56,8 +59,8 @@ struct PhotonCausticsParams {
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
- * update. With Casters: Selected and no caster or no light ticked, warns that no photon caustics
- * render. */
+ * update. With Casters: Selected and no caster, no light ticked or no ticked light that can reach
+ * a caster, warns that no photon caustics render. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */

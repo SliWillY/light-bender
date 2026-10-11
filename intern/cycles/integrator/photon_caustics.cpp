@@ -164,49 +164,23 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
            << " bounding spheres";
 }
 
-/* Cast Photon Caustics of each light in the device scene's light array (the real lights, as
- * PhotonCausticsPass::update_lights() reads them). Returns whether any light that emits photons
- * has it on: an area, point, spot or sun light, not the world's background light, whose setting
- * nobody can untick. */
-static bool photon_caustics_light_cast(const Scene *scene, PhotonCausticsSceneData &data)
-{
-  const DeviceScene &dscene = scene->dscene;
-  const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
-                                dscene.lights.size());
-  data.light_cast.assign(num_lights, false);
-  bool any = false;
-  for (size_t i = 0; i < num_lights; i++) {
-    const KernelLight &klight = dscene.lights.data()[i];
-    const int object_id = klight.object_id;
-    if (object_id < 0 || object_id >= int(scene->objects.size())) {
-      continue;
-    }
-    const Geometry *geometry = scene->objects[object_id]->get_geometry();
-    if (geometry && geometry->is_light()) {
-      data.light_cast[i] = static_cast<const Light *>(geometry)->get_photon_caustics_cast();
-      if (klight.type == LIGHT_AREA || klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT ||
-          klight.type == LIGHT_SUN)
-      {
-        any |= data.light_cast[i];
-      }
-    }
-  }
-  return any;
-}
-
 /* Whether a photon leaving the light can meet the caster's bounding sphere on its first segment,
- * which is what aiming needs. Only what is certain counts as out of reach: an area light emits on
- * the side its normal points to, so not at a sphere behind its plane, and a spot light inside its
- * cone (the wider one under non-uniform scale, as photon_emit_point_light() samples it), which
- * must overlap the cone photons aim at: from the centre toward the sphere grown by the light's
- * radius. Spread, blend and blockers are left to the photons. Point lights and suns reach every
- * caster. */
+ * which is what aiming needs. Only what is certain counts as out of reach, and a test that can't
+ * decide (NaN) says the light reaches: an area light emits on the side its normal points to, so
+ * not at a sphere behind the plane through its farthest point along the normal (a sheared light's
+ * points lie off the plane through its centre), and a spot light inside its cone (the wider one
+ * under non-uniform scale, as photon_emit_point_light() samples it), which must overlap the cone
+ * photons aim at: from the centre toward the sphere grown by the light's radius. Spread, blend
+ * and blockers are left to the photons. Point lights and suns reach every caster. */
 static bool photon_caustics_light_reaches(const KernelLight &klight,
                                           const KernelPhotonCaster &caster)
 {
   const float3 to_center = float3(caster.center) - float3(klight.co);
   if (klight.type == LIGHT_AREA) {
-    return dot(to_center, float3(klight.area.dir)) > -caster.radius;
+    const float3 dir = float3(klight.area.dir);
+    const float extent = 0.5f * (fabsf(dot(float3(klight.area.axis_u), dir)) * klight.area.len_u +
+                                 fabsf(dot(float3(klight.area.axis_v), dir)) * klight.area.len_v);
+    return !(dot(to_center, dir) <= -caster.radius - extent);
   }
   if (klight.type == LIGHT_SPOT) {
     const float radius = caster.radius + klight.spot.radius;
@@ -216,8 +190,8 @@ static bool photon_caustics_light_reaches(const KernelLight &klight,
     }
     /* A milliradian more, so that rounding never puts a caster out of reach. */
     const float angle = safe_acosf(dot(to_center, float3(klight.spot.dir)) / distance);
-    return angle <=
-           safe_acosf(klight.spot.cos_half_larger_spread) + safe_asinf(radius / distance) + 1e-3f;
+    return !(angle > safe_acosf(klight.spot.cos_half_larger_spread) +
+                         safe_asinf(radius / distance) + 1e-3f);
   }
   return true;
 }
@@ -233,12 +207,50 @@ static bool photon_caustics_light_reaches_casters(const KernelLight &klight,
   return false;
 }
 
+/* Cast Photon Caustics of each light in the device scene's light array (the real lights, as
+ * PhotonCausticsPass::update_lights() reads them), and whether it can reach a caster. Returns
+ * whether any light that emits photons has it on (an area, point, spot or sun light, not the
+ * world's background light, whose setting nobody can untick), and in `any_reaching` whether one
+ * of those can also reach a caster. */
+static bool photon_caustics_lights(const Scene *scene,
+                                   PhotonCausticsSceneData &data,
+                                   bool &any_reaching)
+{
+  const DeviceScene &dscene = scene->dscene;
+  const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
+                                dscene.lights.size());
+  data.light_cast.assign(num_lights, false);
+  data.light_reaches.assign(num_lights, false);
+  bool any = false;
+  any_reaching = false;
+  for (size_t i = 0; i < num_lights; i++) {
+    const KernelLight &klight = dscene.lights.data()[i];
+    data.light_reaches[i] = photon_caustics_light_reaches_casters(klight, data);
+    const int object_id = klight.object_id;
+    if (object_id < 0 || object_id >= int(scene->objects.size())) {
+      continue;
+    }
+    const Geometry *geometry = scene->objects[object_id]->get_geometry();
+    if (geometry && geometry->is_light()) {
+      data.light_cast[i] = static_cast<const Light *>(geometry)->get_photon_caustics_cast();
+      if (klight.type == LIGHT_AREA || klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT ||
+          klight.type == LIGHT_SUN)
+      {
+        any |= data.light_cast[i];
+        any_reaching |= data.light_cast[i] && data.light_reaches[i];
+      }
+    }
+  }
+  return any;
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
   photon_caustics_scene_bounds(scene, data);
   photon_caustics_casters(scene, data);
-  const bool any_light_cast = photon_caustics_light_cast(scene, data);
+  bool any_light_reaching = false;
+  const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
 
   /* Called once per render, and again when the scene changes. */
   if (params.casters_selected) {
@@ -250,6 +262,10 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
     else if (!any_light_cast) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no area, point, spot or sun light "
                      "has Cast Photon Caustics on: no photon caustics render";
+    }
+    else if (!any_light_reaching) {
+      LOG_WARNING << "Caustic photons: Casters is Selected, but no light with Cast Photon "
+                     "Caustics on can reach a caster directly: no photon caustics render";
     }
   }
 }
@@ -297,9 +313,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       continue;
     }
     const KernelLight &klight = lights[i];
-    const float light_aim_probability = photon_caustics_light_reaches_casters(klight, scene_) ?
-                                            aim_probability :
-                                            0.0f;
+    const bool reaches = i >= scene_.light_reaches.size() || scene_.light_reaches[i];
+    const float light_aim_probability = reaches ? aim_probability : 0.0f;
     if (casters_selected_ && light_aim_probability == 0.0f) {
       LOG_DEBUG << "Caustic photons: light " << i << " can't reach a caster: no photons";
       continue;
