@@ -124,14 +124,34 @@
  * camera path's counts (photon_gather_bounces_allow()), and the trace stops where no camera path
  * could use its photons any more (photon_trace_bounces_allow()).
  *
+ * Object ray visibility, a light's Cast Shadow and shadow linking (decision D30: as stock).
+ * Segment k of the photon runs from x(k-1) to xk (x0 on the light). The camera path runs it
+ * backwards with the ray of its bounce at xk: a diffuse reflection (D), a glossy reflection,
+ * mirrors included (G), or any transmission (T), which tests only Transmission visibility
+ * (path_state_ray_visibility()). On the light segment light sampling's shadow ray at x1 (S) is a
+ * fourth kind. Kind D, G or T sees an object that has its visibility bit; S sees one that is
+ * visible to shadow rays and not skipped by the light's shadow linking, if the light casts
+ * shadows. A BSDF-sampled ray never hits a shadow-linked light: stock traces a dedicated shadow
+ * ray to it, which photon_light_segment_kinds_seeing() mirrors. Each segment carries the set of
+ * kinds that can still carry its light (PhotonRayKind): all four on the light segment, and on
+ * segment k >= 2 the kinds that see the object at x(k-1). Photons trace with every bit a kind uses
+ * and the camera's (PHOTON_TRACE_VISIBILITY). At a surface, the kinds that see it interact with
+ * it, the others pass it untouched; if both can carry light, the photon picks one with probability
+ * 1/2 and weight 2 (one random number, PHOTON_RNG_PASS_BASE, drawn only there). Passing is no
+ * bounce. Interacting, a transparent closure continues the segment for the kinds that see the
+ * surface; a scattering ends it, weighted by the part of the camera's closure sampling toward wi
+ * whose ray kind can carry the segment (photon_closure_sums_total()), and at x1 by light sampling
+ * only if S can and by BSDF sampling only for those kinds (photon_closure_sums_light_eval()); a
+ * delta is kept only if its own kind can. A photon is stored only if
+ * a diffuse reflection or a transmission at the receiver can carry it, and the record says which
+ * (PHOTON_FLAG_NO_REFLECT_RECEIVER, PHOTON_FLAG_NO_TRANSMIT_RECEIVER, tested in the gather); the
+ * receiver's own visibility is the camera path's business, but nothing is stored on objects that
+ * no camera ray can reach. So an object visible only to the camera gets caustics, an object with
+ * Shadow off still blocks what bounces see, and a shadow-only blocker (a hidden light blocker)
+ * blocks only light sampling: through smooth glass, which camera paths reach the light through by
+ * a transmission ray, it blocks nothing. Volume Scatter visibility is ignored.
+ *
  * Limits on the light side, where photons don't do what camera paths do:
- * - A light's Cast Shadow off: geometry between the light and the first scattering vertex still
- *   blocks photons. Light and shadow linking are ignored.
- * - Object ray visibility: photons trace every segment with one mask (objects visible to Diffuse,
- *   Glossy or Transmission rays), where camera paths use each segment's ray type. An object
- *   visible only to the camera gets no caustics, a shadow-only blocker (a hidden light blocker)
- *   doesn't block photons, and an object with Shadow off still does. Per-segment visibility is
- *   planned for M2.
  * - A transparent surface between the light and the first scattering vertex: camera paths that
  *   hit the light measure its distance from the last transparent surface, light sampling and
  *   photons from the vertex (a stock inconsistency), so with Multiple Importance a Light Falloff
@@ -195,6 +215,11 @@ enum PhotonRandomDimension {
   /* Whether to aim at the casters, and which one (photon_emit_direction_aimed()), after every
    * bounce's dimensions. Drawn only if the scene has casters. */
   PHOTON_RNG_AIM = PHOTON_RNG_BOUNCE_BASE + PHOTON_MAX_PATH_STEPS * PHOTON_RNG_BOUNCE_NUM,
+
+  /* Per step, added to PHOTON_RNG_PASS_BASE + step: whether the photon passes a surface that some
+   * camera rays don't see (object ray visibility, see the top). Drawn only at such surfaces, so a
+   * scene where every object is visible to every ray draws none. */
+  PHOTON_RNG_PASS_BASE = PHOTON_RNG_AIM + 1,
 };
 
 ccl_device_inline float photon_rng_1D(const ccl_private KernelPhotonEmit *emit,
@@ -274,6 +299,11 @@ struct PhotonLight {
    * see the light (Light Falloff, Light Path's Ray Length): photon_light_connect() evaluates it
    * at the photon's first scattering vertex, and the photon's power at emission leaves it out. */
   bool shader_at_vertex;
+  /* The light's object, for light and shadow linking. */
+  int object;
+  /* The light has shadow linking: camera paths reach it by a BSDF-sampled ray through a dedicated
+   * shadow ray (photon_light_segment_kinds_seeing()). */
+  bool shadow_linked;
   /* Probability that the photon aims at the casters (KernelPhotonEmit::light_aim_probability);
    * zero without casters, and for a light that can't reach any. */
   float aim_probability;
@@ -1019,6 +1049,10 @@ ccl_device_inline bool photon_cut_can_change(const ccl_private ShaderData *sd)
 /* photon_camera_side_eval() per closure type. */
 struct PhotonClosureSums {
   int num_types;
+  /* The kinds of camera ray that can carry the light toward wi (PhotonRayKind): the BSDF-sampled
+   * part of a closure counts in pdf_visible only if its sample's kind is among them, and on the
+   * light side, light sampling's part only with PHOTON_KIND_SHADOW. */
+  uint kinds;
   ClosureType type[PHOTON_MAX_CLOSURE_TYPES];
   /* Sample weights of the BSDF and BSSRDF closures of the type. */
   float sample_weight[PHOTON_MAX_CLOSURE_TYPES];
@@ -1054,6 +1088,112 @@ ccl_device_inline int photon_closure_sums_entry(ccl_private PhotonClosureSums *s
   return PHOTON_MAX_CLOSURE_TYPES - 1;
 }
 
+/* The kinds of camera ray that can carry a photon's light along its current segment, read
+ * backwards (see "Object ray visibility" at the top): the ray of a diffuse reflection, a glossy
+ * reflection (mirrors included) or any transmission, and on the light segment light sampling's
+ * shadow ray. */
+enum PhotonRayKind {
+  PHOTON_KIND_DIFFUSE = (1 << 0),
+  PHOTON_KIND_GLOSSY = (1 << 1),
+  PHOTON_KIND_TRANSMIT = (1 << 2),
+  PHOTON_KIND_SHADOW = (1 << 3),
+
+  PHOTON_KINDS_BOUNCE = (PHOTON_KIND_DIFFUSE | PHOTON_KIND_GLOSSY | PHOTON_KIND_TRANSMIT),
+  PHOTON_KINDS_ALL = (PHOTON_KINDS_BOUNCE | PHOTON_KIND_SHADOW),
+};
+
+/* The visibility bits that photons trace with: every bit a kind tests, and the camera's, so that
+ * receivers visible only to the camera are found. Without the opaque shadow bit, which makes
+ * BVH2 and OptiX traversal stop at the first hit; objects set it together with the transparent
+ * one. */
+#define PHOTON_TRACE_VISIBILITY \
+  (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | \
+   PATH_RAY_VISIBILITY_TRANSMIT | PATH_RAY_VISIBILITY_SHADOW_TRANSPARENT)
+
+/* Photons are stored only on objects that some camera ray can reach. */
+#define PHOTON_RECEIVER_VISIBILITY \
+  (PATH_RAY_VISIBILITY_CAMERA | PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | \
+   PATH_RAY_VISIBILITY_TRANSMIT | PATH_RAY_VISIBILITY_VOLUME_SCATTER)
+
+/* The kind of the ray a camera path's bounce with this label makes, as path_state_next() and
+ * path_state_ray_visibility() set it: a transmission ray tests only Transmission visibility, a
+ * singular reflection is a glossy ray. */
+ccl_device_inline uint photon_label_kind(const int label)
+{
+  if (!(label & LABEL_REFLECT)) {
+    return PHOTON_KIND_TRANSMIT;
+  }
+  return (label & LABEL_DIFFUSE) ? PHOTON_KIND_DIFFUSE : PHOTON_KIND_GLOSSY;
+}
+
+/* The kinds among D, G, T whose rays see the object. */
+ccl_device_inline uint photon_bounce_kinds_seeing(KernelGlobals kg, const int object)
+{
+  const uint visibility = kernel_data_fetch(objects, object).visibility;
+  uint kinds = 0;
+  if (visibility & PATH_RAY_VISIBILITY_DIFFUSE) {
+    kinds |= PHOTON_KIND_DIFFUSE;
+  }
+  if (visibility & PATH_RAY_VISIBILITY_GLOSSY) {
+    kinds |= PHOTON_KIND_GLOSSY;
+  }
+  if (visibility & PATH_RAY_VISIBILITY_TRANSMIT) {
+    kinds |= PHOTON_KIND_TRANSMIT;
+  }
+  return kinds;
+}
+
+/* Whether the light has shadow linking, as lights_intersect_impl() tests it. */
+ccl_device_inline bool photon_light_is_shadow_linked(KernelGlobals kg, const int light_object)
+{
+#ifdef __SHADOW_LINKING__
+  return (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) &&
+         kernel_data_fetch(objects, light_object).shadow_set_membership != LIGHT_LINK_MASK_ALL;
+#else
+  (void)kg;
+  (void)light_object;
+  return false;
+#endif
+}
+
+/* The kinds whose rays toward the light see the object (with shader `shader`) on the photon's
+ * light segment. A shadow ray sees it if it is visible to shadow rays and shadow linking doesn't
+ * skip it for this light (intersection_skip_shadow_link()); light sampling's shadow ray only if
+ * the light casts shadows (shadow_ray_setup()). A BSDF-sampled ray sees it by its own visibility
+ * bit, except for a shadow-linked light: stock then skips the light on that ray and traces a
+ * dedicated shadow ray to it instead (shadow_linking_intersect()), which finds the light only in
+ * front of the first opaque object of the default blocker set that the ray sees, and which is
+ * blocked as light sampling's, Cast Shadow off or not (shadow_linking_shade()). */
+ccl_device_inline uint photon_light_segment_kinds_seeing(KernelGlobals kg,
+                                                         const ccl_private PhotonLight *light,
+                                                         const int object,
+                                                         const int shader)
+{
+  RaySelfPrimitives self;
+  self.object = OBJECT_NONE;
+  self.prim = PRIM_NONE;
+  self.light_object = light->object;
+  self.light_prim = PRIM_NONE;
+  const bool shadow_sees = (kernel_data_fetch(objects, object).visibility &
+                            PATH_RAY_VISIBILITY_SHADOW) &&
+                           !intersection_skip_shadow_link(kg, self, object);
+  uint kinds = photon_bounce_kinds_seeing(kg, object);
+#ifdef __SHADOW_LINKING__
+  if (light->shadow_linked) {
+    const int shader_flags = kernel_data_fetch(shaders, (shader & SHADER_MASK)).flags;
+    const bool ends_search = !(shader_flags & (SD_HAS_ONLY_VOLUME | SD_HAS_TRANSPARENT_SHADOW)) &&
+                             kernel_data_fetch(objects, object).blocker_shadow_set == 0;
+    kinds = shadow_sees ? uint(PHOTON_KINDS_BOUNCE) : (ends_search ? kinds : 0u);
+  }
+#else
+  (void)shader;
+#endif
+  if (shadow_sees && (light->shader_flags & SHADER_CAST_SHADOW)) {
+    kinds |= PHOTON_KIND_SHADOW;
+  }
+  return kinds;
+}
+
 /* The light ray visibility flags that change what a camera path gets from a light. */
 #define PHOTON_LIGHT_EXCLUDE \
   (SHADER_EXCLUDE_DIFFUSE | SHADER_EXCLUDE_GLOSSY | SHADER_EXCLUDE_TRANSMIT)
@@ -1076,16 +1216,20 @@ ccl_device_inline bool photon_label_sees_light(const int light_shader_flags, con
 }
 
 /* Sums for the camera side of sd toward wi. With light ray visibility flags, also the parts that
- * light sampling and BSDF sampling see of that light (photon_closure_sums_light_eval()). */
+ * light sampling and BSDF sampling see of that light (photon_closure_sums_light_eval()). With
+ * fewer kinds than PHOTON_KINDS_BOUNCE, pdf_visible counts only the samples of those kinds. */
 ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         ccl_private ShaderData *sd,
                                         const float3 wi,
                                         const bool transparent,
                                         const int light_shader_flags,
+                                        const uint kinds,
                                         ccl_private PhotonClosureSums *sums)
 {
   const bool light_excludes = (light_shader_flags & PHOTON_LIGHT_EXCLUDE);
+  const bool all_kinds = (kinds & PHOTON_KINDS_BOUNCE) == PHOTON_KINDS_BOUNCE;
   sums->num_types = 0;
+  sums->kinds = kinds;
   for (int i = 0; i < sd->num_closure; i++) {
     const ccl_private ShaderClosure *sc = &sd->closure[i];
     if (!CLOSURE_IS_BSDF_OR_BSSRDF(sc->type)) {
@@ -1111,7 +1255,7 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
     const float pdf_weighted = pdf * sc->sample_weight;
     sums->eval[entry] += contribution;
     sums->pdf[entry] += pdf_weighted;
-    if (!light_excludes) {
+    if (!light_excludes && all_kinds) {
       sums->eval_nee[entry] += contribution;
       sums->pdf_visible[entry] += pdf_weighted;
       continue;
@@ -1119,7 +1263,8 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
     if (!_surface_shader_exclude(sc->type, light_shader_flags)) {
       sums->eval_nee[entry] += contribution;
     }
-    if (photon_label_sees_light(light_shader_flags, bsdf_label(kg, sc, wi))) {
+    const int label = bsdf_label(kg, sc, wi);
+    if ((photon_label_kind(label) & kinds) && photon_label_sees_light(light_shader_flags, label)) {
       sums->pdf_visible[entry] += pdf_weighted;
     }
   }
@@ -1260,6 +1405,12 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
     pdf_visible += sums->pdf_visible[i];
     sample_weight += sums->sample_weight[i];
   }
+  if (!(sums->kinds & PHOTON_KIND_SHADOW)) {
+    /* Light sampling's shadow ray is blocked (or the light casts no shadow ray through what it
+     * passed: see photon_light_segment_kinds_seeing()). Its MIS weight still applies to the hit.
+     */
+    eval_nee = zero_spectrum();
+  }
   if (!(light->shader_flags & SHADER_USE_MIS) || pdf == 0.0f || sample_weight == 0.0f) {
     /* Only light sampling reaches the light. */
     return eval_nee;
@@ -1302,7 +1453,11 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
   return eval_nee * (1.0f - mis_weight) + eval * (mis_weight * pdf_visible / pdf);
 }
 
-/* photon_closure_sums_light_eval() at the light side (light is not null), else the plain sum. */
+/* photon_closure_sums_light_eval() at the light side (light is not null). Elsewhere the plain sum,
+ * or with fewer kinds than PHOTON_KINDS_BOUNCE the part of it that the camera path carries toward
+ * wi: it picks a closure and samples a direction, and the ray's kind is that closure's label, so
+ * of the sum f(wi) it carries the fraction of its pdf at wi that comes from samples of those
+ * kinds. Transparent sums are passed with all kinds: that ray keeps its kind. */
 ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
                                                      IntegratorState state,
                                                      const ccl_private ShaderData *sd,
@@ -1311,8 +1466,21 @@ ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
                                                      const float3 wi,
                                                      const float t)
 {
-  return light ? photon_closure_sums_light_eval(kg, state, sd, sums, light, wi, t) :
-                 photon_closure_sums_eval(sums);
+  if (light) {
+    return photon_closure_sums_light_eval(kg, state, sd, sums, light, wi, t);
+  }
+  if ((sums->kinds & PHOTON_KINDS_BOUNCE) == PHOTON_KINDS_BOUNCE) {
+    return photon_closure_sums_eval(sums);
+  }
+  Spectrum eval = zero_spectrum();
+  float pdf = 0.0f;
+  float pdf_visible = 0.0f;
+  for (int i = 0; i < sums->num_types; i++) {
+    eval += sums->eval[i];
+    pdf += sums->pdf[i];
+    pdf_visible += sums->pdf_visible[i];
+  }
+  return (pdf > 0.0f) ? eval * (pdf_visible / pdf) : zero_spectrum();
 }
 
 /* Whether sd lies on a photon caster: its object or its material is ticked (decision D25). */
@@ -1386,6 +1554,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.id = light_id;
   light.aim_probability = emit->light_aim_probability[light_index];
   light.shader_flags = klight->shader_id;
+  light.object = klight->object_id;
+  light.shadow_linked = photon_light_is_shadow_linked(kg, klight->object_id);
   light.is_delta = false;
   light.is_distant = false;
   light.soft_falloff = false;
@@ -1446,9 +1616,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int record_transmission = 0;
   int record_transparent = 0;
   uint record_flags = 0;
-
-  const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
-                          PATH_RAY_VISIBILITY_TRANSMIT;
+  /* The kinds of camera ray that can carry the light of the current segment (PhotonRayKind). */
+  uint kinds = PHOTON_KINDS_ALL;
 
   for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
     /* A degenerate sample can make the throughput non-finite; such a photon can't store anything
@@ -1458,7 +1627,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
 
     Intersection isect ccl_optional_struct_init;
-    if (!scene_intersect(kg, &ray, visibility, &isect)) {
+    if (!scene_intersect(kg, &ray, PHOTON_TRACE_VISIBILITY, &isect)) {
       break;
     }
 
@@ -1515,8 +1684,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * With Casters: Selected, only light that has left a caster surface by a glossy, transmission
      * or transparent bounce is stored, and only on objects that receive: the caustics of other
      * surfaces drop out, as with the caustics cut alone. */
-    const bool store = !emit->casters_selected ||
-                       (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE));
+    const bool store = (!emit->casters_selected ||
+                        (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))) &&
+                       (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
+                       (kernel_data_fetch(objects, sd.object).visibility &
+                        PHOTON_RECEIVER_VISIBILITY);
     if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
@@ -1532,12 +1704,45 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.glossy_bounce = photon_count_saturate(record_glossy);
         photon.transmission_bounce = photon_count_saturate(record_transmission);
         photon.transparent_bounce = photon_count_saturate(record_transparent);
+        const uint receiver_flags =
+            ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
+            ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
         photon.light_flags = (uint(light.id) & PHOTON_LIGHT_MASK) |
-                             (record_flags << PHOTON_LIGHT_BITS);
+                             ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
         if (num_stored == max_photons) {
           /* The caller's buffer is full: nothing more can be stored, so stop tracing. */
           break;
         }
+      }
+    }
+
+    /* Object ray visibility: the kinds that see this surface interact with it, the others pass it
+     * untouched (see the top). If both can carry light, one is picked with probability 1/2. */
+    const uint seen = kinds &
+                      (scattered ?
+                           photon_bounce_kinds_seeing(kg, sd.object) :
+                           photon_light_segment_kinds_seeing(kg, &light, sd.object, sd.shader));
+    const uint rest = kinds & ~seen;
+    if (rest) {
+      /* Interacting carries light if a scattering here can start a segment that some kind sees,
+       * or if the kinds that see the surface can cross it through a transparent closure. */
+      const bool interact_carries = (sd.runtime_flag & SR_BSDF) &&
+                                    (photon_bounce_kinds_seeing(kg, sd.object) ||
+                                     (seen && photon_transparent_pick_pdf(&sd) > 0.0f));
+      bool pass = true;
+      if (interact_carries) {
+        const float rand_pass = photon_rng_1D(emit, photon_index, PHOTON_RNG_PASS_BASE + step);
+        pass = (rand_pass < 0.5f);
+        throughput *= 2.0f;
+        throughput_kept *= 2.0f;
+      }
+      if (pass) {
+        /* Same segment and direction: not a bounce of any kind. */
+        kinds = rest;
+        ray.P = sd.P;
+        ray.self.object = sd.object;
+        ray.self.prim = sd.prim;
+        continue;
       }
     }
 
@@ -1570,6 +1775,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                                          &eta,
                                                          avg_roughness_squared);
     if (pdf == 0.0f || bsdf_eval_is_zero(&sample_eval)) {
+      break;
+    }
+    if ((label & LABEL_SINGULAR) && !(photon_label_kind(label) & kinds)) {
+      /* The camera path's ray of this delta doesn't see the previous vertex. */
       break;
     }
 
@@ -1606,7 +1815,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         power *= light_eval;
       }
     }
-    const bool light_side = first_vertex && (light.shader_flags & PHOTON_LIGHT_EXCLUDE);
+    /* The kinds that can carry the light from here toward wi, and whether some are missing: on
+     * the light segment light sampling's shadow ray counts too. A transparent crossing keeps the
+     * ray's kind. */
+    const uint vertex_kinds = transparent ? uint(PHOTON_KINDS_ALL) : kinds;
+    const uint required_kinds = first_vertex ? PHOTON_KINDS_ALL : PHOTON_KINDS_BOUNCE;
+    const bool kinds_partial = (vertex_kinds & required_kinds) != required_kinds;
+    const bool light_side = first_vertex &&
+                            ((light.shader_flags & PHOTON_LIGHT_EXCLUDE) || kinds_partial);
 
     /* The vertex's factors for the full and the kept throughput. */
     Spectrum weight;
@@ -1654,15 +1870,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
       const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
       photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
-      /* Sums per closure type: with a Light Path node, so the kept weights can be capped, and on
-       * the light side, for the light's ray visibility. */
-      const bool per_type = light_side || (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
+      /* Sums per closure type: with a Light Path node, so the kept weights can be capped, on the
+       * light side, for the light's ray visibility, and where kinds are missing. */
+      const bool per_type = light_side || kinds_partial ||
+                            (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
       const int light_shader_flags = light_side ? light.shader_flags : 0;
       const ccl_private PhotonLight *side_light = light_side ? &light : nullptr;
       PhotonClosureSums full_sums;
       full_sums.num_types = 0;
       if (per_type) {
-        photon_camera_side_sums(kg, &sd, wi, transparent, light_shader_flags, &full_sums);
+        photon_camera_side_sums(
+            kg, &sd, wi, transparent, light_shader_flags, vertex_kinds, &full_sums);
         weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
                  factor;
       }
@@ -1689,7 +1907,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         }
         else if (per_type) {
           PhotonClosureSums kept_sums;
-          photon_camera_side_sums(kg, &sd, wi, transparent, light_shader_flags, &kept_sums);
+          photon_camera_side_sums(
+              kg, &sd, wi, transparent, light_shader_flags, vertex_kinds, &kept_sums);
           if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
             photon_closure_sums_cap(&kept_sums, &full_sums);
           }
@@ -1712,7 +1931,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
 
     if (transparent) {
-      /* Straight through, like camera paths: not a bounce. */
+      /* Straight through, like camera paths: not a bounce. Only the kinds that see the surface
+       * cross it this way. */
+      kinds = seen;
+      if (!kinds) {
+        break;
+      }
       record_transparent++;
       if (!scattered) {
         record_flags |= PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT;
@@ -1728,6 +1952,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       continue;
     }
     scattered = true;
+
+    /* The next segment is carried by the camera rays that see this surface. */
+    kinds = photon_bounce_kinds_seeing(kg, object);
+    if (!kinds) {
+      break;
+    }
 
     /* A camera path makes the photon's bounces in reverse and connects to the light at the
      * photon's first scattering vertex: that bounce isn't on its way there. */

@@ -104,7 +104,7 @@ struct PhotonGatherBounces {
 };
 
 /* Whether the camera path at the receiver, bouncing there by a transmission or not, can use the
- * photon's light under the bounce limits. Integer tests only. */
+ * photon's light under the bounce limits and object ray visibility. Integer tests only. */
 ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
                                                    const ccl_global KernelPhotonMap *map,
                                                    const ccl_private PhotonGatherBounces *camera,
@@ -112,6 +112,12 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
                                                    const bool receiver_transmits)
 {
   const uint flags = photon.light_flags >> PHOTON_LIGHT_BITS;
+  /* Object ray visibility: the receiver's bounce must see the photon's previous vertex. */
+  if (flags &
+      (receiver_transmits ? PHOTON_FLAG_NO_TRANSMIT_RECEIVER : PHOTON_FLAG_NO_REFLECT_RECEIVER))
+  {
+    return false;
+  }
   const int bounce = camera->bounce + 1 + int(photon.diffuse_bounce) + int(photon.glossy_bounce) +
                      int(photon.transmission_bounce);
   if (!photon_path_bounces_allow(
@@ -275,8 +281,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
         continue;
       }
 
-      /* Bounce limits. The receiver's bounce is a transmission if the photon arrived on the other
-       * side from the camera path. */
+      /* Bounce limits and object ray visibility. The receiver's bounce is a transmission if the
+       * photon arrived on the other side from the camera path. */
       const bool receiver_transmits = (cos_NgO > 0.0f) != (dot(sd->Ng, sd->wi) > 0.0f);
       if (!photon_gather_bounces_allow(kg, map, camera, photon, receiver_transmits)) {
         continue;

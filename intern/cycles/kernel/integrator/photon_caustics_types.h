@@ -29,6 +29,11 @@ enum PhotonFlag {
   PHOTON_FLAG_SINGULAR_FIRST = (1 << 0),
   /* The photon passed transparent surfaces before its first scattering vertex. */
   PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT = (1 << 1),
+  /* A camera path that bounces at the photon's surface by a diffuse reflection (on the photon's
+   * side) or by a transmission (behind it) can't carry its light: the ray of that bounce doesn't
+   * see the object the photon came from, or what lies between (object ray visibility). */
+  PHOTON_FLAG_NO_REFLECT_RECEIVER = (1 << 2),
+  PHOTON_FLAG_NO_TRANSMIT_RECEIVER = (1 << 3),
 };
 
 /* A stored photon, 56 bytes. */
