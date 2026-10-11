@@ -56,10 +56,82 @@ ccl_device_inline bool photon_shader_has_diffuse(const ccl_private ShaderData *s
   return false;
 }
 
-/* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. */
+/* Most light groups a gather sums separately; a photon of any further group is written at once
+ * (photon_gather_lightgroup_add()). */
+#define PHOTON_GATHER_MAX_LIGHTGROUPS 8
+
+/* Where gathered light goes besides Combined and the Caustics pass: the light passes and light
+ * groups, as for the light of the camera paths that the photons stand for. Summed per photon by
+ * photon_gather(), written by integrate_surface_photon_gather(). */
+struct PhotonGatherPasses {
+  /* The camera vertex is the path's first surface, so the path has no pass weights yet: the light
+   * is split by the receiver's closures, as bsdf_eval_accum() splits an evaluation toward the
+   * photon, the pass weights stock would set after sampling that direction. */
+  bool split;
+  Spectrum diffuse;
+  Spectrum glossy;
+  /* Light from the lights of each light group (LIGHTGROUP_NONE left out). */
+  bool lightgroups;
+  int num_lightgroups;
+  int lightgroup[PHOTON_GATHER_MAX_LIGHTGROUPS];
+  Spectrum lightgroup_light[PHOTON_GATHER_MAX_LIGHTGROUPS];
+  /* For a group beyond PHOTON_GATHER_MAX_LIGHTGROUPS: the pixel's buffer, and what turns a
+   * photon's term into a contribution (photon_gather_contribution()). */
+  ccl_global float *buffer;
+  Spectrum throughput;
+  float intensity;
+};
+
+/* Contribution to the pixel of light summed over photons: the path's throughput, the disk
+ * kernel's normalization and Intensity. */
+ccl_device_inline Spectrum photon_gather_contribution(const Spectrum throughput,
+                                                      const Spectrum light,
+                                                      const float inv_kernel_area,
+                                                      const float intensity)
+{
+  Spectrum contribution = throughput * (light * inv_kernel_area);
+  if (intensity != 1.0f) {
+    contribution *= intensity;
+  }
+  return ensure_finite(contribution);
+}
+
+ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
+                                                    ccl_private PhotonGatherPasses *passes,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const uint light_flags,
+                                                    const Spectrum light)
+{
+  const int light_id = int(light_flags & PHOTON_LIGHT_MASK);
+  const int group = object_lightgroup(kg, kernel_data_fetch(lights, light_id).object_id);
+  if (group == LIGHTGROUP_NONE) {
+    return;
+  }
+  for (int i = 0; i < passes->num_lightgroups; i++) {
+    if (passes->lightgroup[i] == group) {
+      passes->lightgroup_light[i] += light;
+      return;
+    }
+  }
+  if (passes->num_lightgroups < PHOTON_GATHER_MAX_LIGHTGROUPS) {
+    passes->lightgroup[passes->num_lightgroups] = group;
+    passes->lightgroup_light[passes->num_lightgroups] = light;
+    passes->num_lightgroups++;
+    return;
+  }
+  film_write_pass_spectrum(
+      passes->buffer + kernel_data.film.pass_lightgroup + 3 * group,
+      photon_gather_contribution(
+          passes->throughput, light, map->inv_kernel_area, passes->intensity));
+}
+
+/* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. With
+ * use_passes, also the light passes' split and the light groups (PhotonGatherPasses). */
+template<bool use_passes>
 ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   ccl_private ShaderData *sd,
-                                  const ccl_global KernelPhotonMap *map)
+                                  const ccl_global KernelPhotonMap *map,
+                                  ccl_private PhotonGatherPasses *passes)
 {
   Spectrum L = zero_spectrum();
   const float3 P = sd->P;
@@ -134,6 +206,10 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       Spectrum eval_all = zero_spectrum();
       float pdf_all = 0.0f;
       float pdf_diffuse = 0.0f;
+      BsdfEval split_eval;
+      if (use_passes) {
+        bsdf_eval_init(&split_eval, zero_spectrum());
+      }
       for (int i = 0; i < sd->num_closure; i++) {
         const ccl_private ShaderClosure *sc = &sd->closure[i];
         if (!CLOSURE_IS_BSDF(sc->type)) {
@@ -145,6 +221,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           continue;
         }
         eval_all += eval * sc->weight;
+        if (use_passes && passes->split) {
+          bsdf_eval_accum(&split_eval, sc, wo, eval * sc->weight);
+        }
         pdf_all += pdf * sc->sample_weight;
         if (photon_closure_is_diffuse(sc->type) && photon_closure_can_sample(sd, sc, wo)) {
           pdf_diffuse += pdf * sc->sample_weight;
@@ -157,15 +236,71 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       /* The photon density is flux per unit of geometric area, while Cycles' BSDF evaluation
        * includes the cosine to the shading normal: divide by the geometric cosine. */
       L += eval_all * (pdf_diffuse / (pdf_all * cos_g)) * rgb_to_spectrum(float3(photon.power));
+
+      if (use_passes) {
+        const float weight = pdf_diffuse / (pdf_all * cos_g);
+        const Spectrum power = rgb_to_spectrum(float3(photon.power));
+        if (passes->split) {
+          passes->diffuse += split_eval.diffuse * weight * power;
+          passes->glossy += split_eval.glossy * weight * power;
+        }
+        if (passes->lightgroups) {
+          photon_gather_lightgroup_add(
+              kg, passes, map, photon.light_flags, eval_all * weight * power);
+        }
+      }
     }
   }
 
   return L * map->inv_kernel_area;
 }
 
+/* Write gathered light to the light passes, always the Indirect ones (the camera path connects to
+ * the light after at least the receiver's bounce), as film_write_direct_light() writes the light
+ * of a shadow ray: by the path's pass weights if it has them, else by the receiver's split. */
+ccl_device_inline void photon_gather_write_light_passes(KernelGlobals kg,
+                                                        ConstIntegratorState state,
+                                                        const uint32_t path_flag,
+                                                        const Spectrum contribution,
+                                                        const Spectrum diffuse,
+                                                        const Spectrum glossy,
+                                                        ccl_global float *ccl_restrict buffer)
+{
+  Spectrum diffuse_part;
+  Spectrum glossy_part;
+  if (path_flag & PATH_RAY_SURFACE_PASS) {
+    const Spectrum diffuse_weight = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+    const Spectrum glossy_weight = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+    diffuse_part = diffuse_weight * contribution;
+    glossy_part = glossy_weight * contribution;
+  }
+  else if (path_flag & PATH_RAY_VOLUME_PASS) {
+    if (kernel_data.film.pass_volume_indirect != PASS_UNUSED) {
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_volume_indirect, contribution);
+    }
+    return;
+  }
+  else {
+    diffuse_part = diffuse;
+    glossy_part = glossy;
+  }
+
+  if (kernel_data.film.pass_glossy_indirect != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_glossy_indirect, glossy_part);
+  }
+  if (kernel_data.film.pass_transmission_indirect != PASS_UNUSED) {
+    /* What isn't diffuse or glossy, as in stock. */
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_transmission_indirect,
+                             contribution - diffuse_part - glossy_part);
+  }
+  if (kernel_data.film.pass_diffuse_indirect != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_diffuse_indirect, diffuse_part);
+  }
+}
+
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
- * combined and Caustics passes. Kept out of line so the surface kernel is unchanged when the
- * photon pass is off. */
+ * combined and Caustics passes, and to the light passes and light groups if the scene has them.
+ * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
 ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
                                                          ConstIntegratorState state,
                                                          ccl_private ShaderData *sd,
@@ -177,12 +312,39 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     return;
   }
 
-  const Spectrum L = photon_gather(kg, sd, map);
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  /* Light passes and light groups get photon light where film_write_direct_light() puts the light
+   * of camera paths: not on a path that has hit a shadow catcher. */
+  const bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
+                        !(path_flag & PATH_RAY_SHADOW_CATCHER_HIT);
+  const bool write_light_passes = any_pass &&
+                                  (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES);
+  const bool write_lightgroups = any_pass && kernel_data.film.pass_lightgroup != PASS_UNUSED;
+
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+
+  PhotonGatherPasses passes;
+  Spectrum L;
+  if (write_light_passes || write_lightgroups) {
+    passes.split = write_light_passes && !(path_flag & PATH_RAY_ANY_PASS);
+    passes.diffuse = zero_spectrum();
+    passes.glossy = zero_spectrum();
+    passes.lightgroups = write_lightgroups;
+    passes.num_lightgroups = 0;
+    passes.buffer = buffer;
+    passes.throughput = throughput;
+    passes.intensity = map->intensity;
+    L = photon_gather<true>(kg, sd, map, &passes);
+  }
+  else {
+    L = photon_gather<false>(kg, sd, map, nullptr);
+  }
   if (is_zero(L)) {
     return;
   }
 
-  Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L;
+  Spectrum contribution = throughput * L;
   if (map->intensity != 1.0f) {
     /* Intensity, an artistic choice: skipped at 1, so the default is exactly the estimate. */
     contribution *= map->intensity;
@@ -192,14 +354,32 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
    * values are removed. */
   contribution = ensure_finite(contribution);
 
-  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
-  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   const int sample = INTEGRATOR_STATE(state, path, sample);
 
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
+  }
+
+  if (write_light_passes) {
+    Spectrum diffuse = zero_spectrum();
+    Spectrum glossy = zero_spectrum();
+    if (passes.split) {
+      diffuse = photon_gather_contribution(
+          throughput, passes.diffuse, map->inv_kernel_area, map->intensity);
+      glossy = photon_gather_contribution(
+          throughput, passes.glossy, map->inv_kernel_area, map->intensity);
+    }
+    photon_gather_write_light_passes(kg, state, path_flag, contribution, diffuse, glossy, buffer);
+  }
+  if (write_lightgroups) {
+    for (int i = 0; i < passes.num_lightgroups; i++) {
+      film_write_pass_spectrum(
+          buffer + kernel_data.film.pass_lightgroup + 3 * passes.lightgroup[i],
+          photon_gather_contribution(
+              throughput, passes.lightgroup_light[i], map->inv_kernel_area, map->intensity));
+    }
   }
 }
 
