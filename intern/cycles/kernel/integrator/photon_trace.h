@@ -280,12 +280,15 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
  * N(D) being the number of cones that contain D (all of them for a sphere around the light). With
  * a < 1 every direction the light's own sampling can give keeps a non-zero density, so caustics of
  * surfaces that aren't ticked stay correct, only noisier; a direction the light can't emit in gets
- * zero weight from the light's evaluation, as without aiming. Sun lights aim with their start
- * point instead (photon_sun_start_aimed()). */
+ * zero weight from the light's evaluation, as without aiming. With a < 1 a sphere around the
+ * emission point (a ticked floor or room around the light) is left out of the mixture: aiming at
+ * it would only spread photons over every direction. If no sphere is left, the photon samples
+ * its light alone, with the density pdf_light. Sun lights aim with their start point instead
+ * (photon_sun_start_aimed()). */
 
 /* The cone of directions from P that meet caster k's bounding sphere grown by `grow`. A photon
  * computes the cones of all casters once (photon_aim_cones()), for sampling and for the density.
- */
+ * A cone with no solid angle is neither sampled nor counted. */
 struct PhotonAimCone {
   float3 axis;
   /* Cosine of the half angle, -1 if P lies inside the sphere (every direction). */
@@ -312,7 +315,8 @@ ccl_device_inline bool photon_aim_cone_contains(const ccl_private PhotonAimCone 
 ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEmit *emit,
                                                 const int k,
                                                 const float3 P,
-                                                const float grow)
+                                                const float grow,
+                                                const bool skip_inside)
 {
   PhotonAimCone cone;
   const float3 to_center = float3(emit->casters[k].center) - P;
@@ -323,7 +327,7 @@ ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEm
     cone.cos_angle = -1.0f;
     cone.sin_angle_sq = 0.0f;
     cone.one_minus_cos_angle = 2.0f;
-    cone.solid_angle = 4.0f * M_PI_F;
+    cone.solid_angle = skip_inside ? 0.0f : 4.0f * M_PI_F;
     return cone;
   }
   const float sin_sq = sqr(radius) / dist_sq;
@@ -336,16 +340,17 @@ ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEm
   return cone;
 }
 
-/* The cones of all casters from P, computed once per photon. Returns the sum of their solid
- * angles. */
+/* The cones of all casters from P, computed once per photon, without the spheres around P if
+ * skip_inside. Returns the sum of their solid angles. */
 ccl_device_inline float photon_aim_cones(const ccl_private KernelPhotonEmit *emit,
                                          const float3 P,
                                          const float grow,
+                                         const bool skip_inside,
                                          ccl_private PhotonAimCone *cones)
 {
   float total = 0.0f;
   for (int k = 0; k < emit->num_casters; k++) {
-    cones[k] = photon_aim_cone(emit, k, P, grow);
+    cones[k] = photon_aim_cone(emit, k, P, grow, skip_inside);
     total += cones[k].solid_angle;
   }
   return total;
@@ -472,7 +477,13 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
                                             ccl_private float *pdf)
 {
   PhotonAimCone cones[PHOTON_MAX_CASTERS];
-  const float total = photon_aim_cones(emit, P, grow, cones);
+  const float total = photon_aim_cones(emit, P, grow, a < 1.0f, cones);
+  if (a < 1.0f && total == 0.0f) {
+    /* Every caster's sphere contains P: the light's own sampling alone. */
+    *D = photon_emit_direction_sample(type, N, cos_cone, rand_direction);
+    *pdf = photon_emit_direction_pdf(type, N, cos_cone, *D);
+    return *pdf > 0.0f;
+  }
 
   const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
   int picked = -1;
