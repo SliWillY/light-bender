@@ -63,8 +63,9 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
-  /* Choose the emitting lights and their probabilities from the scene's lights, and take what
-   * emission and the gather need from params (scene data, Casters, Intensity). */
+  /* Choose the emitting lights, their probabilities and how often each aims at the casters from
+   * the scene's lights, and take what emission and the gather need from params (scene data,
+   * Casters, Intensity). */
   void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
@@ -86,8 +87,9 @@ class PhotonCausticsPass {
  private:
   vector<int> light_ids_;
   vector<float> light_cdf_;
+  /* Probability that a photon of each emitting light aims at the casters. */
+  vector<float> light_aim_probability_;
   PhotonCausticsSceneData scene_;
-  float aim_probability_ = 0.0f;
   bool casters_selected_ = false;
 
   vector<KernelPhoton> photons_;

@@ -187,6 +187,45 @@ static bool photon_caustics_light_cast(const Scene *scene, PhotonCausticsSceneDa
   return any;
 }
 
+/* Whether a photon leaving the light can meet the caster's bounding sphere on its first segment,
+ * which is what aiming needs. Only what is certain counts as out of reach: an area light emits on
+ * the side its normal points to, so not at a sphere behind its plane, and a spot light inside its
+ * cone (the wider one under non-uniform scale, as photon_emit_point_light() samples it), which
+ * must overlap the cone photons aim at: from the centre toward the sphere grown by the light's
+ * radius. Spread, blend and blockers are left to the photons. Point lights and suns reach every
+ * caster. */
+static bool photon_caustics_light_reaches(const KernelLight &klight,
+                                          const KernelPhotonCaster &caster)
+{
+  const float3 to_center = float3(caster.center) - float3(klight.co);
+  if (klight.type == LIGHT_AREA) {
+    return dot(to_center, float3(klight.area.dir)) > -caster.radius;
+  }
+  if (klight.type == LIGHT_SPOT) {
+    const float radius = caster.radius + klight.spot.radius;
+    const float distance = len(to_center);
+    if (!(distance > radius)) {
+      return true;
+    }
+    /* A milliradian more, so that rounding never puts a caster out of reach. */
+    const float angle = safe_acosf(dot(to_center, float3(klight.spot.dir)) / distance);
+    return angle <= safe_acosf(klight.spot.cos_half_larger_spread) +
+                        safe_asinf(radius / distance) + 1e-3f;
+  }
+  return true;
+}
+
+static bool photon_caustics_light_reaches_casters(const KernelLight &klight,
+                                                  const PhotonCausticsSceneData &data)
+{
+  for (int i = 0; i < data.num_casters; i++) {
+    if (photon_caustics_light_reaches(klight, data.casters[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
@@ -213,11 +252,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
 {
   light_ids_.clear();
   light_cdf_.clear();
+  light_aim_probability_.clear();
   scene_ = params.scene;
   casters_selected_ = params.casters_selected;
   kernel_map_.intensity = params.intensity;
   /* Casters: Selected traces only light toward the casters. */
-  aim_probability_ = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
+  const float aim_probability = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
 
   /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
@@ -234,7 +274,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    *
    * Only the real lights: portals are packed after them in the light array and most of their
    * kernel data is never written. With Casters: Selected only the ticked lights, and none if
-   * there is no caster to aim at. */
+   * there is no caster to aim at.
+   *
+   * A light that can't reach any caster (photon_caustics_light_reaches()) doesn't aim: every
+   * aimed photon would leave it in a direction it doesn't emit in. With Casters: All its photons
+   * sample the light as without casters, with Selected it emits none. */
   vector<float> power;
   const KernelLight *lights = device_scene->lights.data();
   const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
@@ -246,6 +290,13 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       continue;
     }
     const KernelLight &klight = lights[i];
+    const float light_aim_probability = photon_caustics_light_reaches_casters(klight, scene_) ?
+                                            aim_probability :
+                                            0.0f;
+    if (casters_selected_ && light_aim_probability == 0.0f) {
+      LOG_DEBUG << "Caustic photons: light " << i << " can't reach a caster: no photons";
+      continue;
+    }
     const float strength = (fabsf(klight.strength[0]) + fabsf(klight.strength[1]) +
                             fabsf(klight.strength[2])) /
                            3.0f;
@@ -268,6 +319,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       continue;
     }
     light_ids_.push_back(int(i));
+    light_aim_probability_.push_back(light_aim_probability);
     power.push_back(flux);
   }
 
@@ -289,6 +341,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   if (!light_ids_.empty()) {
     light_cdf_.back() = 1.0f;
   }
+  for (size_t i = 0; i < light_ids_.size(); i++) {
+    LOG_DEBUG << "Caustic photons: light " << light_ids_[i] << " emits "
+              << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, aim probability "
+              << light_aim_probability_[i];
+  }
 }
 
 KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
@@ -299,6 +356,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   KernelPhotonEmit emit;
   emit.light_ids = light_ids_.data();
   emit.light_cdf = light_cdf_.data();
+  emit.light_aim_probability = light_aim_probability_.data();
   emit.num_lights = int(light_ids_.size());
   emit.pass = uint(pass);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
@@ -306,7 +364,6 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.bounds_center = scene_.bounds_center;
   emit.bounds_radius = scene_.bounds_radius;
   emit.num_casters = scene_.num_casters;
-  emit.aim_probability = (scene_.num_casters > 0) ? aim_probability_ : 0.0f;
   for (int i = 0; i < scene_.num_casters; i++) {
     emit.casters[i] = scene_.casters[i];
   }

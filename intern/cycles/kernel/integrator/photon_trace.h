@@ -232,6 +232,9 @@ struct PhotonLight {
    * see the light (Light Falloff, Light Path's Ray Length): photon_light_connect() evaluates it
    * at the photon's first scattering vertex, and the photon's power at emission leaves it out. */
   bool shader_at_vertex;
+  /* Probability that the photon aims at the casters (KernelPhotonEmit::light_aim_probability);
+   * zero without casters, and for a light that can't reach any. */
+  float aim_probability;
   /* Start and direction of the photon's first segment. */
   float3 P;
   float3 D;
@@ -257,7 +260,8 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
 }
 
 /* Caster aiming (decisions D22, D25). With casters in the scene, a photon aims at them with
- * probability a (KernelPhotonEmit::aim_probability) and otherwise samples its light as without
+ * probability a (per light, KernelPhotonEmit::light_aim_probability; zero for a light that can't
+ * reach any caster, which then emits as without casters) and otherwise samples its light as without
  * casters. Aiming picks a caster's bounding sphere with probability proportional to the solid
  * angle Omega_k of the cone it fills seen from the light, then a direction uniform in that cone.
  * The photon's weight divides by the density of the mixture, in the same measure as the light's
@@ -434,10 +438,11 @@ ccl_device_inline float photon_emit_direction_pdf(const PhotonEmitDirection type
   return (one_minus_cos > 0.0f && dot(D, N) >= cos_cone) ? M_1_2PI_F / one_minus_cos : 0.0f;
 }
 
-/* Sample a photon's direction from P with the aiming mixture (see above) and return its density
- * in solid angle. Only called if the scene has casters. */
+/* Sample a photon's direction from P with the aiming mixture (see above), aiming with probability
+ * a, and return its density in solid angle. Only called if a > 0. */
 ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *emit,
                                             const uint photon_index,
+                                            const float a,
                                             const float3 P,
                                             const float grow,
                                             const PhotonEmitDirection type,
@@ -447,7 +452,6 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
                                             ccl_private float3 *D,
                                             ccl_private float *pdf)
 {
-  const float a = emit->aim_probability;
   const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
   int picked = -1;
   if (rand_aim < a) {
@@ -463,7 +467,7 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
   return *pdf > 0.0f;
 }
 
-/* Start point of a sun's photon traveling along D, with casters: on the plane through O
+/* Start point of a sun's photon traveling along D, with casters (a > 0): on the plane through O
  * perpendicular to D, O lying outside the scene's bounding sphere (radius R) as without casters.
  * With probability a the point lies on a caster's disk, its bounding sphere projected onto the
  * plane along D, picked in proportion to its area; otherwise on the scene's disk, as without
@@ -475,12 +479,12 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
  * N(x) being the number of caster disks that contain x. */
 ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
+                                       const float a,
                                        const float3 D,
                                        const float2 rand_position,
                                        ccl_private float3 *P,
                                        ccl_private float *pdf_area)
 {
-  const float a = emit->aim_probability;
   const float radius = emit->bounds_radius;
   const float3 O = float3(emit->bounds_center) - D * radius;
 
@@ -561,11 +565,12 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
   const float2 rand_direction = photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION);
   float3 D;
   float pdf_direction;
-  if (emit->num_casters == 0) {
+  if (light->aim_probability == 0.0f) {
     sample_cos_hemisphere(Ng, rand_direction, &D, &pdf_direction);
   }
   else if (!photon_emit_direction_aimed(emit,
                                         photon_index,
+                                        light->aim_probability,
                                         P,
                                         0.0f,
                                         PHOTON_EMIT_COSINE,
@@ -635,13 +640,14 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
   const float2 rand_direction = photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION);
   float3 D;
   float pdf_direction;
-  if (emit->num_casters != 0) {
+  if (light->aim_probability != 0.0f) {
     /* Aimed from the centre, at the casters' spheres grown by the radius: the lines of the light
      * along a direction pass within r of the centre, so some of them meet a caster exactly if the
      * direction lies in that cone. */
     const bool is_spot = (klight->type == LIGHT_SPOT);
     if (!photon_emit_direction_aimed(emit,
                                      photon_index,
+                                     light->aim_probability,
                                      klight->co,
                                      radius,
                                      is_spot ? PHOTON_EMIT_CONE : PHOTON_EMIT_SPHERE,
@@ -759,11 +765,14 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
   const float2 rand_position = photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION);
   float3 P;
   float pdf_area = 0.0f;
-  if (emit->num_casters == 0) {
+  const bool aimed = (light->aim_probability != 0.0f);
+  if (!aimed) {
     const float3 offset = disk_light_sample(D, rand_position) * radius;
     P = float3(emit->bounds_center) + offset - D * radius;
   }
-  else if (!photon_sun_start_aimed(emit, photon_index, D, rand_position, &P, &pdf_area)) {
+  else if (!photon_sun_start_aimed(
+               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area))
+  {
     return false;
   }
 
@@ -772,7 +781,7 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
   if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
     return false;
   }
-  if (emit->num_casters == 0) {
+  if (!aimed) {
     const float disk_area = M_PI_F * sqr(radius);
     *power = emission * (klight->sun.eval_fac * disk_area / (pdf_direction * light_pdf) *
                          emit->inv_num_paths);
@@ -1292,6 +1301,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
   PhotonLight light;
   light.id = light_id;
+  light.aim_probability = emit->light_aim_probability[light_index];
   light.shader_flags = klight->shader_id;
   light.is_delta = false;
   light.is_distant = false;

@@ -86,6 +86,11 @@ struct KernelPhotonEmit {
   const int *light_ids = nullptr;
   /* num_lights + 1 entries, from 0 to 1. */
   const float *light_cdf = nullptr;
+  /* Caster aiming (photon_aim_sample()), num_lights entries: a photon of that light aims at the
+   * casters' bounding spheres with this probability and otherwise samples its light as without
+   * casters. Zero for a light that can't reach any caster, and for every light if there are no
+   * casters: such a light emits as without aiming, and draws no random number for it. */
+  const float *light_aim_probability = nullptr;
   int num_lights = 0;
   /* Pass number, starting at 1. */
   uint pass = 0;
@@ -97,11 +102,8 @@ struct KernelPhotonEmit {
    * radius (photon_emit_sun_light()). */
   packed_float3 bounds_center = make_float3(0.0f, 0.0f, 0.0f);
   float bounds_radius = 0.0f;
-  /* Caster aiming (photon_aim_sample()): with casters, a photon aims at their bounding spheres
-   * with probability aim_probability and otherwise samples its light as without them. Without
-   * casters nothing changes, and no random number is drawn for aiming. */
+  /* Bounding spheres of the casters, which photons aim at. */
   int num_casters = 0;
-  float aim_probability = 0.0f;
   /* Casters: Selected. A photon is stored only after it has left a caster surface by a glossy,
    * transmission or transparent bounce, and only on objects that receive
    * (integrator_photon_trace()). */
