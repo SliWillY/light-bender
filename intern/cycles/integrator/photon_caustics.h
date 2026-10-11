@@ -27,13 +27,6 @@ struct PhotonCausticsParams {
    * photons of sun lights. */
   float3 bounds_center = zero_float3();
   float bounds_radius = 0.0f;
-
-  bool modified(const PhotonCausticsParams &other) const
-  {
-    return !(use == other.use && num_photons == other.num_photons && radius == other.radius &&
-             alpha == other.alpha && bounds_center == other.bounds_center &&
-             bounds_radius == other.bounds_radius);
-  }
 };
 
 /* Set params.bounds_center and bounds_radius from the scene's objects that photons can hit, or to
@@ -60,11 +53,6 @@ class PhotonCausticsPass {
   const KernelPhotonMap *kernel_map() const
   {
     return &kernel_map_;
-  }
-
-  int num_lights() const
-  {
-    return int(light_ids_.size());
   }
 
  private:
