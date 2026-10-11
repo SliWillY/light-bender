@@ -216,8 +216,8 @@ static bool photon_caustics_light_reaches(const KernelLight &klight,
     }
     /* A milliradian more, so that rounding never puts a caster out of reach. */
     const float angle = safe_acosf(dot(to_center, float3(klight.spot.dir)) / distance);
-    return angle <= safe_acosf(klight.spot.cos_half_larger_spread) +
-                        safe_asinf(radius / distance) + 1e-3f;
+    return angle <=
+           safe_acosf(klight.spot.cos_half_larger_spread) + safe_asinf(radius / distance) + 1e-3f;
   }
   return true;
 }

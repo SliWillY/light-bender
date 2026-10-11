@@ -261,11 +261,11 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
 
 /* Caster aiming (decisions D22, D25). With casters in the scene, a photon aims at them with
  * probability a (per light, KernelPhotonEmit::light_aim_probability; zero for a light that can't
- * reach any caster, which then emits as without casters) and otherwise samples its light as without
- * casters. Aiming picks a caster's bounding sphere with probability proportional to the solid
- * angle Omega_k of the cone it fills seen from the light, then a direction uniform in that cone.
- * The photon's weight divides by the density of the mixture, in the same measure as the light's
- * own:
+ * reach any caster, which then emits as without casters) and otherwise samples its light as
+ * without casters. Aiming picks a caster's bounding sphere with probability proportional to the
+ * solid angle Omega_k of the cone it fills seen from the light, then a direction uniform in that
+ * cone. The photon's weight divides by the density of the mixture, in the same measure as the
+ * light's own:
  *
  *   pdf(D) = (1 - a) pdf_light(D) + a N(D) / sum_k Omega_k,
  *
@@ -276,7 +276,8 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
  * point instead (photon_sun_start_aimed()). */
 
 /* The cone of directions from P that meet caster k's bounding sphere grown by `grow`. A photon
- * computes the cones of all casters once (photon_aim_cones()), for sampling and for the density. */
+ * computes the cones of all casters once (photon_aim_cones()), for sampling and for the density.
+ */
 struct PhotonAimCone {
   float3 axis;
   /* Cosine of the half angle, -1 if P lies inside the sphere (every direction). */
@@ -1493,11 +1494,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       break;
     }
 
-    /* Casters: Selected. The photon leaves a caster surface by a bounce that makes caustics, glossy
-     * or transmission (mirrors and smooth refraction included), or straight through a transparent
-     * closure (smooth thin glass is one for photons): stores further on are caustics of this
-     * surface. A diffuse bounce doesn't count. What it lights is no caustic of the caster: the
-     * paper label of a ticked bottle must not bring back the caustics of an unticked mirror. */
+    /* Casters: Selected. The photon leaves a caster surface by a bounce that makes caustics,
+     * glossy or transmission (mirrors and smooth refraction included), or straight through a
+     * transparent closure (smooth thin glass is one for photons): stores further on are caustics
+     * of this surface. A diffuse bounce doesn't count. What it lights is no caustic of the caster:
+     * the paper label of a ticked bottle must not bring back the caustics of an unticked mirror.
+     */
     if (emit->casters_selected && !(label & LABEL_DIFFUSE) && photon_surface_is_caster(kg, &sd)) {
       via_caster = true;
     }
