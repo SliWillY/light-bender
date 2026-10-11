@@ -539,6 +539,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   PathTraceWork::RenderStatistics statistics;
   double photon_time = 0.0;
   size_t num_stored = 0;
+  size_t num_capped = 0;
   int num_rendered = 0;
   for (int i = 0; i < num_samples; i++) {
     if (is_cancel_requested() || path_trace_work->get_device()->have_error()) {
@@ -551,12 +552,16 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
     photon_caustics_buffer_.clear();
+    /* Paths that ended because they had stored as many photons as one path can store. */
+    int num_capped_pass = 0;
     if (emit.num_lights > 0) {
-      path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
+      num_capped_pass = path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
     }
     num_stored += photon_caustics_buffer_.size();
+    num_capped += num_capped_pass;
     LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? num_paths : 0)
-              << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored";
+              << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored, "
+              << num_capped_pass << " paths ended at the photon limit per path";
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
@@ -575,6 +580,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
            << " photon paths, " << (num_rendered ? num_stored / num_rendered : 0)
            << " photons stored per pass, " << photon_time << " of " << work_time
            << " seconds spent on photons";
+  if (num_capped != 0) {
+    /* What such a path would have stored further on is missing from the render. */
+    LOG_INFO << "Caustic photons: " << num_capped
+             << " photon paths ended at the photon limit per path";
+  }
 
   render_scheduler_.report_path_trace_occupancy(render_work, statistics.occupancy);
   render_scheduler_.report_path_trace_time(render_work, work_time, is_cancel_requested());

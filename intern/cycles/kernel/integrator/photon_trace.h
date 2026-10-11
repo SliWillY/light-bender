@@ -907,7 +907,9 @@ ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
 }
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
- * photons and returns how many it stored. `state` is scratch space for shader evaluation. */
+ * photons and returns how many it stored. The path ends when it has stored that many, so a return
+ * value of `max_photons` tells the caller that the path may have been cut short. `state` is
+ * scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
@@ -1080,6 +1082,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.N = sd.Ng;
         photon.wi = sd.wi;
         photon.power = caustic_rgb;
+        if (num_stored == max_photons) {
+          /* The caller's buffer is full: nothing more can be stored, so stop tracing. */
+          break;
+        }
       }
     }
 

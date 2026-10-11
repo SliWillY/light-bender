@@ -464,9 +464,9 @@ void PathTraceWorkCPU::guiding_push_sample_data_to_global_storage(ThreadKernelGl
 }
 #endif
 
-void PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
-                                     const int num_paths,
-                                     vector<KernelPhoton> &photons)
+int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
+                                    const int num_paths,
+                                    vector<KernelPhoton> &photons)
 {
   /* Fixed chunks, concatenated in chunk order: the result does not depend on the number of
    * threads or on scheduling. */
@@ -474,6 +474,8 @@ void PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
   constexpr int max_photons_per_path = 64;
   const int num_chunks = divide_up(num_paths, chunk_size);
   vector<vector<KernelPhoton>> chunk_photons(num_chunks);
+  /* Paths that filled their buffer: the kernel ends a path there, so it may be cut short. */
+  vector<int> chunk_num_capped(num_chunks, 0);
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   local_arena.execute([&]() {
@@ -492,6 +494,9 @@ void PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
         const int num = kernels_.integrator_photon_trace(
             kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path);
         out.insert(out.end(), path_photons, path_photons + num);
+        if (num == max_photons_per_path) {
+          chunk_num_capped[chunk]++;
+        }
       }
     });
   });
@@ -504,6 +509,12 @@ void PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
   for (const vector<KernelPhoton> &chunk : chunk_photons) {
     photons.insert(photons.end(), chunk.begin(), chunk.end());
   }
+
+  int num_capped = 0;
+  for (const int chunk_capped : chunk_num_capped) {
+    num_capped += chunk_capped;
+  }
+  return num_capped;
 }
 
 void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)

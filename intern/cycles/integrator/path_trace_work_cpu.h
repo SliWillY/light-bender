@@ -74,9 +74,9 @@ class PathTraceWorkCPU : public PathTraceWork {
   {
     return true;
   }
-  void trace_photons(const KernelPhotonEmit &emit,
-                     const int num_paths,
-                     vector<KernelPhoton> &photons) override;
+  int trace_photons(const KernelPhotonEmit &emit,
+                    const int num_paths,
+                    vector<KernelPhoton> &photons) override;
   void set_photon_map(const KernelPhotonMap *map) override;
 
  protected:
