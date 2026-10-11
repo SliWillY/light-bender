@@ -747,8 +747,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
              "photons aim at the ticked casters; the others leave the lights as usual, so the caustics "
              "of unticked surfaces stay correct, only noisier"),
             ('SELECTED', "Selected",
-             "Only ticked casters make caustics, only from lights with Cast Photon Caustics and only on "
-             "objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
+             "Only ticked casters make caustics, by what they reflect glossily, refract or let through "
+             "(not by what they scatter diffusely), only from lights with Cast Photon Caustics and only "
+             "on objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
              "Refractive Caustics off. All photons aim at the casters' bounds from the ticked lights, so "
              "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic"),
         ),

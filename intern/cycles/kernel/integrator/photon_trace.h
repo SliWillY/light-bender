@@ -13,9 +13,10 @@
  * spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by the density of
  * the mixture: the expected result is unchanged, only where the photons go. With Casters:
  * Selected, photons come only from the ticked lights, all of them aim at the casters, and only
- * light that has left a caster surface is stored, on objects that receive. So a caster that a
- * ticked light reaches only indirectly (via a wall or an unticked mirror) gets no caustic in that
- * mode.
+ * light that has left a caster surface by a glossy, transmission or transparent bounce is stored,
+ * on objects that receive: what a caster scatters diffusely makes no caustics in that mode. So a
+ * caster that a ticked light reaches only indirectly (via a wall or an unticked mirror) gets no
+ * caustic in that mode.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -1343,7 +1344,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   bool terminate_after_store = false;
   /* Whether the photon has scattered off a surface (transparent pass-through doesn't count). */
   bool scattered = false;
-  /* Casters: Selected: whether the photon has left a vertex on a caster surface. */
+  /* Casters: Selected: whether the photon has left a caster surface by a glossy, transmission or
+   * transparent bounce. */
   bool via_caster = false;
 
   const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
@@ -1413,9 +1415,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * the dispersion switch the throughput can have negative channels (spectral colors lie
      * outside the RGB gamut), and those must average out exactly as they do on camera paths.
      * Non-finite photons are not stored: one would make every gather that finds it non-finite.
-     * With Casters: Selected, only light that has left a caster surface is stored, and only on
-     * objects that receive: the caustics of other surfaces drop out, as with the caustics cut
-     * alone. */
+     * With Casters: Selected, only light that has left a caster surface by a glossy, transmission
+     * or transparent bounce is stored, and only on objects that receive: the caustics of other
+     * surfaces drop out, as with the caustics cut alone. */
     const bool store = !emit->casters_selected ||
                        (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE));
     if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
@@ -1438,12 +1440,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     if (terminate_after_store || !(sd.runtime_flag & SR_BSDF)) {
       break;
-    }
-
-    /* The photon leaves this vertex, by scattering or straight through a transparent closure
-     * (smooth thin glass is one for photons): stores further on are caustics of this surface. */
-    if (emit->casters_selected && photon_surface_is_caster(kg, &sd)) {
-      via_caster = true;
     }
 
     /* Sample the next direction with Cycles' closure sampling, from the photon's side. */
@@ -1472,6 +1468,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                                          avg_roughness_squared);
     if (pdf == 0.0f || bsdf_eval_is_zero(&sample_eval)) {
       break;
+    }
+
+    /* Casters: Selected. The photon leaves a caster surface by a bounce that makes caustics, glossy
+     * or transmission (mirrors and smooth refraction included), or straight through a transparent
+     * closure (smooth thin glass is one for photons): stores further on are caustics of this
+     * surface. A diffuse bounce doesn't count. What it lights is no caustic of the caster: the
+     * paper label of a ticked bottle must not bring back the caustics of an unticked mirror. */
+    if (emit->casters_selected && !(label & LABEL_DIFFUSE) && photon_surface_is_caster(kg, &sd)) {
+      via_caster = true;
     }
 
     /* The vertex as the photon sees it; sd is shaded again below. */

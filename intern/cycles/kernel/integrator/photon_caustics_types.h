@@ -102,8 +102,9 @@ struct KernelPhotonEmit {
    * casters nothing changes, and no random number is drawn for aiming. */
   int num_casters = 0;
   float aim_probability = 0.0f;
-  /* Casters: Selected. A photon is stored only after it has left a caster surface, and only on
-   * objects that receive (integrator_photon_trace()). */
+  /* Casters: Selected. A photon is stored only after it has left a caster surface by a glossy,
+   * transmission or transparent bounce, and only on objects that receive
+   * (integrator_photon_trace()). */
   int casters_selected = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
