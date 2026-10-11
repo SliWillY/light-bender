@@ -17,6 +17,10 @@
 
 CCL_NAMESPACE_BEGIN
 
+static_assert(sizeof(KernelPhoton) == 56,
+              "KernelPhoton: 48 bytes of position, normal, direction and power, 8 of bounce "
+              "counts, light index and flags");
+
 /* Probability that a photon aims at the casters with Casters: All. The rest samples its light as
  * without casters, so the caustics of every surface stay correct; M0 validated 0.8. */
 static constexpr float PHOTON_AIM_PROBABILITY_ALL = 0.8f;
@@ -307,6 +311,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
                                 device_scene->lights.size());
   for (size_t i = 0; i < num_lights; i++) {
+    if (i > PHOTON_LIGHT_MASK) {
+      /* The photon record has PHOTON_LIGHT_BITS bits for the light's index. */
+      LOG_WARNING << "Caustic photons: only the first " << PHOTON_LIGHT_MASK + 1
+                  << " lights emit photons";
+      break;
+    }
     if (casters_selected_ &&
         (scene_.num_casters == 0 || i >= scene_.light_cast.size() || !scene_.light_cast[i]))
     {

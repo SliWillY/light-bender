@@ -18,7 +18,20 @@
 
 CCL_NAMESPACE_BEGIN
 
-/* A stored photon. */
+/* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits,
+ * PhotonFlag bits above. */
+#define PHOTON_LIGHT_BITS 24
+#define PHOTON_LIGHT_MASK ((1u << PHOTON_LIGHT_BITS) - 1u)
+
+enum PhotonFlag {
+  /* The photon's first scattering bounce is singular (a mirror or smooth refraction): camera
+   * paths reach the light from that vertex only by a BSDF-sampled ray that hits it. */
+  PHOTON_FLAG_SINGULAR_FIRST = (1 << 0),
+  /* The photon passed transparent surfaces before its first scattering vertex. */
+  PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT = (1 << 1),
+};
+
+/* A stored photon, 56 bytes. */
 struct KernelPhoton {
   /* Position on the surface. */
   packed_float3 P;
@@ -29,7 +42,23 @@ struct KernelPhoton {
   /* Flux carried by the part of the photon path that the caustics cut removes from camera
    * paths, already divided by the number of photon paths emitted in the pass. */
   packed_float3 power;
+  /* What a camera path that reaches the photon's surface adds to its bounce counts on its way back
+   * to the photon's first scattering vertex, where it connects to the light: the photon's
+   * scattering bounces after its first one, by kind as path_state_next() counts them (their sum is
+   * the total: photons don't scatter in volumes), and all its transparent bounces, those before
+   * its first scattering vertex included. Saturated at 255 (photon_count_saturate()). */
+  uint8_t diffuse_bounce;
+  uint8_t glossy_bounce;
+  uint8_t transmission_bounce;
+  uint8_t transparent_bounce;
+  /* Light index and PhotonFlag bits (PHOTON_LIGHT_BITS). */
+  uint light_flags;
 };
+
+ccl_device_inline uint8_t photon_count_saturate(const int count)
+{
+  return uint8_t(min(max(count, 0), 255));
+}
 
 /* Most photons one photon path stores. The path ends when it has stored that many
  * (integrator_photon_trace()), so what it would have stored further on is missing; the render

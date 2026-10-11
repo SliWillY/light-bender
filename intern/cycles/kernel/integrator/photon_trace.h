@@ -1390,6 +1390,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   /* Casters: Selected: whether the photon has left a caster surface by a glossy, transmission or
    * transparent bounce. */
   bool via_caster = false;
+  /* For the gather (KernelPhoton): the scattering bounces after the first, by kind, the
+   * transparent ones (volume boundaries don't count, as for camera paths) and PhotonFlag bits. */
+  int record_diffuse = 0;
+  int record_glossy = 0;
+  int record_transmission = 0;
+  int record_transparent = 0;
+  uint record_flags = 0;
 
   const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
                           PATH_RAY_VISIBILITY_TRANSMIT;
@@ -1474,6 +1481,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.N = sd.Ng;
         photon.wi = sd.wi;
         photon.power = caustic_rgb;
+        photon.diffuse_bounce = photon_count_saturate(record_diffuse);
+        photon.glossy_bounce = photon_count_saturate(record_glossy);
+        photon.transmission_bounce = photon_count_saturate(record_transmission);
+        photon.transparent_bounce = photon_count_saturate(record_transparent);
+        photon.light_flags = (uint(light.id) & PHOTON_LIGHT_MASK) |
+                             (record_flags << PHOTON_LIGHT_BITS);
         if (num_stored == max_photons) {
           /* The caller's buffer is full: nothing more can be stored, so stop tracing. */
           break;
@@ -1653,6 +1666,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     if (transparent) {
       /* Straight through, like camera paths: not a bounce. */
+      record_transparent++;
+      if (!scattered) {
+        record_flags |= PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT;
+      }
       if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
         break;
       }
@@ -1662,6 +1679,25 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       continue;
     }
     scattered = true;
+
+    /* A camera path makes the photon's bounces in reverse and connects to the light at the
+     * photon's first scattering vertex: that bounce isn't on its way there. */
+    if (first_vertex) {
+      if (label & LABEL_SINGULAR) {
+        record_flags |= PHOTON_FLAG_SINGULAR_FIRST;
+      }
+    }
+    else if (label & LABEL_REFLECT) {
+      if (label & LABEL_DIFFUSE) {
+        record_diffuse++;
+      }
+      else {
+        record_glossy++;
+      }
+    }
+    else {
+      record_transmission++;
+    }
 
     /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
      * next surface, but does not scatter again. */
