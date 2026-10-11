@@ -675,8 +675,9 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
 
 def photon_caustics_selected_ticked(context):
     """For photon caustics with Casters Selected: whether a caster (material or object) and a light
-    are ticked. A ticked material counts even if no object uses it. None if the file is too large
-    to check on every redraw."""
+    are ticked. A ticked material counts even if no object uses it. A ticked object counts if it has
+    geometry or instances a collection (the tick then applies to the instance's objects). None if the
+    file is too large to check on every redraw."""
     objects = context.view_layer.objects
     materials = bpy.data.materials
     if len(objects) + len(materials) > 1000:
@@ -686,7 +687,7 @@ def photon_caustics_selected_ticked(context):
     for ob in objects:
         if ob.type == 'LIGHT':
             light = light or ob.data.cycles.photon_caustics_cast
-        else:
+        elif has_geometry_visibility(ob):
             caster = caster or ob.cycles.photon_caustics_cast
         if caster and light:
             return True

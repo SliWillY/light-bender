@@ -306,8 +306,19 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   const bool is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
   object->set_is_caustics_receiver(is_caustics_receiver);
 
-  object->set_photon_caustics_cast(get_boolean(cobject, "photon_caustics_cast"));
-  object->set_photon_caustics_receive(get_boolean(cobject, "photon_caustics_receive"));
+  /* For an instance the instancer's settings count too, as for the shadow catcher: Cast on an
+   * Empty that instances a collection makes every object of the instance a caster, Receive off
+   * there turns it off for all of them. */
+  bool photon_caustics_cast = get_boolean(cobject, "photon_caustics_cast");
+  bool photon_caustics_receive = get_boolean(cobject, "photon_caustics_receive");
+  if (b_parent != &b_ob) {
+    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
+    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
+    photon_caustics_cast |= get_boolean(cparent, "photon_caustics_cast");
+    photon_caustics_receive &= get_boolean(cparent, "photon_caustics_receive");
+  }
+  object->set_photon_caustics_cast(photon_caustics_cast);
+  object->set_photon_caustics_receive(photon_caustics_receive);
 
   object->set_is_bake_target(b_ob_info.real_object == b_bake_target);
 
