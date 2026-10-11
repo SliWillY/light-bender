@@ -713,7 +713,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "ignore light and shadow linking and a light's Cast Shadow and Max Bounces. They see "
         "objects by their Diffuse, Glossy and Transmission visibility on every bounce and ignore "
         "Camera and Shadow visibility: objects visible only to the camera get no caustics, and "
-        "shadow-only light blockers don't block photons",
+        "shadow-only light blockers don't block photons. Photons count their bounces from the "
+        "light only: with lowered Light Paths limits they add caustics that path tracing would "
+        "cut (the default limits are unaffected; to be fixed in M2)",
         default=False,
     )
 

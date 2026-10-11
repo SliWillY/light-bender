@@ -72,6 +72,11 @@
  * while photons always apply the cut there: caustics seen via hair are counted twice (OSL hair
  * closures are cut).
  *
+ * Limit: bounce limits. Photons count their bounces from the light, and the gather ignores the
+ * camera path's own counts: the two sides of a caustic path are never added up. With lowered
+ * Light Paths limits (Total 4 through a pane, Diffuse 0) photons therefore add caustics that path
+ * tracing would cut. The default limits are unaffected. A fix is planned for M2.
+ *
  * Limits on the light side, where photons don't do what camera paths do:
  * - A light's Cast Shadow off: geometry between the light and the first scattering vertex still
  *   blocks photons. A light's Max Bounces is ignored. Light and shadow linking are ignored.
