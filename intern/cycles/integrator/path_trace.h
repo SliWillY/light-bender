@@ -9,8 +9,8 @@
 #include "integrator/denoiser.h"
 #include "integrator/guiding.h"
 #include "integrator/pass_accessor.h"
-#include "integrator/photon_caustics.h"
 #include "integrator/path_trace_work.h"
+#include "integrator/photon_caustics.h"
 #include "integrator/work_balancer.h"
 
 #include "session/buffers.h"
