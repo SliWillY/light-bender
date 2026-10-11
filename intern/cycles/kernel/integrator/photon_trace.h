@@ -275,9 +275,24 @@ struct PhotonAimCone {
   float3 axis;
   /* Cosine of the half angle, -1 if P lies inside the sphere (every direction). */
   float cos_angle;
+  /* Squared sine of the half angle. */
+  float sin_angle_sq;
   float one_minus_cos_angle;
   float solid_angle;
 };
+
+/* Whether the cone contains the unit direction D. Tested with the sine: the cosine of a small
+ * angle rounds to 1, so for a caster that looks tiny from the light (under about a thousandth of
+ * a radian) a cosine test would miss directions inside the cone, and a photon that the light's
+ * own sampling sent there would get too small a density. */
+ccl_device_inline bool photon_aim_cone_contains(const ccl_private PhotonAimCone *cone,
+                                                const float3 D)
+{
+  if (cone->cos_angle <= -1.0f) {
+    return true;
+  }
+  return dot(D, cone->axis) > 0.0f && len_squared(cross(D, cone->axis)) <= cone->sin_angle_sq;
+}
 
 ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEmit *emit,
                                                 const int k,
@@ -291,6 +306,7 @@ ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEm
   if (!(dist_sq > sqr(radius))) {
     cone.axis = make_float3(0.0f, 0.0f, 1.0f);
     cone.cos_angle = -1.0f;
+    cone.sin_angle_sq = 0.0f;
     cone.one_minus_cos_angle = 2.0f;
     cone.solid_angle = 4.0f * M_PI_F;
     return cone;
@@ -298,6 +314,7 @@ ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEm
   const float sin_sq = sqr(radius) / dist_sq;
   cone.axis = to_center / sqrtf(dist_sq);
   cone.cos_angle = safe_sqrtf(1.0f - sin_sq);
+  cone.sin_angle_sq = sin_sq;
   /* 1 - cos without cancellation for small cones. */
   cone.one_minus_cos_angle = sin_sq / (1.0f + cone.cos_angle);
   cone.solid_angle = M_2PI_F * cone.one_minus_cos_angle;
@@ -365,7 +382,7 @@ ccl_device float photon_aim_pdf(const ccl_private KernelPhotonEmit *emit,
   for (int k = 0; k < emit->num_casters; k++) {
     const PhotonAimCone cone = photon_aim_cone(emit, k, P, grow);
     total += cone.solid_angle;
-    if (cone.solid_angle > 0.0f && (k == picked || dot(D, cone.axis) >= cone.cos_angle)) {
+    if (cone.solid_angle > 0.0f && (k == picked || photon_aim_cone_contains(&cone, D))) {
       count++;
     }
   }
