@@ -741,8 +741,8 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
                     icon='STATUS_INFO')
             elif not ticked:
                 col.label_multiline(
-                    text="No caster (material or object) or no light has Cast Photon Caustics ticked: "
-                    "no caustics will render",
+                    text="No caster (material or object) or no light seems to have Cast Photon Caustics "
+                    "ticked: caustics may not render",
                     icon='STATUS_WARNING')
         # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
         # lights. Only area, point, spot and sun lights emit photons so far.
