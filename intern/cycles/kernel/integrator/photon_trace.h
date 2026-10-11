@@ -11,7 +11,10 @@
  * photon's bounce counts. Mesh and background emitters don't emit photons yet. If the scene has
  * casters (surfaces whose material or object is ticked), most photons aim at their bounding spheres
  * (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by the density of the
- * mixture: the expected result is unchanged, only where the photons go.
+ * mixture: the expected result is unchanged, only where the photons go. With Casters: Selected,
+ * photons come only from the ticked lights, all of them aim at the casters, and only light that
+ * has left a caster surface is stored, on objects that receive. So a caster that a ticked light
+ * reaches only indirectly (via a wall or an unticked mirror) gets no caustic in that mode.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -1216,6 +1219,14 @@ ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
                  photon_closure_sums_eval(sums);
 }
 
+/* Whether sd lies on a photon caster: its object or its material is ticked (decision D25). */
+ccl_device_inline bool photon_surface_is_caster(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  return (sd->object_flag & SD_OBJECT_PHOTON_CASTER) ||
+         (kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).photon_flags &
+          PHOTON_SHADER_CASTER);
+}
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. The path ends when it has stored that many, so a return
  * value of `max_photons` tells the caller that the path may have been cut short. `state` is
@@ -1313,6 +1324,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   bool terminate_after_store = false;
   /* Whether the photon has scattered off a surface (transparent pass-through doesn't count). */
   bool scattered = false;
+  /* Casters: Selected: whether the photon has left a vertex on a caster surface. */
+  bool via_caster = false;
 
   const uint visibility = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
                           PATH_RAY_VISIBILITY_TRANSMIT;
@@ -1380,8 +1393,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Store the part of the flux that camera paths with the cut cannot reach. No clamping: after
      * the dispersion switch the throughput can have negative channels (spectral colors lie
      * outside the RGB gamut), and those must average out exactly as they do on camera paths.
-     * Non-finite photons are not stored: one would make every gather that finds it non-finite. */
-    if (num_stored < max_photons && photon_shader_has_diffuse(&sd)) {
+     * Non-finite photons are not stored: one would make every gather that finds it non-finite.
+     * With Casters: Selected, only light that has left a caster surface is stored, and only on
+     * objects that receive: the caustics of other surfaces drop out, as with the caustics cut
+     * alone. */
+    const bool store = !emit->casters_selected ||
+                       (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE));
+    if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
@@ -1401,6 +1419,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     if (terminate_after_store || !(sd.runtime_flag & SR_BSDF)) {
       break;
+    }
+
+    /* The photon leaves this vertex, by scattering or straight through a transparent closure
+     * (smooth thin glass is one for photons): stores further on are caustics of this surface. */
+    if (emit->casters_selected && photon_surface_is_caster(kg, &sd)) {
+      via_caster = true;
     }
 
     /* Sample the next direction with Cycles' closure sampling, from the photon's side. */

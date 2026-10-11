@@ -5,6 +5,7 @@
 #include "integrator/photon_caustics.h"
 
 #include "scene/devicescene.h"
+#include "scene/light.h"
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -163,11 +164,47 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
            << PHOTON_MAX_CASTERS << " bounding spheres";
 }
 
+/* Cast Photon Caustics of each light in the device scene's light array (the real lights, as
+ * PhotonCausticsPass::update_lights() reads them). Returns whether any light has it on. */
+static bool photon_caustics_light_cast(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  const DeviceScene &dscene = scene->dscene;
+  const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
+                                dscene.lights.size());
+  data.light_cast.assign(num_lights, false);
+  bool any = false;
+  for (size_t i = 0; i < num_lights; i++) {
+    const int object_id = dscene.lights.data()[i].object_id;
+    if (object_id < 0 || object_id >= int(scene->objects.size())) {
+      continue;
+    }
+    const Geometry *geometry = scene->objects[object_id]->get_geometry();
+    if (geometry && geometry->is_light()) {
+      data.light_cast[i] = static_cast<const Light *>(geometry)->get_photon_caustics_cast();
+      any |= data.light_cast[i];
+    }
+  }
+  return any;
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
   photon_caustics_scene_bounds(scene, data);
   photon_caustics_casters(scene, data);
+  const bool any_light_cast = photon_caustics_light_cast(scene, data);
+
+  /* Called once per render, and again when the scene changes. */
+  if (params.casters_selected) {
+    if (data.num_casters == 0) {
+      LOG_WARNING << "Caustic photons: Casters is Selected, but no material or object is ticked as "
+                     "a caster (Cast Photon Caustics): no photon caustics render";
+    }
+    else if (!any_light_cast) {
+      LOG_WARNING << "Caustic photons: Casters is Selected, but no area, point, spot or sun light "
+                     "has Cast Photon Caustics on: no photon caustics render";
+    }
+  }
 }
 
 void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
@@ -176,7 +213,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   light_ids_.clear();
   light_cdf_.clear();
   scene_ = params.scene;
-  aim_probability_ = PHOTON_AIM_PROBABILITY_ALL;
+  casters_selected_ = params.casters_selected;
+  /* Casters: Selected traces only light toward the casters. */
+  aim_probability_ = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
 
   /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
@@ -192,12 +231,18 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * area. The shader, spread and blend are accounted for per photon.
    *
    * Only the real lights: portals are packed after them in the light array and most of their
-   * kernel data is never written. */
+   * kernel data is never written. With Casters: Selected only the ticked lights, and none if
+   * there is no caster to aim at. */
   vector<float> power;
   const KernelLight *lights = device_scene->lights.data();
   const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
                                 device_scene->lights.size());
   for (size_t i = 0; i < num_lights; i++) {
+    if (casters_selected_ && (scene_.num_casters == 0 || i >= scene_.light_cast.size() ||
+                              !scene_.light_cast[i]))
+    {
+      continue;
+    }
     const KernelLight &klight = lights[i];
     const float strength = (fabsf(klight.strength[0]) + fabsf(klight.strength[1]) +
                             fabsf(klight.strength[2])) /
@@ -263,6 +308,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   for (int i = 0; i < scene_.num_casters; i++) {
     emit.casters[i] = scene_.casters[i];
   }
+  emit.casters_selected = casters_selected_;
   return emit;
 }
 

@@ -33,6 +33,8 @@ struct PhotonCausticsSceneData {
   /* Bounding spheres of the caster objects, which photons aim at. */
   int num_casters = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
+  /* Cast Photon Caustics of each light in the device scene's light array, for Casters: Selected. */
+  vector<bool> light_cast;
 };
 
 /* Settings of the caustic photon pass. */
@@ -54,7 +56,8 @@ struct PhotonCausticsParams {
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
- * update. */
+ * update. With Casters: Selected and no caster or no light ticked, warns that no photon caustics
+ * render. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
@@ -85,6 +88,7 @@ class PhotonCausticsPass {
   vector<float> light_cdf_;
   PhotonCausticsSceneData scene_;
   float aim_probability_ = 0.0f;
+  bool casters_selected_ = false;
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;
