@@ -767,6 +767,8 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
     if (light_sample_shader_eval_forward(kg, state, light->id, P, -light->D, *t, 0.5f, *eval) !=
         SHADER_EVAL_OK)
     {
+      /* SHADER_EVAL_CACHE_MISS, which never happens on CPU. On GPU the photon must be retried
+       * after the cache is filled, never dropped: dropping it loses caustic light (M4). */
       return false;
     }
     return !is_zero(*eval);
@@ -794,6 +796,7 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
           kg, state, light->id, P, -light->D, t_light, camera_ray.time, emission) !=
       SHADER_EVAL_OK)
   {
+    /* SHADER_EVAL_CACHE_MISS: on GPU retry, never drop (see above). */
     return false;
   }
   *eval = emission * light_eval.eval_fac;
