@@ -183,8 +183,14 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   }
 
   Spectrum contribution = INTEGRATOR_STATE(state, path, throughput) * L;
-  /* Photon light has bounced at least once before reaching this vertex. */
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, path, bounce) + 1);
+  if (map->intensity != 1.0f) {
+    /* Intensity, an artistic choice: skipped at 1, so the default is exactly the estimate. */
+    contribution *= map->intensity;
+  }
+  /* Not clamped (decision D26): photon light is a smooth density estimate, not a firefly, and
+   * Clamp Indirect would flatten every bright caustic. As for camera path samples, non-finite
+   * values are removed. */
+  contribution = ensure_finite(contribution);
 
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);

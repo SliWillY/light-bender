@@ -48,6 +48,8 @@ struct KernelPhotonMap {
   float inv_kernel_area = 0.0f;
   /* Half thickness of the disk kernel, PHOTON_GATHER_HALF_THICKNESS * r (see photon_gather()). */
   float half_thickness = 0.0f;
+  /* Multiplier on gathered light (scene setting Intensity); 1 is physically correct. */
+  float intensity = 1.0f;
 };
 
 /* KernelShader::photon_flags. */

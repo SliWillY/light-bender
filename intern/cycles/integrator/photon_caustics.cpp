@@ -214,6 +214,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   light_cdf_.clear();
   scene_ = params.scene;
   casters_selected_ = params.casters_selected;
+  kernel_map_.intensity = params.intensity;
   /* Casters: Selected traces only light toward the casters. */
   aim_probability_ = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
 
