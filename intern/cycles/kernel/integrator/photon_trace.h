@@ -275,7 +275,8 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
  * zero weight from the light's evaluation, as without aiming. Sun lights aim with their start
  * point instead (photon_sun_start_aimed()). */
 
-/* The cone of directions from P that meet caster k's bounding sphere grown by `grow`. */
+/* The cone of directions from P that meet caster k's bounding sphere grown by `grow`. A photon
+ * computes the cones of all casters once (photon_aim_cones()), for sampling and for the density. */
 struct PhotonAimCone {
   float3 axis;
   /* Cosine of the half angle, -1 if P lies inside the sphere (every direction). */
@@ -326,19 +327,31 @@ ccl_device_inline PhotonAimCone photon_aim_cone(const ccl_private KernelPhotonEm
   return cone;
 }
 
-/* Sample a direction from P toward the casters. Returns false if no cone has a solid angle. */
+/* The cones of all casters from P, computed once per photon. Returns the sum of their solid
+ * angles. */
+ccl_device_inline float photon_aim_cones(const ccl_private KernelPhotonEmit *emit,
+                                         const float3 P,
+                                         const float grow,
+                                         ccl_private PhotonAimCone *cones)
+{
+  float total = 0.0f;
+  for (int k = 0; k < emit->num_casters; k++) {
+    cones[k] = photon_aim_cone(emit, k, P, grow);
+    total += cones[k].solid_angle;
+  }
+  return total;
+}
+
+/* Sample a direction toward the casters from their cones, whose solid angles sum to `total`.
+ * Returns false if no cone has a solid angle. */
 ccl_device bool photon_aim_sample(const ccl_private KernelPhotonEmit *emit,
-                                  const float3 P,
-                                  const float grow,
+                                  const ccl_private PhotonAimCone *cones,
+                                  const float total,
                                   const float rand_pick,
                                   const float2 rand_direction,
                                   ccl_private float3 *D,
                                   ccl_private int *picked)
 {
-  float total = 0.0f;
-  for (int k = 0; k < emit->num_casters; k++) {
-    total += photon_aim_cone(emit, k, P, grow).solid_angle;
-  }
   if (!(total > 0.0f)) {
     return false;
   }
@@ -349,7 +362,7 @@ ccl_device bool photon_aim_sample(const ccl_private KernelPhotonEmit *emit,
   float sum = 0.0f;
   int pick = -1;
   for (int k = 0; k < emit->num_casters; k++) {
-    const float solid_angle = photon_aim_cone(emit, k, P, grow).solid_angle;
+    const float solid_angle = cones[k].solid_angle;
     if (solid_angle > 0.0f) {
       pick = k;
       sum += solid_angle;
@@ -359,7 +372,7 @@ ccl_device bool photon_aim_sample(const ccl_private KernelPhotonEmit *emit,
     }
   }
 
-  const PhotonAimCone cone = photon_aim_cone(emit, pick, P, grow);
+  const PhotonAimCone cone = cones[pick];
   if (cone.cos_angle <= -1.0f) {
     *D = sample_uniform_sphere(rand_direction);
   }
@@ -377,17 +390,14 @@ ccl_device bool photon_aim_sample(const ccl_private KernelPhotonEmit *emit,
  * sum of their solid angles. The cone D was sampled from (`picked`, or -1) counts whatever
  * rounding says, so an aimed photon never gets a zero density. */
 ccl_device float photon_aim_pdf(const ccl_private KernelPhotonEmit *emit,
-                                const float3 P,
-                                const float grow,
+                                const ccl_private PhotonAimCone *cones,
+                                const float total,
                                 const float3 D,
                                 const int picked)
 {
-  float total = 0.0f;
   int count = 0;
   for (int k = 0; k < emit->num_casters; k++) {
-    const PhotonAimCone cone = photon_aim_cone(emit, k, P, grow);
-    total += cone.solid_angle;
-    if (cone.solid_angle > 0.0f && (k == picked || photon_aim_cone_contains(&cone, D))) {
+    if (cones[k].solid_angle > 0.0f && (k == picked || photon_aim_cone_contains(&cones[k], D))) {
       count++;
     }
   }
@@ -452,10 +462,13 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
                                             ccl_private float3 *D,
                                             ccl_private float *pdf)
 {
+  PhotonAimCone cones[PHOTON_MAX_CASTERS];
+  const float total = photon_aim_cones(emit, P, grow, cones);
+
   const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
   int picked = -1;
   if (rand_aim < a) {
-    if (!photon_aim_sample(emit, P, grow, rand_aim / a, rand_direction, D, &picked)) {
+    if (!photon_aim_sample(emit, cones, total, rand_aim / a, rand_direction, D, &picked)) {
       return false;
     }
   }
@@ -463,7 +476,7 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
     *D = photon_emit_direction_sample(type, N, cos_cone, rand_direction);
   }
   *pdf = (1.0f - a) * photon_emit_direction_pdf(type, N, cos_cone, *D) +
-         a * photon_aim_pdf(emit, P, grow, *D, picked);
+         a * photon_aim_pdf(emit, cones, total, *D, picked);
   return *pdf > 0.0f;
 }
 
