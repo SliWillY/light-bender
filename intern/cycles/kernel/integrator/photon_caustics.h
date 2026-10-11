@@ -56,6 +56,81 @@ ccl_device_inline bool photon_shader_has_diffuse(const ccl_private ShaderData *s
   return false;
 }
 
+/* Bounce limits for photon light: the rule is in photon_trace.h's header. */
+
+/* The bounce counts of a camera path on arrival at x1, as path_state_next() leaves them. */
+ccl_device_inline bool photon_path_bounces_allow(KernelGlobals kg,
+                                                 const int bounce,
+                                                 const int diffuse,
+                                                 const int glossy,
+                                                 const int transmission)
+{
+  return bounce < kernel_data.integrator.max_bounce &&
+         diffuse < kernel_data.integrator.max_diffuse_bounce &&
+         glossy < kernel_data.integrator.max_glossy_bounce &&
+         transmission < kernel_data.integrator.max_transmission_bounce;
+}
+
+/* The transparent count of a camera path on arrival at the light: T crossings in all, some of
+ * them between x1 and the light if PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT. */
+ccl_device_inline bool photon_path_transparent_allows(KernelGlobals kg,
+                                                      const int transparent,
+                                                      const uint flags)
+{
+  const int limit = kernel_data.integrator.transparent_max_bounce;
+  if (!(flags & PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT)) {
+    return transparent == 0 || transparent < limit;
+  }
+  return transparent <= ((flags & PHOTON_FLAG_SINGULAR_FIRST) ? max(limit, 1) : limit);
+}
+
+/* A light's Max Bounces for a camera path with this total count at x1. */
+ccl_device_inline bool photon_light_bounces_allow(KernelGlobals kg,
+                                                  const int light,
+                                                  const int bounce,
+                                                  const uint flags)
+{
+  return (flags & PHOTON_FLAG_SINGULAR_FIRST) ||
+         !(float(bounce) > kernel_data_fetch(lights, light).max_bounces);
+}
+
+/* The camera path's bounce counts on arrival at the receiver. */
+struct PhotonGatherBounces {
+  int bounce;
+  int diffuse;
+  int glossy;
+  int transmission;
+  int transparent;
+};
+
+/* Whether the camera path at the receiver, bouncing there by a transmission or not, can use the
+ * photon's light under the bounce limits. Integer tests only. */
+ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
+                                                   const ccl_global KernelPhotonMap *map,
+                                                   const ccl_private PhotonGatherBounces *camera,
+                                                   const ccl_global KernelPhoton &photon,
+                                                   const bool receiver_transmits)
+{
+  const uint flags = photon.light_flags >> PHOTON_LIGHT_BITS;
+  const int bounce = camera->bounce + 1 + int(photon.diffuse_bounce) + int(photon.glossy_bounce) +
+                     int(photon.transmission_bounce);
+  if (!photon_path_bounces_allow(
+          kg,
+          bounce,
+          camera->diffuse + int(photon.diffuse_bounce) + (receiver_transmits ? 0 : 1),
+          camera->glossy + int(photon.glossy_bounce),
+          camera->transmission + int(photon.transmission_bounce) + (receiver_transmits ? 1 : 0)) ||
+      !photon_path_transparent_allows(
+          kg, camera->transparent + int(photon.transparent_bounce), flags))
+  {
+    return false;
+  }
+  /* The light's Max Bounces, read only when some emitting light's is that low. */
+  return !(float(bounce) > map->light_max_bounces_min) ||
+         photon_light_bounces_allow(
+             kg, int(photon.light_flags & PHOTON_LIGHT_MASK), bounce, flags);
+}
+
 /* Most light groups a gather sums separately; a photon of any further group is written at once
  * (photon_gather_lightgroup_add()). */
 #define PHOTON_GATHER_MAX_LIGHTGROUPS 8
@@ -131,6 +206,7 @@ template<bool use_passes>
 ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   ccl_private ShaderData *sd,
                                   const ccl_global KernelPhotonMap *map,
+                                  const ccl_private PhotonGatherBounces *camera,
                                   ccl_private PhotonGatherPasses *passes)
 {
   Spectrum L = zero_spectrum();
@@ -193,8 +269,16 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       }
 
       const float3 wo = float3(photon.wi);
-      const float cos_g = fabsf(dot(sd->Ng, wo));
+      const float cos_NgO = dot(sd->Ng, wo);
+      const float cos_g = fabsf(cos_NgO);
       if (cos_g <= 1e-4f) {
+        continue;
+      }
+
+      /* Bounce limits. The receiver's bounce is a transmission if the photon arrived on the other
+       * side from the camera path. */
+      const bool receiver_transmits = (cos_NgO > 0.0f) != (dot(sd->Ng, sd->wi) > 0.0f);
+      if (!photon_gather_bounces_allow(kg, map, camera, photon, receiver_transmits)) {
         continue;
       }
 
@@ -324,6 +408,13 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
   const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
 
+  PhotonGatherBounces camera;
+  camera.bounce = INTEGRATOR_STATE(state, path, bounce);
+  camera.diffuse = INTEGRATOR_STATE(state, path, diffuse_bounce);
+  camera.glossy = INTEGRATOR_STATE(state, path, glossy_bounce);
+  camera.transmission = INTEGRATOR_STATE(state, path, transmission_bounce);
+  camera.transparent = INTEGRATOR_STATE(state, path, transparent_bounce);
+
   PhotonGatherPasses passes;
   Spectrum L;
   if (write_light_passes || write_lightgroups) {
@@ -335,10 +426,10 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     passes.buffer = buffer;
     passes.throughput = throughput;
     passes.intensity = map->intensity;
-    L = photon_gather<true>(kg, sd, map, &passes);
+    L = photon_gather<true>(kg, sd, map, &camera, &passes);
   }
   else {
-    L = photon_gather<false>(kg, sd, map, nullptr);
+    L = photon_gather<false>(kg, sd, map, &camera, nullptr);
   }
   if (is_zero(L)) {
     return;

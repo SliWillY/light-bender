@@ -88,14 +88,45 @@
  * while photons always apply the cut there: caustics seen via hair are counted twice (OSL hair
  * closures are cut).
  *
- * Limit: bounce limits. Photons count their bounces from the light, and the gather ignores the
- * camera path's own counts: the two sides of a caustic path are never added up. With lowered
- * Light Paths limits (Total 4 through a pane, Diffuse 0) photons therefore add caustics that path
- * tracing would cut. The default limits are unaffected. A fix is planned for M2.
+ * Bounce limits (Light Paths and a light's Max Bounces).
+ * A caustic path is a camera path read backwards. The camera path reaches the photon's surface xn,
+ * bounces there (the receiver's bounce: a diffuse reflection if it arrives on the photon's side,
+ * else a transmission), makes the photon's bounces in reverse, xn-1 ... x2, and connects to the
+ * light at the photon's first scattering vertex x1, by light sampling or by a bounce whose ray
+ * hits the light. Photon light is used only where stock path tracing lets that camera path
+ * connect:
+ * - path_state_next() counts each bounce by kind (total, diffuse, glossy, transmission) and sets
+ *   PATH_RAY_TERMINATE_AFTER_TRANSPARENT when a count reaches its limit (the kernel's limits are
+ *   the Light Paths values plus one). The next surface is then shaded without closures
+ *   (surface_shader_eval()), so it neither samples a light nor bounces, while the ray of the
+ *   bounce that reached the limit still hits lights. So every count on arrival at x1 must be
+ *   below its limit.
+ * - A transparent crossing sets PATH_RAY_TERMINATE_ON_NEXT_SURFACE once the transparent count
+ *   reaches transparent_max_bounce (no plus one, but the first crossing counts as 1, so a limit of
+ *   0 acts as 1 there): a path arrives alive at x1 with T crossings if T is 0 or below the limit.
+ *   Past x1, light sampling's shadow ray passes at most limit - T transparent surfaces
+ *   (integrate_shadow_max_transparent_hits()), a BSDF-sampled ray max(limit, 1) - T.
+ * - A light's Max Bounces applies to light sampling only (light_sample(): the total count at x1
+ *   must not exceed it); a BSDF-sampled ray hits the light whatever its count.
+ * Where light sampling and BSDF sampling differ (a light's Max Bounces, a transparent limit of
+ * 0), photons follow light sampling at a non-singular x1 and BSDF sampling at a singular x1 (a
+ * mirror or smooth refraction, which only BSDF sampling reaches). Limit: past a light's Max
+ * Bounces, path tracing still gets the BSDF-sampled share of the light at a rough or diffuse x1
+ * (with multiple importance sampling), photons nothing.
+ *
+ * Example: Light Paths Total 2, a glass pane on a floor seen directly. The photon refracts at the
+ * pane's two faces x1 and x2 and lands on the floor x3. The camera path has no bounces at x3; the
+ * floor's bounce and x2's make 2 on arrival at x1, below the limit of 2 + 1, so the caustic
+ * renders. With Total 1 it doesn't, in path tracing as with photons. Seen through a mirror, the
+ * camera path has one glossy bounce more: Total 3 and Glossy 1 are then needed.
+ *
+ * KernelPhoton holds the photon's counts after x1, the gather tests each photon against the
+ * camera path's counts (photon_gather_bounces_allow()), and the trace stops where no camera path
+ * could use its photons any more (photon_trace_bounces_allow()).
  *
  * Limits on the light side, where photons don't do what camera paths do:
  * - A light's Cast Shadow off: geometry between the light and the first scattering vertex still
- *   blocks photons. A light's Max Bounces is ignored. Light and shadow linking are ignored.
+ *   blocks photons. Light and shadow linking are ignored.
  * - Object ray visibility: photons trace every segment with one mask (objects visible to Diffuse,
  *   Glossy or Transmission rays), where camera paths use each segment's ray type. An object
  *   visible only to the camera gets no caustics, a shadow-only blocker (a hidden light blocker)
@@ -1289,6 +1320,22 @@ ccl_device_inline bool photon_surface_is_caster(KernelGlobals kg, const ccl_priv
           PHOTON_SHADER_CASTER);
 }
 
+/* Whether a camera path with no bounces of its own at the receiver could use a photon with these
+ * counts (photon_gather_bounces_allow()), its receiver's bounce being a diffuse reflection or a
+ * transmission, whichever allows more. Transparent bounces are tested where they happen. */
+ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
+                                                  const ccl_private PhotonLight *light,
+                                                  const int diffuse,
+                                                  const int glossy,
+                                                  const int transmission,
+                                                  const uint flags)
+{
+  const int bounce = 1 + diffuse + glossy + transmission;
+  return (photon_path_bounces_allow(kg, bounce, diffuse + 1, glossy, transmission) ||
+          photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission + 1)) &&
+         photon_light_bounces_allow(kg, light->id, bounce, flags);
+}
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. The path ends when it has stored that many, so a return
  * value of `max_photons` tells the caller that the path may have been cut short. `state` is
@@ -1384,7 +1431,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int glossy_bounce = 0;
   int transmission_bounce = 0;
   int transparent_bounce = 0;
-  bool terminate_after_store = false;
   /* Whether the photon has scattered off a surface (transparent pass-through doesn't count). */
   bool scattered = false;
   /* Casters: Selected: whether the photon has left a caster surface by a glossy, transmission or
@@ -1422,11 +1468,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
 #endif
 
-    /* Volume boundaries are passed through. */
+    /* Volume boundaries are passed through. Like camera paths (path_state_volume_next()), not as
+     * a transparent bounce: the step limit bounds them. */
     if (sd.shader_flag & SD_HAS_ONLY_VOLUME) {
-      if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
-        break;
-      }
       ray.P = sd.P;
       ray.self.object = sd.object;
       ray.self.prim = sd.prim;
@@ -1494,7 +1538,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
     }
 
-    if (terminate_after_store || !(sd.runtime_flag & SR_BSDF)) {
+    if (!(sd.runtime_flag & SR_BSDF)) {
       break;
     }
 
@@ -1670,7 +1714,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if (!scattered) {
         record_flags |= PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT;
       }
-      if (++transparent_bounce >= kernel_data.integrator.transparent_max_bounce) {
+      transparent_bounce++;
+      /* No camera path passes more (photon_path_transparent_allows()). */
+      if (record_transparent > max(kernel_data.integrator.transparent_max_bounce, 1)) {
         break;
       }
       ray.P = P;
@@ -1699,24 +1745,26 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       record_transmission++;
     }
 
-    /* Bounce limits, as in path_state_next(): the photon still reaches (and is stored at) the
-     * next surface, but does not scatter again. */
+    /* The photon's own counts, for shading (the Light Path node's depth outputs). */
     bounce++;
-    if (bounce >= kernel_data.integrator.max_bounce) {
-      terminate_after_store = true;
-    }
     if (label & LABEL_REFLECT) {
       if (label & LABEL_DIFFUSE) {
-        if (++diffuse_bounce >= kernel_data.integrator.max_diffuse_bounce) {
-          terminate_after_store = true;
-        }
+        diffuse_bounce++;
       }
-      else if (++glossy_bounce >= kernel_data.integrator.max_glossy_bounce) {
-        terminate_after_store = true;
+      else {
+        glossy_bounce++;
       }
     }
-    else if (++transmission_bounce >= kernel_data.integrator.max_transmission_bounce) {
-      terminate_after_store = true;
+    else {
+      transmission_bounce++;
+    }
+
+    /* Bounce limits: stop once even a camera path that sees the next surface directly couldn't use
+     * the photons from there on (photon_gather_bounces_allow()). */
+    if (!photon_trace_bounces_allow(
+            kg, &light, record_diffuse, record_glossy, record_transmission, record_flags))
+    {
+      break;
     }
 
     /* Russian roulette on the relative throughputs, after the minimum number of bounces. The kept

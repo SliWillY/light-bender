@@ -711,12 +711,13 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "windows that are Transparent for diffuse rays) and OSL raytype() give approximate "
         "caustics. Caustics seen via hair (except OSL hair closures) and those through OSL's "
         "singular reflection() and refraction() are counted twice. Photons "
-        "ignore light and shadow linking and a light's Cast Shadow and Max Bounces. They see "
+        "ignore light and shadow linking and a light's Cast Shadow. They see "
         "objects by their Diffuse, Glossy and Transmission visibility on every bounce and ignore "
         "Camera and Shadow visibility: objects visible only to the camera get no caustics, and "
-        "shadow-only light blockers don't block photons. Photons count their bounces from the "
-        "light only: with lowered Light Paths limits they add caustics that path tracing would "
-        "cut (the default limits are unaffected; to be fixed in M2). On coarse smooth-shaded glass "
+        "shadow-only light blockers don't block photons. Light Paths limits cut photon caustics "
+        "as they cut path-traced light. A light's Max Bounces cuts the whole caustic of a rough "
+        "or diffuse surface it lights, where path tracing keeps the part it finds by BSDF "
+        "sampling. On coarse smooth-shaded glass "
         "or metal, the material's Bump Map Correction can make caustics there slightly darker than "
         "path tracing: use a finer mesh or turn it off on that material",
         default=False,

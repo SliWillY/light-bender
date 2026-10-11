@@ -355,6 +355,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     power.push_back(flux);
   }
 
+  kernel_map_.light_max_bounces_min = FLT_MAX;
+  for (const int id : light_ids_) {
+    kernel_map_.light_max_bounces_min = min(kernel_map_.light_max_bounces_min,
+                                            lights[id].max_bounces);
+  }
+
   /* Light i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no light gets a
    * probability that rounds to zero in the float CDF (its caustics would be lost), and a light
    * whose node tree makes it far brighter than its estimate still gets photons. */

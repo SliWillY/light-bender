@@ -84,6 +84,9 @@ struct KernelPhotonMap {
   float half_thickness = 0.0f;
   /* Multiplier on gathered light (scene setting Intensity); 1 is physically correct. */
   float intensity = 1.0f;
+  /* Lowest Max Bounces of the lights that emit photons: the gather reads a photon's light only
+   * for a path with more bounces (photon_gather_bounces_allow()). */
+  float light_max_bounces_min = FLT_MAX;
 };
 
 /* KernelShader::photon_flags. */
