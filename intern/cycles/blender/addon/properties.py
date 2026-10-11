@@ -710,7 +710,10 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "render (Shadow Caustics are off for all lights too). Light Path node tricks (such as "
         "windows that are Transparent for diffuse rays), OSL raytype() and hair give approximate "
         "caustics, and OSL's singular reflection() and refraction() count theirs twice. Photons "
-        "ignore light and shadow linking and a light's Cast Shadow and Max Bounces",
+        "ignore light and shadow linking and a light's Cast Shadow and Max Bounces. They see "
+        "objects by their Diffuse, Glossy and Transmission visibility on every bounce and ignore "
+        "Camera and Shadow visibility: objects visible only to the camera get no caustics, and "
+        "shadow-only light blockers don't block photons",
         default=False,
     )
 

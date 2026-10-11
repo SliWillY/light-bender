@@ -75,6 +75,15 @@
  * Limits on the light side, where photons don't do what camera paths do:
  * - A light's Cast Shadow off: geometry between the light and the first scattering vertex still
  *   blocks photons. A light's Max Bounces is ignored. Light and shadow linking are ignored.
+ * - Object ray visibility: photons trace every segment with one mask (objects visible to Diffuse,
+ *   Glossy or Transmission rays), where camera paths use each segment's ray type. An object
+ *   visible only to the camera gets no caustics, a shadow-only blocker (a hidden light blocker)
+ *   doesn't block photons, and an object with Shadow off still does. Per-segment visibility is
+ *   planned for M2.
+ * - A transparent surface between the light and the first scattering vertex: camera paths that
+ *   hit the light measure its distance from the last transparent surface, light sampling and
+ *   photons from the vertex (a stock inconsistency), so with Multiple Importance a Light Falloff
+ *   other than quadratic or a Ray Length in the light's shader can differ.
  * - Receivers inside a sphere light: photons start on the sphere and never reach them.
  * - Path guiding with a light whose ray visibility is partly off: camera paths weight light
  *   sampling against guided BSDF sampling, photons against the unguided BSDF pdf.
