@@ -68,6 +68,7 @@ void BlenderSync::sync_light(BObjectInfo &b_ob_info, Light *light)
 
   /* caustics light */
   light->set_use_caustics(get_boolean(clight, "is_caustics_light"));
+  light->set_photon_caustics_cast(get_boolean(clight, "photon_caustics_cast"));
 
   light->set_max_bounces(get_int(clight, "max_bounces"));
 

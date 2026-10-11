@@ -100,6 +100,7 @@ NODE_ABSTRACT_DEFINE(Light)
   SOCKET_BOOLEAN(cast_shadow, "Cast Shadow", true);
   SOCKET_BOOLEAN(use_mis, "Use Mis", false);
   SOCKET_BOOLEAN(use_caustics, "Shadow Caustics", false);
+  SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", true);
 
   SOCKET_INT(max_bounces, "Max Bounces", 1024);
 

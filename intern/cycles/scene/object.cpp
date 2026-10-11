@@ -97,6 +97,9 @@ NODE_DEFINE(Object)
   SOCKET_BOOLEAN(is_caustics_caster, "Cast Shadow Caustics", false);
   SOCKET_BOOLEAN(is_caustics_receiver, "Receive Shadow Caustics", false);
 
+  SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", false);
+  SOCKET_BOOLEAN(photon_caustics_receive, "Receive Photon Caustics", true);
+
   SOCKET_BOOLEAN(is_bake_target, "Bake Target", false);
 
   SOCKET_NODE(particle_system, "Particle System", ParticleSystem::get_node_type());
@@ -744,6 +747,14 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
   }
   if (ob->is_caustics_receiver) {
     flag |= SD_OBJECT_CAUSTICS_RECEIVER;
+  }
+
+  /* Caustic photon pass; both bits are zero at the default settings. */
+  if (ob->photon_caustics_cast) {
+    flag |= SD_OBJECT_PHOTON_CASTER;
+  }
+  if (!ob->photon_caustics_receive) {
+    flag |= SD_OBJECT_PHOTON_NO_RECEIVE;
   }
 
   /* Object flag. */

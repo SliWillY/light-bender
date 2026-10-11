@@ -59,6 +59,10 @@ class Object : public Node {
   NODE_SOCKET_API(bool, is_caustics_caster)
   NODE_SOCKET_API(bool, is_caustics_receiver)
 
+  /* Caustic photon pass: a caster, and whether it receives in Casters: Selected. */
+  NODE_SOCKET_API(bool, photon_caustics_cast)
+  NODE_SOCKET_API(bool, photon_caustics_receive)
+
   NODE_SOCKET_API(bool, is_bake_target)
 
   NODE_SOCKET_API(float3, dupli_generated)

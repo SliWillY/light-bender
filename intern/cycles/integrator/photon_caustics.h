@@ -13,6 +13,17 @@ CCL_NAMESPACE_BEGIN
 class DeviceScene;
 class Scene;
 
+/* Which surfaces make photon caustics (scene setting Casters). */
+enum PhotonCausticsCasters {
+  /* Every surface. If any surface is ticked as a caster (Cast Photon Caustics on its material or
+   * object), most photons aim at the casters' bounds. */
+  PHOTON_CAUSTICS_CASTERS_ALL = 0,
+  /* Only the ticked casters, from the ticked lights, on the objects that receive. */
+  PHOTON_CAUSTICS_CASTERS_SELECTED = 1,
+
+  PHOTON_CAUSTICS_CASTERS_NUM,
+};
+
 /* Settings of the caustic photon pass. */
 struct PhotonCausticsParams {
   bool use = false;
@@ -23,6 +34,10 @@ struct PhotonCausticsParams {
   /* Radius schedule r_k^2 = r_1^2 * k^(alpha - 1) (probabilistic progressive photon mapping,
    * Knaus and Zwicker 2011), which makes the estimate consistent. */
   float alpha = 2.0f / 3.0f;
+  /* Casters: Selected. */
+  bool casters_selected = false;
+  /* Multiplier on photon light. 1 is physically correct. */
+  float intensity = 1.0f;
   /* Bounding sphere of the geometry photons can hit (photon_caustics_scene_bounds()), for the
    * photons of sun lights. */
   float3 bounds_center = zero_float3();

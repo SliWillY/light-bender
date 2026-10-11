@@ -737,6 +737,32 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         unit='LENGTH',
     )
 
+    photon_caustics_casters: EnumProperty(
+        name="Casters",
+        description="Which surfaces make photon caustics. Casters are ticked with Cast Photon Caustics "
+        "in a material's settings or Cast in an object's Visibility",
+        items=(
+            ('ALL', "All",
+             "Every glass, water and metal surface makes caustics. If any caster is ticked, most "
+             "photons aim at the ticked casters; the others leave the lights as usual, so the caustics "
+             "of unticked surfaces stay correct, only noisier"),
+            ('SELECTED', "Selected",
+             "Only ticked casters make caustics, only from lights with Cast Photon Caustics and only on "
+             "objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
+             "Refractive Caustics off. All photons aim at the casters' bounds from the ticked lights, so "
+             "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic"),
+        ),
+        default='ALL',
+    )
+
+    photon_caustics_intensity: FloatProperty(
+        name="Intensity",
+        description="Multiplier for the light of photon caustics, in Combined and the Caustics pass. "
+        "1.0 is physically correct; other values are an artistic choice",
+        min=0.0, soft_max=10.0,
+        default=1.0,
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "
@@ -1289,6 +1315,14 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         min=0.001, max=1000.0, soft_min=0.1, soft_max=10.0, precision=4
     )
 
+    photon_caustics_cast: BoolProperty(
+        name="Cast Photon Caustics",
+        description="Surfaces with this material are photon caustic casters, on every object that uses "
+        "it. With Casters All, most photons aim at the casters; with Selected, only casters make "
+        "caustics",
+        default=False,
+    )
+
     @classmethod
     def register(cls):
         bpy.types.Material.cycles = PointerProperty(
@@ -1328,6 +1362,13 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         description="Generate approximate caustics in shadows of refractive surfaces. "
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
+    )
+    photon_caustics_cast: BoolProperty(
+        name="Cast Photon Caustics",
+        description="With photon caustics Casters set to Selected, this light emits photons. Only its "
+        "light that reaches a caster's bounds directly is aimed at, so a caster it lights only "
+        "indirectly (via a wall or an unticked mirror) gets no caustic. No effect with Casters All",
+        default=True,
     )
 
     @classmethod
@@ -1561,6 +1602,20 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
         description="Receive approximate caustics from refractive materials in shadows on this object. "
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
+    )
+
+    photon_caustics_cast: BoolProperty(
+        name="Cast Photon Caustics",
+        description="This object is a photon caustic caster, whatever its materials. With Casters All, "
+        "most photons aim at the casters; with Selected, only casters make caustics",
+        default=False,
+    )
+
+    photon_caustics_receive: BoolProperty(
+        name="Receive Photon Caustics",
+        description="With photon caustics Casters set to Selected, caustics land on this object. "
+        "No effect with Casters All",
+        default=True,
     )
 
     @classmethod

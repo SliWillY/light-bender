@@ -50,6 +50,12 @@ struct KernelPhotonMap {
   float half_thickness = 0.0f;
 };
 
+/* KernelShader::photon_flags. */
+enum PhotonShaderFlag {
+  /* Surfaces with this shader are photon casters (material Cast Photon Caustics). */
+  PHOTON_SHADER_CASTER = (1 << 0),
+};
+
 /* Half thickness of the gather kernel as a fraction of its radius. Photons farther than this from
  * the receiver's tangent plane, beyond what the surface's curvature explains, lie on another
  * surface: e.g. the other side of a closed thin shell (Solidify). Shells thinner than this can't

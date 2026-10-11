@@ -37,6 +37,8 @@ class Light : public Geometry {
   NODE_SOCKET_API(bool, cast_shadow)
   NODE_SOCKET_API(bool, use_mis)
   NODE_SOCKET_API(bool, use_caustics)
+  /* Caustic photon pass: emits photons with Casters: Selected. */
+  NODE_SOCKET_API(bool, photon_caustics_cast)
 
   NODE_SOCKET_API(bool, is_enabled)
 

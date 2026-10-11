@@ -1047,6 +1047,10 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+  /* Caustic photon pass: object is a photon caster (Cast). */
+  SD_OBJECT_PHOTON_CASTER = (1u << 13),
+  /* Caustic photon pass: object doesn't receive photons with Casters: Selected (Receive off). */
+  SD_OBJECT_PHOTON_NO_RECEIVE = (1u << 14),
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1055,7 +1059,8 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
-                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
+                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
+                     SD_OBJECT_PHOTON_CASTER | SD_OBJECT_PHOTON_NO_RECEIVE)
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1732,7 +1737,9 @@ struct KernelShader {
   float cryptomatte_id;
   int flags;
   int pass_id;
-  int pad2, pad3;
+  /* Caustic photon pass: PHOTON_SHADER_* flags (takes the place of a padding member). */
+  int photon_flags;
+  int pad3;
 };
 static_assert_align(KernelShader, 16);
 

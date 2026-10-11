@@ -1768,6 +1768,7 @@ void BlenderSync::sync_materials(blender::Depsgraph &b_depsgraph,
       shader->set_volume_sampling_method(get_volume_sampling(cmat));
       shader->set_volume_interpolation_method(get_volume_interpolation(cmat));
       shader->set_volume_step_rate(get_float(cmat, "volume_step_rate"));
+      shader->set_photon_caustics_cast(get_boolean(cmat, "photon_caustics_cast"));
       shader->set_displacement_method(get_displacement_method(b_mat));
 
       shader->set_graph(std::move(graph));

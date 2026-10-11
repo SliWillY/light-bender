@@ -85,6 +85,9 @@ class Shader : public Node {
   NODE_SOCKET_API(int, volume_interpolation_method)
   NODE_SOCKET_API(float, volume_step_rate)
 
+  /* Caustic photon pass: surfaces with this shader are photon casters. */
+  NODE_SOCKET_API(bool, photon_caustics_cast)
+
   /* displacement */
   NODE_SOCKET_API(DisplacementMethod, displacement_method)
 

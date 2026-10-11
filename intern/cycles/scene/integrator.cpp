@@ -123,6 +123,14 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(use_photon_caustics, "Photon Caustics", false);
   SOCKET_INT(photon_caustics_photons, "Photon Caustics Photons", 100000);
   SOCKET_FLOAT(photon_caustics_radius, "Photon Caustics Radius", 0.02f);
+  static NodeEnum photon_caustics_casters_enum;
+  photon_caustics_casters_enum.insert("all", PHOTON_CAUSTICS_CASTERS_ALL);
+  photon_caustics_casters_enum.insert("selected", PHOTON_CAUSTICS_CASTERS_SELECTED);
+  SOCKET_ENUM(photon_caustics_casters,
+              "Photon Caustics Casters",
+              photon_caustics_casters_enum,
+              PHOTON_CAUSTICS_CASTERS_ALL);
+  SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
@@ -575,6 +583,8 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
                photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
   params.num_photons = photon_caustics_photons;
   params.radius = photon_caustics_radius;
+  params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
+  params.intensity = max(photon_caustics_intensity, 0.0f);
   return params;
 }
 
