@@ -555,6 +555,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
     }
     num_stored += photon_caustics_buffer_.size();
+    LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? num_paths : 0)
+              << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored";
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
