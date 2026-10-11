@@ -709,7 +709,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "lights, emissive meshes and the world don't yet, so they get no caustics while photons "
         "render (Shadow Caustics are off for all lights too). Light Path node tricks (such as "
         "windows that are Transparent for diffuse rays), OSL raytype() and hair give approximate "
-        "caustics, and OSL's singular reflection() and refraction() count theirs twice",
+        "caustics, and OSL's singular reflection() and refraction() count theirs twice. Photons "
+        "ignore light and shadow linking and a light's Cast Shadow and Max Bounces",
         default=False,
     )
 

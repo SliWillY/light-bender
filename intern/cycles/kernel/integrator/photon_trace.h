@@ -5,8 +5,10 @@
 /* Caustic photon pass: trace one photon path from a light and store its photons.
  *
  * Area, point and spot lights emit photons, each along what camera paths see of it, with its own
- * shader evaluated as camera paths evaluate it (photon_emit_area_light(),
- * photon_emit_point_light()). Sun, mesh and background emitters don't yet.
+ * shader evaluated as camera paths evaluate it, at the distance they see the light from
+ * (photon_emit_area_light(), photon_emit_point_light(), photon_light_connect()); only the Light
+ * Path node's depth outputs in a light's shader read the photon's bounce counts. Sun, mesh and
+ * background emitters don't yet.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -69,6 +71,17 @@
  * Limit: SVM hair closures are never cut, so a camera path continues uncut after a hair bounce,
  * while photons always apply the cut there: caustics seen via hair are counted twice (OSL hair
  * closures are cut).
+ *
+ * Limits on the light side, where photons don't do what camera paths do:
+ * - A light's Cast Shadow off: geometry between the light and the first scattering vertex still
+ *   blocks photons. A light's Max Bounces is ignored. Light and shadow linking are ignored.
+ * - Receivers inside a sphere light: photons start on the sphere and never reach them.
+ * - Path guiding with a light whose ray visibility is partly off: camera paths weight light
+ *   sampling against guided BSDF sampling, photons against the unguided BSDF pdf.
+ * - Multiple Importance off: camera paths can't hit such a light, so it gives no caustics through
+ *   mirrors and smooth refraction, and photons mirror that. A point or spot light of radius 0
+ *   can't be hit either, but photons do give its caustics (the limit of a small light), so as
+ *   the radius goes to 0 such caustics appear suddenly for lights with Multiple Importance off.
  *
  * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
  * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible).
