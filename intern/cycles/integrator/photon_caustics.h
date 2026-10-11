@@ -36,7 +36,8 @@ struct PhotonCausticsParams {
   }
 };
 
-/* Set params.bounds_center and bounds_radius from the scene's objects that photons can hit. */
+/* Set params.bounds_center and bounds_radius from the scene's objects that photons can hit, or to
+ * zero if the scene has no sun light. Call after the scene's device update. */
 void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */

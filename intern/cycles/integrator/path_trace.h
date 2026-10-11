@@ -103,8 +103,12 @@ class PathTrace {
    * Use to setup the guiding structures before each rendering iteration. */
   void set_guiding_params(const GuidingParams &params, const bool reset);
 
-  /* Set the parameters of the caustic photon pass. */
+  /* Set and get the parameters of the caustic photon pass. */
   void set_photon_caustics_params(const PhotonCausticsParams &params);
+  const PhotonCausticsParams &get_photon_caustics_params() const
+  {
+    return photon_caustics_params_;
+  }
 
   /* Sets output driver for render buffer output. */
   void set_output_driver(unique_ptr<OutputDriver> driver);

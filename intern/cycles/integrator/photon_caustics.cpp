@@ -15,6 +15,24 @@ CCL_NAMESPACE_BEGIN
 
 void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params)
 {
+  /* Only sun lights use the bounds: none without them. The same lights as
+   * PhotonCausticsPass::update_lights() reads. */
+  const DeviceScene &dscene = scene->dscene;
+  const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
+                                dscene.lights.size());
+  bool has_sun = false;
+  for (size_t i = 0; i < num_lights; i++) {
+    if (dscene.lights.data()[i].type == LIGHT_SUN) {
+      has_sun = true;
+      break;
+    }
+  }
+  if (!has_sun) {
+    params.bounds_center = zero_float3();
+    params.bounds_radius = 0.0f;
+    return;
+  }
+
   /* Objects that photons can hit: what scene_intersect() finds with the visibility of photon
    * rays. Lights are not traceable objects. */
   BoundBox bounds = BoundBox::empty;

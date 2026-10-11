@@ -353,12 +353,19 @@ RenderWork Session::run_update_for_next_iteration()
     path_trace_->set_guiding_params(guiding_params, guiding_reset);
   }
 
-  /* Update caustic photon pass. */
+  /* Update caustic photon pass. The scene bounds are kept until the scene changes. */
   {
     PhotonCausticsParams photon_caustics_params = scene->integrator->get_photon_caustics_params(
         device.get());
     if (photon_caustics_params.use) {
-      photon_caustics_scene_bounds(scene.get(), photon_caustics_params);
+      const PhotonCausticsParams &previous_params = path_trace_->get_photon_caustics_params();
+      if (reset_scene || !previous_params.use) {
+        photon_caustics_scene_bounds(scene.get(), photon_caustics_params);
+      }
+      else {
+        photon_caustics_params.bounds_center = previous_params.bounds_center;
+        photon_caustics_params.bounds_radius = previous_params.bounds_radius;
+      }
     }
     path_trace_->set_photon_caustics_params(photon_caustics_params);
   }
