@@ -673,6 +673,26 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
         col.prop(cscene, "sample_clamp_indirect", text="Indirect Light")
 
 
+def photon_caustics_selected_ticked(context):
+    """For photon caustics with Casters Selected: whether a caster (material or object) and a light
+    are ticked. A ticked material counts even if no object uses it. None if the file is too large
+    to check on every redraw."""
+    objects = context.view_layer.objects
+    materials = bpy.data.materials
+    if len(objects) + len(materials) > 1000:
+        return None
+    caster = any(mat.cycles.photon_caustics_cast for mat in materials)
+    light = False
+    for ob in objects:
+        if ob.type == 'LIGHT':
+            light = light or ob.data.cycles.photon_caustics_cast
+        else:
+            caster = caster or ob.cycles.photon_caustics_cast
+        if caster and light:
+            return True
+    return False
+
+
 class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
     bl_label = "Caustics"
     bl_parent_id = "CYCLES_RENDER_PT_light_paths"
@@ -687,7 +707,10 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
 
         col = layout.column()
         col.prop(cscene, "blur_glossy")
+        # While photons render, camera paths run with both switches off and photons supply that light.
+        photons_render = cscene.use_photon_caustics and use_cpu(context)
         col = layout.column(heading="Caustics", align=True)
+        col.active = not photons_render
         col.prop(cscene, "caustics_reflective", text="Reflective")
         col.prop(cscene, "caustics_refractive", text="Refractive")
 
@@ -697,11 +720,35 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         sub.active = cscene.use_photon_caustics
         sub.prop(cscene, "photon_caustics_photons")
         sub.prop(cscene, "photon_caustics_radius")
-        if cscene.use_photon_caustics and use_cpu(context):
-            # Photons and MNEE render the same refractive caustics, so MNEE is off with photons,
-            # for all lights. Only area, point, spot and sun lights emit photons so far.
-            sub.label(text="Shadow Caustics are off for all lights", icon='INFO')
-            sub.label(text="Emissive meshes, world: no caustics yet", icon='BLANK1')
+        sub.prop(cscene, "photon_caustics_casters", text="Casters")
+        sub.prop(cscene, "photon_caustics_intensity", text="Intensity")
+        if not cscene.use_photon_caustics:
+            return
+
+        col = layout.column()
+        if not photons_render:
+            col.label_multiline(
+                text="Photon caustics render on the CPU only. On GPU they are off and the Caustics pass "
+                "stays black",
+                icon='STATUS_INFO')
+            return
+        if cscene.photon_caustics_casters == 'SELECTED':
+            ticked = photon_caustics_selected_ticked(context)
+            if ticked is None:
+                col.label_multiline(
+                    text="Only ticked casters (material or object), lights and receivers make caustics",
+                    icon='STATUS_INFO')
+            elif not ticked:
+                col.label_multiline(
+                    text="No caster (material or object) or no light has Cast Photon Caustics ticked: "
+                    "no caustics will render",
+                    icon='STATUS_WARNING')
+        # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
+        # lights. Only area, point, spot and sun lights emit photons so far.
+        col.label_multiline(
+            text="Shadow Caustics are off for all lights. Emissive meshes and the world make no caustics "
+            "yet",
+            icon='STATUS_INFO')
 
 
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
@@ -1543,6 +1590,32 @@ class CYCLES_OBJECT_PT_visibility_ray_visibility(CyclesButtonsPanel, Panel):
             sub.prop(ob, "visible_raycast", text="Raycast")
 
 
+class CYCLES_OBJECT_PT_visibility_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics"
+    bl_parent_id = "CYCLES_OBJECT_PT_visibility"
+    bl_context = "object"
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return CyclesButtonsPanel.poll(context) and has_geometry_visibility(ob) and ob.type != 'LIGHT'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        cscene = context.scene.cycles
+        cob = context.object.cycles
+
+        col = layout.column()
+        col.active = cscene.use_photon_caustics
+        col.prop(cob, "photon_caustics_cast", text="Cast")
+        sub = col.column()
+        sub.active = cscene.photon_caustics_casters == 'SELECTED'
+        sub.prop(cob, "photon_caustics_receive", text="Receive")
+
+
 class CYCLES_OBJECT_PT_visibility_culling(CyclesButtonsPanel, Panel):
     bl_label = "Culling"
     bl_parent_id = "CYCLES_OBJECT_PT_visibility"
@@ -1711,6 +1784,11 @@ class CYCLES_LIGHT_PT_settings(CyclesButtonsPanel, Panel):
         sub.prop(light, "use_shadow", text="Cast Shadow")
         sub.prop(clamp, "use_multiple_importance_sampling", text="Multiple Importance")
         sub.prop(clamp, "is_caustics_light", text="Shadow Caustics")
+        sub = col.column()
+        cscene = context.scene.cycles
+        sub.active = (not (light.type == 'AREA' and clamp.is_portal) and cscene.use_photon_caustics and
+                      cscene.photon_caustics_casters == 'SELECTED')
+        sub.prop(clamp, "photon_caustics_cast")
 
         if light.type == 'AREA':
             col.prop(clamp, "is_portal", text="Portal")
@@ -2063,6 +2141,7 @@ class CYCLES_MATERIAL_PT_settings(CyclesButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         layout.prop(mat, "pass_index")
+        layout.prop(mat.cycles, "photon_caustics_cast")
 
     def draw(self, context):
         self.draw_shared(self, context.material)
@@ -2661,6 +2740,7 @@ classes = (
     CYCLES_OBJECT_PT_lightgroup,
     CYCLES_OBJECT_PT_visibility,
     CYCLES_OBJECT_PT_visibility_ray_visibility,
+    CYCLES_OBJECT_PT_visibility_photon_caustics,
     CYCLES_OBJECT_PT_visibility_culling,
     CYCLES_LIGHT_PT_preview,
     CYCLES_LIGHT_PT_light,

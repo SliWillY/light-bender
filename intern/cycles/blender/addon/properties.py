@@ -1319,7 +1319,8 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         name="Cast Photon Caustics",
         description="Surfaces with this material are photon caustic casters, on every object that uses "
         "it. With Casters All, most photons aim at the casters; with Selected, only casters make "
-        "caustics",
+        "caustics, and only from light that reaches the caster's bounds directly from a ticked light: "
+        "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic",
         default=False,
     )
 
@@ -1607,7 +1608,9 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
     photon_caustics_cast: BoolProperty(
         name="Cast Photon Caustics",
         description="This object is a photon caustic caster, whatever its materials. With Casters All, "
-        "most photons aim at the casters; with Selected, only casters make caustics",
+        "most photons aim at the casters; with Selected, only casters make caustics, and only from "
+        "light that reaches the caster's bounds directly from a ticked light: a caster lit only "
+        "indirectly (via a wall or an unticked mirror) gets no caustic",
         default=False,
     )
 
