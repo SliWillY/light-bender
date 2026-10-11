@@ -31,6 +31,11 @@ struct KernelPhoton {
   packed_float3 power;
 };
 
+/* Most photons one photon path stores. The path ends when it has stored that many
+ * (integrator_photon_trace()), so what it would have stored further on is missing; the render
+ * logs how many paths ended there. */
+#define PHOTON_MAX_STORED_PER_PATH 64
+
 /* Hash grid over the photons of one pass, read by the gather. */
 struct KernelPhotonMap {
   /* Photons sorted by grid slot. */

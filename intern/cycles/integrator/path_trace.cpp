@@ -542,7 +542,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   size_t num_capped = 0;
   int num_rendered = 0;
   for (int i = 0; i < num_samples; i++) {
-    if (is_cancel_requested() || path_trace_work->get_device()->have_error()) {
+    /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
+     * the scheduled samples finish, since the scheduler has already counted them. */
+    if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
       break;
     }
     const int sample = start_sample + i;
@@ -557,11 +559,16 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (emit.num_lights > 0) {
       num_capped_pass = path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
     }
+    if (render_cancel_.is_requested) {
+      /* The photon trace stopped part way: no grid and no sample for this pass. */
+      break;
+    }
     num_stored += photon_caustics_buffer_.size();
     num_capped += num_capped_pass;
     LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? num_paths : 0)
               << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored, "
-              << num_capped_pass << " paths ended at the photon limit per path";
+              << num_capped_pass << " paths ended at the limit of " << PHOTON_MAX_STORED_PER_PATH
+              << " stored photons per path";
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
@@ -582,8 +589,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
            << " seconds spent on photons";
   if (num_capped != 0) {
     /* What such a path would have stored further on is missing from the render. */
-    LOG_INFO << "Caustic photons: " << num_capped
-             << " photon paths ended at the photon limit per path";
+    LOG_INFO << "Caustic photons: " << num_capped << " photon paths ended at the limit of "
+             << PHOTON_MAX_STORED_PER_PATH << " stored photons per path";
   }
 
   render_scheduler_.report_path_trace_occupancy(render_work, statistics.occupancy);

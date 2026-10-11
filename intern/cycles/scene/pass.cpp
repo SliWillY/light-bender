@@ -215,9 +215,6 @@ PassInfo Pass::get_info(const PassType type,
 
     case PASS_EMISSION:
     case PASS_BACKGROUND:
-      pass_info.num_components = 3;
-      pass_info.use_exposure = true;
-      break;
     case PASS_CAUSTICS:
       pass_info.num_components = 3;
       pass_info.use_exposure = true;
