@@ -4,11 +4,11 @@
 
 /* Caustic photon pass: trace one photon path from a light and store its photons.
  *
- * Area, point and spot lights emit photons, each along what camera paths see of it, with its own
- * shader evaluated as camera paths evaluate it, at the distance they see the light from
- * (photon_emit_area_light(), photon_emit_point_light(), photon_light_connect()); only the Light
- * Path node's depth outputs in a light's shader read the photon's bounce counts. Sun, mesh and
- * background emitters don't yet.
+ * Area, point, spot and sun lights emit photons, each along what camera paths see of it, with its
+ * own shader evaluated as camera paths evaluate it, at the distance they see the light from
+ * (photon_emit_area_light(), photon_emit_point_light(), photon_emit_sun_light(),
+ * photon_light_connect()); only the Light Path node's depth outputs in a light's shader read the
+ * photon's bounce counts. Mesh and background emitters don't emit photons yet.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -79,9 +79,10 @@
  * - Path guiding with a light whose ray visibility is partly off: camera paths weight light
  *   sampling against guided BSDF sampling, photons against the unguided BSDF pdf.
  * - Multiple Importance off: camera paths can't hit such a light, so it gives no caustics through
- *   mirrors and smooth refraction, and photons mirror that. A point or spot light of radius 0
- *   can't be hit either, but photons do give its caustics (the limit of a small light), so as
- *   the radius goes to 0 such caustics appear suddenly for lights with Multiple Importance off.
+ *   mirrors and smooth refraction, and photons mirror that. A point or spot light of radius 0 or
+ *   a sun of angle 0 can't be hit either, but photons do give its caustics (the limit of a small
+ *   light), so as the radius or angle goes to 0 such caustics appear suddenly for lights with
+ *   Multiple Importance off.
  *
  * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
  * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible).
@@ -194,8 +195,11 @@ struct PhotonLight {
   int id;
   /* KernelLight::shader_id: SHADER_USE_MIS and the light's ray visibility (SHADER_EXCLUDE_*). */
   int shader_flags;
-  /* A point or spot light of radius 0: camera paths reach it by light sampling only. */
+  /* A point or spot light of radius 0, or a sun of angle 0: camera paths reach it by light
+   * sampling only. */
   bool is_delta;
+  /* A sun: camera paths see it at distance FLT_MAX. */
+  bool is_distant;
   /* A point or spot light with Soft Falloff (see photon_emit_point_light()). */
   bool soft_falloff;
   /* The light's shader isn't constant, so it can depend on the distance from which camera paths
@@ -222,8 +226,8 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
     *emission = one_spectrum();
     return true;
   }
-  return light_sample_shader_eval_forward(kg, state, light->id, P + D, -D, 1.0f, time, *emission) ==
-         SHADER_EVAL_OK;
+  return light_sample_shader_eval_forward(
+             kg, state, light->id, P + D, -D, 1.0f, time, *emission) == SHADER_EVAL_OK;
 }
 
 /* Emit a photon from an area light: uniform position, cosine-weighted direction. Returns false if
@@ -368,6 +372,68 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
     }
     *power = emission * (light_eval.eval_fac * factor);
   }
+
+  photon_emit_ray(ray, P, D, time);
+  return !is_zero(*power);
+}
+
+/* Emit a photon from a sun light.
+ *
+ * Camera paths see a sun of angle > 0 in the directions of a cone around its axis, with the same
+ * radiance in each (eval_fac and the light's shader, which sees the distance FLT_MAX): light
+ * sampling picks them uniformly (sun_light_sample()), and BSDF-sampled rays that leave the scene
+ * in them hit the light. As for point lights, the photon samples a line: a direction as light
+ * sampling picks it, and a point uniform on a disk perpendicular to it that covers the bounding
+ * sphere of the scene's geometry (KernelPhotonEmit::bounds_*), so every line in that direction
+ * that meets the scene crosses the disk. Its power is the radiance times the disk's area over the
+ * direction's pdf: on average the light's irradiance (normal to it) times the disk's area, up to
+ * the factor 2 / (1 + cos(angle / 2)) between the cone's solid angle and its projection.
+ *
+ * Light sampling sees a sun of angle 0 from its axis only, with pdf 1, as irradiance eval_fac
+ * times the strength, and camera paths can't hit it. The photon takes that direction and power,
+ * the limit of a small sun, so it gives caustics through glass that path tracing can't find. */
+ccl_device bool photon_emit_sun_light(KernelGlobals kg,
+                                      IntegratorState state,
+                                      const ccl_private KernelPhotonEmit *emit,
+                                      const uint photon_index,
+                                      const ccl_private PhotonLight *light,
+                                      const float light_pdf,
+                                      ccl_private Ray *ray,
+                                      ccl_private Spectrum *power)
+{
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
+  const float radius = emit->bounds_radius;
+  if (!(radius > 0.0f)) {
+    return false;
+  }
+
+  /* The direction the light travels in, as sun_light_sample() picks it (the axis for angle 0). */
+  float cos_theta;
+  float pdf_direction;
+  const float3 D = sample_uniform_cone(klight->co,
+                                       klight->sun.one_minus_cosangle,
+                                       photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION),
+                                       &cos_theta,
+                                       &pdf_direction);
+  if (!(pdf_direction > 0.0f)) {
+    return false;
+  }
+
+  /* Start on the disk through the sphere's centre, moved back by the radius: outside the sphere,
+   * so the photon's first segment crosses all of it. */
+  const float3 offset = disk_light_sample(D,
+                                          photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION)) *
+                        radius;
+  const float3 P = float3(emit->bounds_center) + offset - D * radius;
+
+  const float time = 0.5f;
+  Spectrum emission;
+  if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
+    return false;
+  }
+  const float disk_area = M_PI_F * sqr(radius);
+  *power = emission *
+           (klight->sun.eval_fac * disk_area / (pdf_direction * light_pdf) * emit->inv_num_paths);
 
   photon_emit_ray(ray, P, D, time);
   return !is_zero(*power);
@@ -671,11 +737,11 @@ ccl_device_inline Spectrum photon_closure_sums_eval(const ccl_private PhotonClos
 }
 
 /* Connect the photon's first scattering vertex P to its light, as a camera path at P does. Returns
- * the distance t to the light along -D, and evaluates into `eval` what the photon's power at
- * emission left out: a shader that isn't constant, with the distance t as camera paths at P see
- * it, and for Soft Falloff the whole light, after checking that the photon's line crosses the disk
- * a camera path at P sees (point_light_intersect()). Returns false if camera paths at P don't see
- * the light along the line. */
+ * the distance t to the light along -D (FLT_MAX for a sun), and evaluates into `eval` what the
+ * photon's power at emission left out: a shader that isn't constant, with the distance t as camera
+ * paths at P see it, and for Soft Falloff the whole light, after checking that the photon's line
+ * crosses the disk a camera path at P sees (point_light_intersect()). Returns false if camera
+ * paths at P don't see the light along the line. */
 ccl_device bool photon_light_connect(KernelGlobals kg,
                                      IntegratorState state,
                                      const ccl_private PhotonLight *light,
@@ -685,7 +751,7 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
 {
   if (!light->soft_falloff) {
     *eval = one_spectrum();
-    *t = dot(P - light->P, light->D);
+    *t = light->is_distant ? FLT_MAX : dot(P - light->P, light->D);
     if (!light->shader_at_vertex) {
       return true;
     }
@@ -792,10 +858,18 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
   }
 #endif
 
+  /* The light's pdf as light sampling at this vertex has it, as integrate_light_forward() and,
+   * for a sun, integrate_sun_lights() get it (light_sample_mis_weight_forward_distant() is
+   * light_sample_mis_weight_forward_lamp() from the ray's origin). */
   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
-  const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
-  const LightEval light_eval = light_eval_from_intersection(
-      kg, &isect, sd->P, wi, sd->N, path_flag);
+  LightEval light_eval;
+  if (light->is_distant) {
+    light_eval = sun_light_eval_from_intersection(klight, wi);
+  }
+  else {
+    const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
+    light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+  }
   const float mis_weight = light_sample_mis_weight_forward_lamp(
       kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
 
@@ -860,6 +934,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.id = light_id;
   light.shader_flags = klight->shader_id;
   light.is_delta = false;
+  light.is_distant = false;
   light.soft_falloff = false;
   Spectrum constant_emission;
   light.shader_at_vertex = !surface_shader_constant_emission(
@@ -875,13 +950,19 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   else if (klight->type == LIGHT_POINT || klight->type == LIGHT_SPOT) {
     light.is_delta = (klight->spot.radius == 0.0f);
     light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
-    if (!photon_emit_point_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
-    {
+    if (!photon_emit_point_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+      return 0;
+    }
+  }
+  else if (klight->type == LIGHT_SUN) {
+    light.is_delta = (klight->sun.angle == 0.0f);
+    light.is_distant = true;
+    if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
       return 0;
     }
   }
   else {
-    /* Sun, mesh and background emitters come later. */
+    /* Mesh and background emitters come later. */
     return 0;
   }
   light.P = ray.P;

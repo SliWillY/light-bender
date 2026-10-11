@@ -11,6 +11,7 @@
 CCL_NAMESPACE_BEGIN
 
 class DeviceScene;
+class Scene;
 
 /* Settings of the caustic photon pass. */
 struct PhotonCausticsParams {
@@ -22,19 +23,27 @@ struct PhotonCausticsParams {
   /* Radius schedule r_k^2 = r_1^2 * k^(alpha - 1) (probabilistic progressive photon mapping,
    * Knaus and Zwicker 2011), which makes the estimate consistent. */
   float alpha = 2.0f / 3.0f;
+  /* Bounding sphere of the geometry photons can hit (photon_caustics_scene_bounds()), for the
+   * photons of sun lights. */
+  float3 bounds_center = zero_float3();
+  float bounds_radius = 0.0f;
 
   bool modified(const PhotonCausticsParams &other) const
   {
     return !(use == other.use && num_photons == other.num_photons && radius == other.radius &&
-             alpha == other.alpha);
+             alpha == other.alpha && bounds_center == other.bounds_center &&
+             bounds_radius == other.bounds_radius);
   }
 };
+
+/* Set params.bounds_center and bounds_radius from the scene's objects that photons can hit. */
+void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
   /* Choose the emitting lights and their probabilities from the scene's lights. */
-  void update_lights(const DeviceScene *device_scene);
+  void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
    * sample index and the scene's seed (KernelIntegrator::seed), so a different seed or animated
@@ -60,6 +69,8 @@ class PhotonCausticsPass {
  private:
   vector<int> light_ids_;
   vector<float> light_cdf_;
+  float3 bounds_center_ = zero_float3();
+  float bounds_radius_ = 0.0f;
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;

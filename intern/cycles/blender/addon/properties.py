@@ -705,8 +705,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. CPU only. Area, point and spot lights emit photons; sun "
-        "lights, emissive meshes and the world don't yet, so they get no caustics while photons "
+        "and the photons supply it. CPU only. Area, point, spot and sun lights emit photons; "
+        "emissive meshes and the world don't yet, so they get no caustics while photons "
         "render (Shadow Caustics are off for all lights too). Light Path node tricks (such as "
         "windows that are Transparent for diffuse rays), OSL raytype() and hair give approximate "
         "caustics, and OSL's singular reflection() and refraction() count theirs twice. Photons "

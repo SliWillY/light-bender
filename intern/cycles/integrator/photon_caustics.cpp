@@ -5,18 +5,46 @@
 #include "integrator/photon_caustics.h"
 
 #include "scene/devicescene.h"
+#include "scene/object.h"
+#include "scene/scene.h"
 
 #include "util/hash.h"
 #include "util/math.h"
 
 CCL_NAMESPACE_BEGIN
 
-void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
+void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params)
+{
+  /* Objects that photons can hit: what scene_intersect() finds with the visibility of photon
+   * rays. Lights are not traceable objects. */
+  BoundBox bounds = BoundBox::empty;
+  for (const Object *object : scene->objects) {
+    if (object->is_traceable() &&
+        (object->get_visibility() & (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
+                                     PATH_RAY_VISIBILITY_TRANSMIT)))
+    {
+      bounds.grow(object->bounds);
+    }
+  }
+  if (!bounds.valid()) {
+    params.bounds_center = zero_float3();
+    params.bounds_radius = 0.0f;
+    return;
+  }
+  /* The sphere around the box, slightly larger so that rounding can't leave geometry outside. */
+  params.bounds_center = bounds.center();
+  params.bounds_radius = 0.5f * len(bounds.size()) * 1.001f + 1e-6f;
+}
+
+void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
+                                       const PhotonCausticsParams &params)
 {
   light_ids_.clear();
   light_cdf_.clear();
+  bounds_center_ = params.bounds_center;
+  bounds_radius_ = params.bounds_radius;
 
-  /* Area, point and spot lights. Each photon path picks a light with probability mostly
+  /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
    * estimate that is non-zero for every light that emits keeps the result unbiased; a better one
    * only spends the photons more evenly. The estimate is the flux of the light with a white
@@ -24,8 +52,10 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
    * strength * |invarea| * area for area lights with full spread (|invarea| is 1 / area with
    * Normalize on, 1 with it off), and strength * pi * eval_fac * area for point lights, eval_fac
    * being invarea / pi and the area 4 pi r^2, or 4 for radius 0 (PointLight::area()). Spot lights
-   * take the fraction of directions inside their cone. The shader, spread and blend are accounted
-   * for per photon.
+   * take the fraction of directions inside their cone. A sun's photons cross a disk that covers
+   * the scene: strength * eval_fac / pdf * disk area, the radiance in a cone of solid angle 1 /
+   * pdf (pdf 1 for angle 0, where eval_fac is the irradiance), about the irradiance times the disk
+   * area. The shader, spread and blend are accounted for per photon.
    *
    * Only the real lights: portals are packed after them in the light array and most of their
    * kernel data is never written. */
@@ -49,6 +79,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene)
       if (klight.type == LIGHT_SPOT) {
         flux *= 0.5f * (1.0f - klight.spot.cos_half_spot_angle);
       }
+    }
+    else if (klight.type == LIGHT_SUN) {
+      flux = strength * klight.sun.eval_fac / klight.sun.pdf * M_PI_F * sqr(bounds_radius_);
     }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
@@ -89,6 +122,8 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.pass = uint(pass);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;
+  emit.bounds_center = bounds_center_;
+  emit.bounds_radius = bounds_radius_;
   return emit;
 }
 

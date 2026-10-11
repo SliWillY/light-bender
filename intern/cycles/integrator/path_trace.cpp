@@ -532,7 +532,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   thread_capture_fp_settings();
 
   PathTraceWork *path_trace_work = path_trace_works_[0].get();
-  photon_caustics_pass_.update_lights(device_scene_);
+  photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_);
 
   /* One photon pass per sample, each with its own grid and radius, as in the validated
    * estimator: pass k gathers with r_k^2 = r_1^2 * k^(alpha - 1). */

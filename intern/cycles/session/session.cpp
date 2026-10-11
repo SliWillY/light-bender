@@ -354,8 +354,14 @@ RenderWork Session::run_update_for_next_iteration()
   }
 
   /* Update caustic photon pass. */
-  path_trace_->set_photon_caustics_params(
-      scene->integrator->get_photon_caustics_params(device.get()));
+  {
+    PhotonCausticsParams photon_caustics_params = scene->integrator->get_photon_caustics_params(
+        device.get());
+    if (photon_caustics_params.use) {
+      photon_caustics_scene_bounds(scene.get(), photon_caustics_params);
+    }
+    path_trace_->set_photon_caustics_params(photon_caustics_params);
+  }
 
   render_scheduler_.set_sample_params(params.samples,
                                       params.use_sample_subset,

@@ -70,6 +70,10 @@ struct KernelPhotonEmit {
   uint seed = 0;
   /* 1 / number of photon paths emitted in this pass. */
   float inv_num_paths = 0.0f;
+  /* Bounding sphere of the geometry photons can hit. Photons from a sun start on a disk of this
+   * radius (photon_emit_sun_light()). */
+  packed_float3 bounds_center = make_float3(0.0f, 0.0f, 0.0f);
+  float bounds_radius = 0.0f;
 };
 
 /* Area of an area light. Its invarea is 1 / area only with Normalize on (and for portals); with
