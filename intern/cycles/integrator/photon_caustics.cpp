@@ -165,7 +165,9 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
 }
 
 /* Cast Photon Caustics of each light in the device scene's light array (the real lights, as
- * PhotonCausticsPass::update_lights() reads them). Returns whether any light has it on. */
+ * PhotonCausticsPass::update_lights() reads them). Returns whether any light that emits photons
+ * has it on: an area, point, spot or sun light, not the world's background light, whose setting
+ * nobody can untick. */
 static bool photon_caustics_light_cast(const Scene *scene, PhotonCausticsSceneData &data)
 {
   const DeviceScene &dscene = scene->dscene;
@@ -174,14 +176,19 @@ static bool photon_caustics_light_cast(const Scene *scene, PhotonCausticsSceneDa
   data.light_cast.assign(num_lights, false);
   bool any = false;
   for (size_t i = 0; i < num_lights; i++) {
-    const int object_id = dscene.lights.data()[i].object_id;
+    const KernelLight &klight = dscene.lights.data()[i];
+    const int object_id = klight.object_id;
     if (object_id < 0 || object_id >= int(scene->objects.size())) {
       continue;
     }
     const Geometry *geometry = scene->objects[object_id]->get_geometry();
     if (geometry && geometry->is_light()) {
       data.light_cast[i] = static_cast<const Light *>(geometry)->get_photon_caustics_cast();
-      any |= data.light_cast[i];
+      if (klight.type == LIGHT_AREA || klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT ||
+          klight.type == LIGHT_SUN)
+      {
+        any |= data.light_cast[i];
+      }
     }
   }
   return any;
