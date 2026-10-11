@@ -33,7 +33,7 @@ struct PhotonCausticsSceneData {
   /* Bounding spheres of the caster objects, which photons aim at. */
   int num_casters = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
-  /* Cast Photon Caustics of each light in the device scene's light array, for Casters: Selected. */
+  /* Cast Photon Caustics per light of the device scene's light array (Casters: Selected). */
   vector<bool> light_cast;
 };
 

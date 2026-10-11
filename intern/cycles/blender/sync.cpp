@@ -384,8 +384,11 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   integrator->set_use_photon_caustics(get_boolean(cscene, "use_photon_caustics"));
   integrator->set_photon_caustics_photons(get_int(cscene, "photon_caustics_photons"));
   integrator->set_photon_caustics_radius(get_float(cscene, "photon_caustics_radius"));
-  integrator->set_photon_caustics_casters((PhotonCausticsCasters)get_enum(
-      cscene, "photon_caustics_casters", PHOTON_CAUSTICS_CASTERS_NUM, PHOTON_CAUSTICS_CASTERS_ALL));
+  integrator->set_photon_caustics_casters(
+      (PhotonCausticsCasters)get_enum(cscene,
+                                      "photon_caustics_casters",
+                                      PHOTON_CAUSTICS_CASTERS_NUM,
+                                      PHOTON_CAUSTICS_CASTERS_ALL));
   integrator->set_photon_caustics_intensity(get_float(cscene, "photon_caustics_intensity"));
   integrator->set_filter_glossy(get_float(cscene, "blur_glossy"));
 

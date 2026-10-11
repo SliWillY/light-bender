@@ -9,12 +9,13 @@
  * (photon_emit_area_light(), photon_emit_point_light(), photon_emit_sun_light(),
  * photon_light_connect()); only the Light Path node's depth outputs in a light's shader read the
  * photon's bounce counts. Mesh and background emitters don't emit photons yet. If the scene has
- * casters (surfaces whose material or object is ticked), most photons aim at their bounding spheres
- * (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by the density of the
- * mixture: the expected result is unchanged, only where the photons go. With Casters: Selected,
- * photons come only from the ticked lights, all of them aim at the casters, and only light that
- * has left a caster surface is stored, on objects that receive. So a caster that a ticked light
- * reaches only indirectly (via a wall or an unticked mirror) gets no caustic in that mode.
+ * casters (surfaces whose material or object is ticked), most photons aim at their bounding
+ * spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by the density of
+ * the mixture: the expected result is unchanged, only where the photons go. With Casters:
+ * Selected, photons come only from the ticked lights, all of them aim at the casters, and only
+ * light that has left a caster surface is stored, on objects that receive. So a caster that a
+ * ticked light reaches only indirectly (via a wall or an unticked mirror) gets no caustic in that
+ * mode.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -256,9 +257,10 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
 
 /* Caster aiming (decisions D22, D25). With casters in the scene, a photon aims at them with
  * probability a (KernelPhotonEmit::aim_probability) and otherwise samples its light as without
- * casters. Aiming picks a caster's bounding sphere with probability proportional to the solid angle
- * Omega_k of the cone it fills seen from the light, then a direction uniform in that cone. The
- * photon's weight divides by the density of the mixture, in the same measure as the light's own:
+ * casters. Aiming picks a caster's bounding sphere with probability proportional to the solid
+ * angle Omega_k of the cone it fills seen from the light, then a direction uniform in that cone.
+ * The photon's weight divides by the density of the mixture, in the same measure as the light's
+ * own:
  *
  *   pdf(D) = (1 - a) pdf_light(D) + a N(D) / sum_k Omega_k,
  *
@@ -268,7 +270,7 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
  * zero weight from the light's evaluation, as without aiming. Sun lights aim with their start
  * point instead (photon_sun_start_aimed()). */
 
-/* The cone of directions from P that meet caster k's bounding sphere, its radius grown by `grow`. */
+/* The cone of directions from P that meet caster k's bounding sphere grown by `grow`. */
 struct PhotonAimCone {
   float3 axis;
   /* Cosine of the half angle, -1 if P lies inside the sphere (every direction). */
@@ -371,8 +373,8 @@ ccl_device float photon_aim_pdf(const ccl_private KernelPhotonEmit *emit,
 }
 
 /* A light's own direction sampling: cosine-weighted about N (area lights), uniform on the sphere
- * (point lights), or uniform in the cone of directions whose cosine to N is at least cos_cone (spot
- * lights). */
+ * (point lights), or uniform in the cone of directions whose cosine to N is at least cos_cone
+ * (spot lights). */
 enum PhotonEmitDirection {
   PHOTON_EMIT_COSINE,
   PHOTON_EMIT_SPHERE,
@@ -758,8 +760,8 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
                          emit->inv_num_paths);
   }
   else {
-    *power = emission * (klight->sun.eval_fac / (pdf_area * pdf_direction * light_pdf) *
-                         emit->inv_num_paths);
+    *power = emission *
+             (klight->sun.eval_fac / (pdf_area * pdf_direction * light_pdf) * emit->inv_num_paths);
   }
 
   photon_emit_ray(ray, P, D, time);

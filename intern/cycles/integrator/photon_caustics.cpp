@@ -26,8 +26,8 @@ static constexpr float PHOTON_AIM_PROBABILITY_ALL = 0.8f;
 static bool photon_caustics_object_traced(const Object *object)
 {
   return object->is_traceable() &&
-         (object->get_visibility() &
-          (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT));
+         (object->get_visibility() & (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
+                                      PATH_RAY_VISIBILITY_TRANSMIT));
 }
 
 /* The sphere around a box, slightly larger so that rounding can't leave geometry outside. */
@@ -160,8 +160,8 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
     data.casters[run].radius = radius * 1.001f + 1e-6f;
   }
   data.num_casters = PHOTON_MAX_CASTERS;
-  LOG_INFO << "Caustic photons: " << num << " caster objects merged into "
-           << PHOTON_MAX_CASTERS << " bounding spheres";
+  LOG_INFO << "Caustic photons: " << num << " caster objects merged into " << PHOTON_MAX_CASTERS
+           << " bounding spheres";
 }
 
 /* Cast Photon Caustics of each light in the device scene's light array (the real lights, as
@@ -197,8 +197,9 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   /* Called once per render, and again when the scene changes. */
   if (params.casters_selected) {
     if (data.num_casters == 0) {
-      LOG_WARNING << "Caustic photons: Casters is Selected, but no material or object is ticked as "
-                     "a caster (Cast Photon Caustics): no photon caustics render";
+      LOG_WARNING
+          << "Caustic photons: Casters is Selected, but no material or object is ticked as "
+             "a caster (Cast Photon Caustics): no photon caustics render";
     }
     else if (!any_light_cast) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no area, point, spot or sun light "
@@ -239,8 +240,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
                                 device_scene->lights.size());
   for (size_t i = 0; i < num_lights; i++) {
-    if (casters_selected_ && (scene_.num_casters == 0 || i >= scene_.light_cast.size() ||
-                              !scene_.light_cast[i]))
+    if (casters_selected_ &&
+        (scene_.num_casters == 0 || i >= scene_.light_cast.size() || !scene_.light_cast[i]))
     {
       continue;
     }
