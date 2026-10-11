@@ -767,7 +767,12 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
                                  PATH_RAY_FLAG_NONE;
   INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = pdf / sample_weight;
   INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->N;
-  INTEGRATOR_STATE_WRITE(state, ray, previous_dt) = 0.0f;
+#ifdef __LIGHT_TREE__
+  /* Only present with the light tree (KERNEL_FEATURE_LIGHT_TREE), as in shade_volume.h. */
+  if (kernel_data.integrator.use_light_tree) {
+    INTEGRATOR_STATE_WRITE(state, ray, previous_dt) = 0.0f;
+  }
+#endif
 #ifdef __LIGHT_LINKING__
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
     INTEGRATOR_STATE_WRITE(state, path, mis_ray_object) = sd->object;
