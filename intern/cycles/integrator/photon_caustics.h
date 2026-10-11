@@ -24,6 +24,17 @@ enum PhotonCausticsCasters {
   PHOTON_CAUSTICS_CASTERS_NUM,
 };
 
+/* What the caustic photon pass takes from the scene's objects, materials and lights. */
+struct PhotonCausticsSceneData {
+  /* Bounding sphere of the geometry photons can hit, for the photons of sun lights; zero if the
+   * scene has no sun. */
+  float3 bounds_center = zero_float3();
+  float bounds_radius = 0.0f;
+  /* Bounding spheres of the caster objects, which photons aim at. */
+  int num_casters = 0;
+  KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
+};
+
 /* Settings of the caustic photon pass. */
 struct PhotonCausticsParams {
   bool use = false;
@@ -38,20 +49,19 @@ struct PhotonCausticsParams {
   bool casters_selected = false;
   /* Multiplier on photon light. 1 is physically correct. */
   float intensity = 1.0f;
-  /* Bounding sphere of the geometry photons can hit (photon_caustics_scene_bounds()), for the
-   * photons of sun lights. */
-  float3 bounds_center = zero_float3();
-  float bounds_radius = 0.0f;
+  /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
+  PhotonCausticsSceneData scene;
 };
 
-/* Set params.bounds_center and bounds_radius from the scene's objects that photons can hit, or to
- * zero if the scene has no sun light. Call after the scene's device update. */
-void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params);
+/* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
+ * update. */
+void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
-  /* Choose the emitting lights and their probabilities from the scene's lights. */
+  /* Choose the emitting lights and their probabilities from the scene's lights, and take the
+   * scene data that emission needs from params. */
   void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
@@ -73,8 +83,8 @@ class PhotonCausticsPass {
  private:
   vector<int> light_ids_;
   vector<float> light_cdf_;
-  float3 bounds_center_ = zero_float3();
-  float bounds_radius_ = 0.0f;
+  PhotonCausticsSceneData scene_;
+  float aim_probability_ = 0.0f;
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;

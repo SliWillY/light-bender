@@ -7,14 +7,40 @@
 #include "scene/devicescene.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/shader.h"
 
+#include "util/algorithm.h"
 #include "util/hash.h"
+#include "util/log.h"
 #include "util/math.h"
 
 CCL_NAMESPACE_BEGIN
 
-void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &params)
+/* Probability that a photon aims at the casters with Casters: All. The rest samples its light as
+ * without casters, so the caustics of every surface stay correct; M0 validated 0.8. */
+static constexpr float PHOTON_AIM_PROBABILITY_ALL = 0.8f;
+
+/* Objects that photons can hit: what scene_intersect() finds with the visibility of photon rays.
+ * Lights are not traceable objects. */
+static bool photon_caustics_object_traced(const Object *object)
 {
+  return object->is_traceable() &&
+         (object->get_visibility() &
+          (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT));
+}
+
+/* The sphere around a box, slightly larger so that rounding can't leave geometry outside. */
+static void photon_caustics_box_sphere(const BoundBox &bounds, float3 &center, float &radius)
+{
+  center = bounds.center();
+  radius = 0.5f * len(bounds.size()) * 1.001f + 1e-6f;
+}
+
+static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  data.bounds_center = zero_float3();
+  data.bounds_radius = 0.0f;
+
   /* Only sun lights use the bounds: none without them. The same lights as
    * PhotonCausticsPass::update_lights() reads. */
   const DeviceScene &dscene = scene->dscene;
@@ -28,30 +54,120 @@ void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsParams &para
     }
   }
   if (!has_sun) {
-    params.bounds_center = zero_float3();
-    params.bounds_radius = 0.0f;
     return;
   }
 
-  /* Objects that photons can hit: what scene_intersect() finds with the visibility of photon
-   * rays. Lights are not traceable objects. */
   BoundBox bounds = BoundBox::empty;
   for (const Object *object : scene->objects) {
-    if (object->is_traceable() &&
-        (object->get_visibility() & (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
-                                     PATH_RAY_VISIBILITY_TRANSMIT)))
-    {
+    if (photon_caustics_object_traced(object)) {
       bounds.grow(object->bounds);
     }
   }
-  if (!bounds.valid()) {
-    params.bounds_center = zero_float3();
-    params.bounds_radius = 0.0f;
+  if (bounds.valid()) {
+    photon_caustics_box_sphere(bounds, data.bounds_center, data.bounds_radius);
+  }
+}
+
+/* Three 10 bit coordinates interleaved into a 30 bit Morton code. */
+static uint photon_caustics_morton_spread(uint v)
+{
+  v &= 0x3ff;
+  v = (v | (v << 16)) & 0x030000ff;
+  v = (v | (v << 8)) & 0x0300f00f;
+  v = (v | (v << 4)) & 0x030c30c3;
+  v = (v | (v << 2)) & 0x09249249;
+  return v;
+}
+
+/* Bounding spheres of the casters: one per object that photons can hit and that is ticked or uses
+ * a ticked material in any slot (decision D25), from the object's world bounds, motion included.
+ * Instances are separate objects with a sphere each. Above PHOTON_MAX_CASTERS, the spheres are
+ * sorted by the Morton code of their centres and contiguous runs are merged, so nearby casters
+ * share a sphere. Deterministic: the order of the scene's objects and a stable sort. */
+static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  vector<KernelPhotonCaster> spheres;
+  for (const Object *object : scene->objects) {
+    if (!photon_caustics_object_traced(object)) {
+      continue;
+    }
+    bool cast = object->get_photon_caustics_cast();
+    for (const Node *node : object->get_geometry()->get_used_shaders()) {
+      if (cast) {
+        break;
+      }
+      cast = static_cast<const Shader *>(node)->get_photon_caustics_cast();
+    }
+    if (!cast) {
+      continue;
+    }
+    float3 center;
+    float radius;
+    photon_caustics_box_sphere(object->bounds, center, radius);
+    KernelPhotonCaster caster;
+    caster.center = center;
+    caster.radius = radius;
+    spheres.push_back(caster);
+  }
+
+  const size_t num = spheres.size();
+  if (num <= PHOTON_MAX_CASTERS) {
+    data.num_casters = int(num);
+    for (size_t i = 0; i < num; i++) {
+      data.casters[i] = spheres[i];
+    }
     return;
   }
-  /* The sphere around the box, slightly larger so that rounding can't leave geometry outside. */
-  params.bounds_center = bounds.center();
-  params.bounds_radius = 0.5f * len(bounds.size()) * 1.001f + 1e-6f;
+
+  BoundBox centers = BoundBox::empty;
+  for (const KernelPhotonCaster &sphere : spheres) {
+    centers.grow(float3(sphere.center));
+  }
+  const float3 size = centers.size();
+  /* Morton code in the high bits, the object's position in the list in the low ones. */
+  vector<uint64_t> order(num);
+  for (size_t i = 0; i < num; i++) {
+    const float3 p = float3(spheres[i].center) - centers.min;
+    uint q[3];
+    for (int axis = 0; axis < 3; axis++) {
+      const float t = (size[axis] > 0.0f) ? p[axis] / size[axis] : 0.0f;
+      q[axis] = uint(clamp(t * 1023.0f + 0.5f, 0.0f, 1023.0f));
+    }
+    const uint code = photon_caustics_morton_spread(q[0]) |
+                      (photon_caustics_morton_spread(q[1]) << 1) |
+                      (photon_caustics_morton_spread(q[2]) << 2);
+    order[i] = (uint64_t(code) << 32) | uint64_t(i);
+  }
+  sort(order.begin(), order.end());
+
+  for (int run = 0; run < PHOTON_MAX_CASTERS; run++) {
+    const size_t begin = num * run / PHOTON_MAX_CASTERS;
+    const size_t end = num * (run + 1) / PHOTON_MAX_CASTERS;
+    BoundBox box = BoundBox::empty;
+    for (size_t i = begin; i < end; i++) {
+      const KernelPhotonCaster &sphere = spheres[order[i] & 0xffffffff];
+      box.grow(float3(sphere.center), sphere.radius);
+    }
+    /* A sphere around the run's spheres: centred on their box, reaching the farthest one. */
+    const float3 center = box.center();
+    float radius = 0.0f;
+    for (size_t i = begin; i < end; i++) {
+      const KernelPhotonCaster &sphere = spheres[order[i] & 0xffffffff];
+      radius = max(radius, len(float3(sphere.center) - center) + sphere.radius);
+    }
+    data.casters[run].center = center;
+    data.casters[run].radius = radius * 1.001f + 1e-6f;
+  }
+  data.num_casters = PHOTON_MAX_CASTERS;
+  LOG_INFO << "Caustic photons: " << num << " caster objects merged into "
+           << PHOTON_MAX_CASTERS << " bounding spheres";
+}
+
+void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
+{
+  PhotonCausticsSceneData &data = params.scene;
+  photon_caustics_scene_bounds(scene, data);
+  photon_caustics_casters(scene, data);
 }
 
 void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
@@ -59,8 +175,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
 {
   light_ids_.clear();
   light_cdf_.clear();
-  bounds_center_ = params.bounds_center;
-  bounds_radius_ = params.bounds_radius;
+  scene_ = params.scene;
+  aim_probability_ = PHOTON_AIM_PROBABILITY_ALL;
 
   /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
@@ -99,7 +215,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       }
     }
     else if (klight.type == LIGHT_SUN) {
-      flux = strength * klight.sun.eval_fac / klight.sun.pdf * M_PI_F * sqr(bounds_radius_);
+      flux = strength * klight.sun.eval_fac / klight.sun.pdf * M_PI_F * sqr(scene_.bounds_radius);
     }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
@@ -140,8 +256,13 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.pass = uint(pass);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;
-  emit.bounds_center = bounds_center_;
-  emit.bounds_radius = bounds_radius_;
+  emit.bounds_center = scene_.bounds_center;
+  emit.bounds_radius = scene_.bounds_radius;
+  emit.num_casters = scene_.num_casters;
+  emit.aim_probability = (scene_.num_casters > 0) ? aim_probability_ : 0.0f;
+  for (int i = 0; i < scene_.num_casters; i++) {
+    emit.casters[i] = scene_.casters[i];
+  }
   return emit;
 }
 

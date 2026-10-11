@@ -62,6 +62,16 @@ enum PhotonShaderFlag {
  * be separated: 1.25 mm at the default first radius of 2 cm, and less as the radius shrinks. */
 #define PHOTON_GATHER_HALF_THICKNESS 0.0625f
 
+/* Most caster bounding spheres photons aim at. More caster objects are merged into this many
+ * spheres (photon_caustics_scene_update()). */
+#define PHOTON_MAX_CASTERS 64
+
+/* Bounding sphere of a photon caster: an object that is ticked, or that uses a ticked material. */
+struct KernelPhotonCaster {
+  packed_float3 center;
+  float radius;
+};
+
 /* What the photon tracing kernel needs to emit the photons of one pass. */
 struct KernelPhotonEmit {
   /* Lights to emit from, chosen with probability mostly proportional to an estimate of their
@@ -80,6 +90,12 @@ struct KernelPhotonEmit {
    * radius (photon_emit_sun_light()). */
   packed_float3 bounds_center = make_float3(0.0f, 0.0f, 0.0f);
   float bounds_radius = 0.0f;
+  /* Caster aiming (photon_aim_sample()): with casters, a photon aims at their bounding spheres
+   * with probability aim_probability and otherwise samples its light as without them. Without
+   * casters nothing changes, and no random number is drawn for aiming. */
+  int num_casters = 0;
+  float aim_probability = 0.0f;
+  KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
 
 /* Area of an area light. Its invarea is 1 / area only with Normalize on (and for portals); with
