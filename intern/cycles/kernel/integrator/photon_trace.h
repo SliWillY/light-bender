@@ -137,6 +137,9 @@
  *   photons from the vertex (a stock inconsistency), so with Multiple Importance a Light Falloff
  *   other than quadratic or a Ray Length in the light's shader can differ.
  * - Receivers inside a sphere light: photons start on the sphere and never reach them.
+ * - Shadow catchers: the Shadow Catcher pass gets no photon light (see
+ *   integrate_surface_photon_gather()), so caustics that path tracing makes with shadow catcher
+ *   objects alone (a catcher that is a mirror) are missing from it.
  * - Path guiding with a light whose ray visibility is partly off: camera paths weight light
  *   sampling against guided BSDF sampling, photons against the unguided BSDF pdf.
  * - Multiple Importance off: camera paths can't hit such a light, so it gives no caustics through

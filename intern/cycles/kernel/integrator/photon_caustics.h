@@ -397,6 +397,13 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   }
 
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  /* The copy of a camera path that renders the Shadow Catcher pass sees only shadow catcher
+   * objects (SHADOW_CATCHER_PATH_VISIBILITY), so in stock it gets no caustics of other objects.
+   * Photons were traced through the whole scene: no gather there. The caustic lands in Combined
+   * through the main path, as in stock. */
+  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
+    return;
+  }
   /* Light passes and light groups get photon light where film_write_direct_light() puts the light
    * of camera paths: not on a path that has hit a shadow catcher. */
   const bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
