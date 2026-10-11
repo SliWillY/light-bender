@@ -176,18 +176,55 @@ ccl_device_inline Intersection photon_light_isect(const int light_id,
   return isect;
 }
 
+/* The light a photon path starts from. */
+struct PhotonLight {
+  int id;
+  /* KernelLight::shader_id: SHADER_USE_MIS and the light's ray visibility (SHADER_EXCLUDE_*). */
+  int shader_flags;
+  /* A point or spot light of radius 0: camera paths reach it by light sampling only. */
+  bool is_delta;
+  /* A point or spot light with Soft Falloff (see photon_emit_point_light()). */
+  bool soft_falloff;
+  /* The light's shader isn't constant, so it can depend on the distance from which camera paths
+   * see the light (Light Falloff, Light Path's Ray Length): photon_light_connect() evaluates it
+   * at the photon's first scattering vertex, and the photon's power at emission leaves it out. */
+  bool shader_at_vertex;
+  /* Start and direction of the photon's first segment. */
+  float3 P;
+  float3 D;
+};
+
+/* The light's shader in the photon's power at emission, for a photon leaving P along D: a constant
+ * shader (the light's strength times its constant emission), which is the same from every vertex,
+ * or one if photon_light_connect() evaluates it. */
+ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
+                                               IntegratorState state,
+                                               const ccl_private PhotonLight *light,
+                                               const float3 P,
+                                               const float3 D,
+                                               const float time,
+                                               ccl_private Spectrum *emission)
+{
+  if (light->shader_at_vertex) {
+    *emission = one_spectrum();
+    return true;
+  }
+  return light_sample_shader_eval_forward(kg, state, light->id, P + D, -D, 1.0f, time, *emission) ==
+         SHADER_EVAL_OK;
+}
+
 /* Emit a photon from an area light: uniform position, cosine-weighted direction. Returns false if
  * the light emits nothing in the sampled direction. */
 ccl_device bool photon_emit_area_light(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
-                                       const int light_id,
+                                       const ccl_private PhotonLight *light,
                                        const float light_pdf,
                                        ccl_private Ray *ray,
                                        ccl_private Spectrum *power)
 {
-  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
   /* Uniform on the light's real area: invarea is 1 / area only with Normalize on. */
   const float area = photon_area_light_area(&klight->area);
   if (!(area > 0.0f)) {
@@ -220,9 +257,7 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
     return false;
   }
   Spectrum emission;
-  if (light_sample_shader_eval_forward(kg, state, light_id, P + D, -D, 1.0f, time, emission) !=
-      SHADER_EVAL_OK)
-  {
+  if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
     return false;
   }
 
@@ -256,11 +291,12 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
                                         IntegratorState state,
                                         const ccl_private KernelPhotonEmit *emit,
                                         const uint photon_index,
-                                        const int light_id,
+                                        const ccl_private PhotonLight *light,
                                         const float light_pdf,
                                         ccl_private Ray *ray,
                                         ccl_private Spectrum *power)
 {
+  const int light_id = light->id;
   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
   const float radius = klight->spot.radius;
 
@@ -314,9 +350,7 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
       return false;
     }
     Spectrum emission;
-    if (light_sample_shader_eval_forward(kg, state, light_id, P + D, -D, 1.0f, time, emission) !=
-        SHADER_EVAL_OK)
-    {
+    if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
       return false;
     }
     *power = emission * (light_eval.eval_fac * factor);
@@ -623,25 +657,12 @@ ccl_device_inline Spectrum photon_closure_sums_eval(const ccl_private PhotonClos
   return eval;
 }
 
-/* The light a photon path starts from. */
-struct PhotonLight {
-  int id;
-  /* KernelLight::shader_id: SHADER_USE_MIS and the light's ray visibility (SHADER_EXCLUDE_*). */
-  int shader_flags;
-  /* A point or spot light of radius 0: camera paths reach it by light sampling only. */
-  bool is_delta;
-  /* A point or spot light with Soft Falloff (see photon_emit_point_light()). */
-  bool soft_falloff;
-  /* Start and direction of the photon's first segment. */
-  float3 P;
-  float3 D;
-};
-
 /* Connect the photon's first scattering vertex P to its light, as a camera path at P does. Returns
- * the distance t to the light along -D, and for Soft Falloff also checks that the photon's line
- * crosses the disk a camera path at P sees (point_light_intersect()) and evaluates the light there
- * into `eval`, which photon_emit_point_light() left out of the photon's power. Returns false if
- * camera paths at P don't see the light along the line. */
+ * the distance t to the light along -D, and evaluates into `eval` what the photon's power at
+ * emission left out: a shader that isn't constant, with the distance t as camera paths at P see
+ * it, and for Soft Falloff the whole light, after checking that the photon's line crosses the disk
+ * a camera path at P sees (point_light_intersect()). Returns false if camera paths at P don't see
+ * the light along the line. */
 ccl_device bool photon_light_connect(KernelGlobals kg,
                                      IntegratorState state,
                                      const ccl_private PhotonLight *light,
@@ -652,7 +673,15 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
   if (!light->soft_falloff) {
     *eval = one_spectrum();
     *t = dot(P - light->P, light->D);
-    return true;
+    if (!light->shader_at_vertex) {
+      return true;
+    }
+    if (light_sample_shader_eval_forward(kg, state, light->id, P, -light->D, *t, 0.5f, *eval) !=
+        SHADER_EVAL_OK)
+    {
+      return false;
+    }
+    return !is_zero(*eval);
   }
 
   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
@@ -813,22 +842,24 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.shader_flags = klight->shader_id;
   light.is_delta = false;
   light.soft_falloff = false;
+  Spectrum constant_emission;
+  light.shader_at_vertex = !surface_shader_constant_emission(
+      kg, klight->shader_id, &constant_emission);
 
   Ray ray ccl_optional_struct_init;
   Spectrum power;
   if (klight->type == LIGHT_AREA) {
-    if (!photon_emit_area_light(kg, state, emit, photon_index, light_id, light_pdf, &ray, &power))
-    {
+    if (!photon_emit_area_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
       return 0;
     }
   }
   else if (klight->type == LIGHT_POINT || klight->type == LIGHT_SPOT) {
-    if (!photon_emit_point_light(kg, state, emit, photon_index, light_id, light_pdf, &ray, &power))
+    light.is_delta = (klight->spot.radius == 0.0f);
+    light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
+    if (!photon_emit_point_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
     {
       return 0;
     }
-    light.is_delta = (klight->spot.radius == 0.0f);
-    light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
   }
   else {
     /* Sun, mesh and background emitters come later. */
@@ -977,8 +1008,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const float3 next_P = transparent ? P : integrate_surface_ray_offset(kg, &sd, P, D);
 
     /* At the photon's first scattering vertex camera paths connect to the light: a Soft Falloff
-     * light is evaluated there, and if the light's ray visibility hides it from some rays, what
-     * camera paths get depends on how they connect. */
+     * light and a shader that isn't constant are evaluated there, and if the light's ray
+     * visibility hides it from some rays, what camera paths get depends on how they connect. */
     const bool first_vertex = !scattered && !transparent;
     float light_t = 0.0f;
     if (first_vertex) {
@@ -986,7 +1017,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if (!photon_light_connect(kg, state, &light, P, &light_eval, &light_t)) {
         break;
       }
-      if (light.soft_falloff) {
+      if (light.soft_falloff || light.shader_at_vertex) {
         power *= light_eval;
       }
     }
