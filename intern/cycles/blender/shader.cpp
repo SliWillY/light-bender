@@ -1922,6 +1922,10 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
                                                           PATH_RAY_VISIBILITY_NONE;
 
       background->set_visibility(visibility);
+
+      /* Caustic photon pass: the world emits photons with Casters: Selected. */
+      blender::PointerRNA cworld = RNA_pointer_get(&world_rna_ptr, "cycles");
+      background->set_photon_caustics_cast(get_boolean(cworld, "photon_caustics_cast"));
     }
 
     resolve_view_layer_attributes(shader, graph.get(), b_depsgraph);

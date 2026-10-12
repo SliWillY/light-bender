@@ -705,10 +705,12 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. CPU only. Area, point, spot and sun lights and emissive mesh "
-        "surfaces emit photons; the world and emissive volumes, curves and point clouds don't yet, "
+        "and the photons supply it. CPU only. Area, point, spot and sun lights, emissive mesh "
+        "surfaces and the world emit photons; emissive volumes, curves and point clouds don't yet, "
         "so they get no caustics while photons "
-        "render (Shadow Caustics are off for all lights too). Light Path node tricks (such as "
+        "render (Shadow Caustics are off for all lights too). World photons don't start at "
+        "portals: in a room lit through windows, tick the casters. Smooth thin-walled glass stays "
+        "see-through for bounced light. Light Path node tricks (such as "
         "windows that are Transparent for diffuse rays) and OSL raytype() give approximate "
         "caustics. Caustics seen via hair (except OSL hair closures) and those through OSL's "
         "singular reflection() and refraction() are counted twice. Object ray visibility "
@@ -1407,6 +1409,13 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
         description="Generate approximate caustics in shadows of refractive surfaces. "
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
+    )
+    photon_caustics_cast: BoolProperty(
+        name="Cast Photon Caustics",
+        description="With photon caustics Casters set to Selected, the world emits photons. Only its "
+        "light that reaches a caster's bounds directly is aimed at, so a caster it lights only "
+        "indirectly (via a wall or an unticked mirror) gets no caustic. No effect with Casters All",
+        default=True,
     )
     sampling_method: EnumProperty(
         name="Sampling Method",
