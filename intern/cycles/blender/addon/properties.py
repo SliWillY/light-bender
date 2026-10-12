@@ -705,8 +705,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. CPU only. Area, point, spot and sun lights emit photons; "
-        "emissive meshes and the world don't yet, so they get no caustics while photons "
+        "and the photons supply it. CPU only. Area, point, spot and sun lights and emissive mesh "
+        "surfaces emit photons; the world and emissive volumes, curves and point clouds don't yet, "
+        "so they get no caustics while photons "
         "render (Shadow Caustics are off for all lights too). Light Path node tricks (such as "
         "windows that are Transparent for diffuse rays) and OSL raytype() give approximate "
         "caustics. Caustics seen via hair (except OSL hair closures) and those through OSL's "
@@ -750,11 +751,12 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
              "of unticked surfaces stay correct, only noisier"),
             ('SELECTED', "Selected",
              "Only ticked casters make caustics, by what they reflect glossily, refract or let through "
-             "(not by what they scatter diffusely), only from lights with Cast Photon Caustics and only "
+             "(not by what they scatter diffusely), only from lights with Cast Photon Caustics and "
+             "emissive materials with Emit Photons, and only "
              "on objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
              "Refractive Caustics off. Letting through includes plain transparency: behind a ticked "
              "alpha cut-out, the caustics of unticked glass or metal stay. All photons aim at the "
-             "casters' bounds from the ticked lights, so a caster lit only indirectly (via a wall or an "
+             "casters' bounds from the ticked lights and emissive surfaces, so a caster lit only indirectly (via a wall or an "
              "unticked mirror) gets no caustic"),
         ),
         default='ALL',
@@ -1327,6 +1329,13 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         "caustics, and only from light that reaches the caster's bounds directly from a ticked light: "
         "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic",
         default=False,
+    )
+
+    photon_caustics_emit: BoolProperty(
+        name="Emit Photons",
+        description="With photon caustics Casters set to Selected, emissive surfaces with this material "
+        "emit photons. No effect with Casters All",
+        default=True,
     )
 
     @classmethod

@@ -673,9 +673,25 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
         col.prop(cscene, "sample_clamp_indirect", text="Indirect Light")
 
 
+def photon_caustics_material_emits(mat):
+    """Whether a material has Emit Photons on and seems emissive: an Emission node, or a Principled
+    BSDF whose Emission Strength is linked or above zero. Node groups aren't looked into."""
+    if not mat.cycles.photon_caustics_emit or not mat.node_tree:
+        return False
+    for node in mat.node_tree.nodes:
+        if node.type == 'EMISSION':
+            return True
+        if node.type == 'BSDF_PRINCIPLED':
+            strength = node.inputs.get("Emission Strength")
+            if strength and (strength.is_linked or strength.default_value > 0.0):
+                return True
+    return False
+
+
 def photon_caustics_selected_ticked(context):
     """For photon caustics with Casters Selected: whether a caster (material or object) and a light
-    are ticked. A ticked material counts even if no object uses it. A ticked object counts if it has
+    are ticked, an emissive material with Emit Photons on counting as a light. A ticked material
+    counts even if no object uses it. A ticked object counts if it has
     geometry or instances a collection (the tick then applies to the instance's objects). None if the
     file is too large to check on every redraw."""
     objects = context.view_layer.objects
@@ -683,7 +699,7 @@ def photon_caustics_selected_ticked(context):
     if len(objects) + len(materials) > 1000:
         return None
     caster = any(mat.cycles.photon_caustics_cast for mat in materials)
-    light = False
+    light = any(photon_caustics_material_emits(mat) for mat in materials)
     for ob in objects:
         if ob.type == 'LIGHT':
             light = light or ob.data.cycles.photon_caustics_cast
@@ -737,18 +753,20 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
             ticked = photon_caustics_selected_ticked(context)
             if ticked is None:
                 col.label_multiline(
-                    text="Only ticked casters (material or object), lights and receivers make caustics",
+                    text="Only ticked casters (material or object), lights, emissive materials and "
+                    "receivers make caustics",
                     icon='STATUS_INFO')
             elif not ticked:
                 col.label_multiline(
-                    text="No caster (material or object) or no light seems to have Cast Photon Caustics "
-                    "ticked: caustics may not render",
+                    text="No caster (material or object) seems to have Cast Photon Caustics ticked, "
+                    "or no light has it and no emissive material has Emit Photons: caustics may not "
+                    "render",
                     icon='STATUS_WARNING')
         # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
-        # lights. Only area, point, spot and sun lights emit photons so far.
+        # lights. Area, point, spot and sun lights and emissive meshes emit photons so far.
         col.label_multiline(
-            text="Shadow Caustics are off for all lights. Emissive meshes and the world make no caustics "
-            "yet",
+            text="Shadow Caustics are off for all lights. The world and emissive volumes, curves and "
+            "point clouds make no caustics yet",
             icon='STATUS_INFO')
 
 
@@ -2143,6 +2161,7 @@ class CYCLES_MATERIAL_PT_settings(CyclesButtonsPanel, Panel):
 
         layout.prop(mat, "pass_index")
         layout.prop(mat.cycles, "photon_caustics_cast")
+        layout.prop(mat.cycles, "photon_caustics_emit")
 
     def draw(self, context):
         self.draw_shared(self, context.material)
