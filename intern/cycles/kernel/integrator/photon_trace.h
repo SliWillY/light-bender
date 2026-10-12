@@ -1725,10 +1725,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                            photon_light_segment_kinds_seeing(kg, &light, sd.object, sd.shader));
     const uint rest = kinds & ~seen;
     if (rest) {
-      /* Interacting carries light if a scattering here can start a segment that some kind sees,
-       * or if the kinds that see the surface can cross it through a transparent closure. */
+      /* Interacting carries light if a scattering here can start a segment that some kind sees
+       * (on the light segment only at an object the light is linked to, see below), or if the
+       * kinds that see the surface can cross it through a transparent closure. */
+      const bool scatter_carries = photon_bounce_kinds_seeing(kg, sd.object) &&
+                                   (scattered ||
+                                    light_link_object_match(kg, sd.object, light.object));
       const bool interact_carries = (sd.runtime_flag & SR_BSDF) &&
-                                    (photon_bounce_kinds_seeing(kg, sd.object) ||
+                                    (scatter_carries ||
                                      (seen && photon_transparent_pick_pdf(&sd) > 0.0f));
       bool pass = true;
       if (interact_carries) {
