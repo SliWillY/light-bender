@@ -541,28 +541,43 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
   }
 
   /* Caustic photon pass: smooth thin glass is a transparent closure for non-camera rays
-   * (bsdf_thin_glass_transmission_setup()), which the caustics switches would remove with the
-   * rest. It stays, so light still goes straight through thin windows; only the reflection is
-   * cut. */
-  bool thin_transparent = false;
+   * (bsdf_thin_glass_transmission_setup()), which the caustics switches (both off with photons)
+   * would remove with the rest. It stays, so light still goes straight through thin windows; only
+   * the reflection is cut. */
   if (kernel_data.integrator.use_photon_caustics && has_transmission &&
+      (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) &&
       !(path_visibility & PATH_RAY_VISIBILITY_CAMERA))
   {
     const float transmission_roughness = bsdf_thin_glass_transmission_roughness(closure->roughness,
                                                                                 closure->ior);
-    thin_transparent = roughness_is_almost_specular(transmission_roughness,
-                                                    transmission_roughness);
+    if (roughness_is_almost_specular(transmission_roughness, transmission_roughness)) {
+      /* The weight it has with caustics on: the transmittance with the pane's inter-reflections
+       * (bsdf_thin_glass_fresnel()), which asking for the transmission alone would drop with the
+       * reflection. Layers below keep the weight they have with caustics on as well. */
+      const float3 N = maybe_ensure_valid_specular_reflection(
+          sd, safe_normalize_fallback(closure->N, sd->N));
+      const FresnelThinFilm thinfilm = {closure->thinfilm_thickness, closure->thinfilm_ior};
+      const FresnelCoeff tint = {rgb_to_spectrum(closure->reflection_tint),
+                                 rgb_to_spectrum(closure->transmission_tint)};
+      const FresnelCoeff fresnel = bsdf_thin_glass_fresnel(
+          kg, true, true, tint, thinfilm, closure->ior, dot(N, sd->wi));
+      bsdf_transparent_setup(sd, fresnel.transmittance * rgb_to_spectrum(weight), path_flag);
+      if (layer_albedo != nullptr) {
+        *layer_albedo = fresnel.transmittance * !!has_transmission +
+                        fresnel.reflectance * !!has_reflection;
+      }
+      return;
+    }
   }
 
-  if (!thin_transparent && osl_closure_skip(kg, path_visibility, label)) {
+  if (osl_closure_skip(kg, path_visibility, label)) {
     return;
   }
 
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
-                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0) ||
-                                   thin_transparent;
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 
   const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(
       sd, safe_normalize_fallback(closure->N, sd->N));

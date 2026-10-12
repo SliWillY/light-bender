@@ -301,21 +301,36 @@ ccl_device
          * the rest. It stays, so light still goes straight through thin windows; only the
          * reflection is cut. */
         bool thin_transparent = false;
-        if (kernel_data.integrator.use_photon_caustics && thin_wall && !refractive_caustics &&
-            !(ray_visibility & PATH_RAY_VISIBILITY_CAMERA))
+        if (kernel_data.integrator.use_photon_caustics && thin_wall && !reflective_caustics &&
+            !refractive_caustics && !(ray_visibility & PATH_RAY_VISIBILITY_CAMERA))
         {
           const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
               sqr(roughness), ior);
           thin_transparent = roughness_is_almost_specular(transmission_roughness,
                                                           transmission_roughness);
         }
-        if (reflective_caustics || refractive_caustics || thin_transparent) {
+        if (thin_transparent) {
+          /* The weight it has with caustics on: the transmittance with the pane's
+           * inter-reflections (bsdf_thin_glass_fresnel()), which asking for the transmission
+           * alone would drop with the reflection. */
+          const FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
+          const FresnelCoeff fresnel = bsdf_thin_glass_fresnel(kg,
+                                                               true,
+                                                               true,
+                                                               {specular_tint, clamped_base_color},
+                                                               thinfilm,
+                                                               ior,
+                                                               dot(valid_reflection_N, sd->wi));
+          bsdf_transparent_setup(
+              sd, fresnel.transmittance * (transmission_weight * weight), path_flag);
+        }
+        else if (reflective_caustics || refractive_caustics) {
           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
           if (thin_wall) {
             bsdf_thin_glass_setup(kg,
                                   sd,
                                   reflective_caustics,
-                                  refractive_caustics || thin_transparent,
+                                  refractive_caustics,
                                   {specular_tint, clamped_base_color},
                                   transmission_weight * weight,
                                   valid_reflection_N,
