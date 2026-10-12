@@ -13,7 +13,16 @@
  * light by a BSDF-sampled ray that hits it, if the ray's kind sees the object, and by light
  * sampling only from a side that Emission Sampling serves, weighted against the hit as stock does
  * (photon_closure_sums_light_eval()). So a side without multiple importance is the opposite of a
- * light with Multiple Importance off: hits only. The background doesn't emit photons yet.
+ * light with Multiple Importance off: hits only.
+ *
+ * The world emits photons too if its shader emits (photon_emit_world()): a distant emitter, like a
+ * sun in every direction. A camera path gets its light by a BSDF-sampled ray that leaves the
+ * scene, if the world is visible to the ray's type (World > Ray Visibility), and by light sampling
+ * only if the world has a background light: with portals, or with Sampling on and a shader that
+ * varies. So a plain colour, or any world with Sampling None and no portals, is the mesh side
+ * without light sampling again: hits only, weight one. With a background light the hit is weighted
+ * against light sampling as stock does it, with the light's pdf from the first scattering vertex,
+ * portals included. The photon's light goes to the world's light group.
  *
  * If the scene has casters (surfaces whose material or object is ticked), most photons aim at
  * their bounding spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by
@@ -191,6 +200,9 @@
  *   direction the sky is sampled in, as without portals. That is correct, but in a room lit
  *   through windows most of them hit the outside of the building: tick the casters, so that the
  *   photons aim at them.
+ * - A world without a background light has no importance map, so its photons leave in every
+ *   direction alike: with an HDRI and Sampling None, the caustics of a small bright sun in it are
+ *   noisy. Turn Sampling on.
  * - A world shader that depends on the ray's origin (Object or Camera texture coordinates) is
  *   evaluated at the photon's start point, outside the scene, not at the camera path's vertex.
  * - Fast GI's AO factor on world light (ao_bounces_factor in integrate_background()) isn't
@@ -356,7 +368,8 @@ ccl_device_inline Intersection photon_light_isect(const int light_id,
 
 /* The light a photon path starts from: a light, or an emissive triangle of a mesh emitter. */
 struct PhotonLight {
-  /* Index in the kernel's light array; LAMP_NONE for a mesh emitter. */
+  /* Index in the kernel's light array; LAMP_NONE for a mesh emitter, and for the world unless it
+   * has a background light. */
   int id;
   /* KernelLight::shader_id: SHADER_USE_MIS, SHADER_CAST_SHADOW and the light's ray visibility
    * (SHADER_EXCLUDE_*). For a mesh emitter the same flags as light sampling gives its triangles
@@ -370,6 +383,10 @@ struct PhotonLight {
   int prim;
   float u;
   float v;
+  /* The world (photon_emit_world()): `id` is its background light, or LAMP_NONE if it has none.
+   * Camera paths get its light by BSDF-sampled rays that leave the scene, if the world is visible
+   * to their ray type, and by light sampling only with SHADER_USE_MIS. */
+  bool is_world;
   /* A point or spot light of radius 0, or a sun of angle 0: camera paths reach it by light
    * sampling only. */
   bool is_delta;
@@ -1173,6 +1190,126 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
   return !is_zero(*power);
 }
 
+/* A direction toward the sky for a photon of the world: the sun and map parts of the background
+ * light's sampler (background_light_sample()) mixed by their weights, and with probability
+ * PHOTON_WORLD_UNIFORM any direction alike. Never the portal part, which needs a shading point.
+ * The map exists whenever the world has a background light; with portals and Multiple Importance
+ * off its weight is zero for light sampling, which then relies on the portals, so here it counts
+ * as one. A world without a background light is sampled uniformly. Photons have no second
+ * sampler to fall back on as camera paths have, hence the uniform share: every direction keeps a
+ * density, also where the map's pixels are black. `pdf` is the mixture's density in solid angle.
+ */
+ccl_device float3 photon_world_direction_sample(KernelGlobals kg,
+                                                float2 rand,
+                                                ccl_private float *pdf)
+{
+  const bool has_map = (kernel_data.background.map_res_x > 0 &&
+                        kernel_data.background.map_res_y > 0);
+  float sun_pdf = has_map ? kernel_data.background.sun_weight : 0.0f;
+  float map_pdf = has_map ? max(kernel_data.background.map_weight, 1.0f) : 0.0f;
+  float uniform_pdf = 1.0f;
+  if (has_map) {
+    uniform_pdf = PHOTON_WORLD_UNIFORM;
+    const float scale = (1.0f - uniform_pdf) / (sun_pdf + map_pdf);
+    sun_pdf *= scale;
+    map_pdf *= scale;
+  }
+
+  float3 D;
+  float sun_D_pdf = 0.0f;
+  float map_D_pdf = 0.0f;
+  if (rand.x < sun_pdf) {
+    rand.x = min(rand.x / sun_pdf, 0.99999994f);
+    D = background_sun_sample(kg, rand, &sun_D_pdf);
+    map_D_pdf = background_map_pdf(kg, D);
+  }
+  else if (rand.x < sun_pdf + map_pdf) {
+    rand.x = min((rand.x - sun_pdf) / map_pdf, 0.99999994f);
+    D = background_map_sample(kg, rand, &map_D_pdf);
+    sun_D_pdf = (sun_pdf != 0.0f) ? background_sun_pdf(kg, D) : 0.0f;
+  }
+  else {
+    rand.x = min((rand.x - sun_pdf - map_pdf) / uniform_pdf, 0.99999994f);
+    D = sample_uniform_sphere(rand);
+    sun_D_pdf = (sun_pdf != 0.0f) ? background_sun_pdf(kg, D) : 0.0f;
+    map_D_pdf = (map_pdf != 0.0f) ? background_map_pdf(kg, D) : 0.0f;
+  }
+  *pdf = sun_pdf * sun_D_pdf + map_pdf * map_D_pdf + uniform_pdf * M_1_4PI_F;
+  return D;
+}
+
+/* Emit a photon from the world.
+ *
+ * The world is a distant emitter: a camera path gets its radiance along every ray that leaves the
+ * scene, if the world is visible to the ray's type (integrate_background()), and by light sampling
+ * if the world has a background light, which exists with portals, or with Multiple Importance on
+ * and a shader that varies (LightManager::test_enabled_lights()). A plain colour is reached by
+ * hits only, like a mesh side that light sampling doesn't serve. As for a sun, the photon samples
+ * a line: a direction (photon_world_direction_sample()) and a point on the disk perpendicular to
+ * it that covers the scene, or with casters mostly on the casters' disks
+ * (photon_sun_start_aimed()). Its power is the world's radiance over the density of the line,
+ * over the emitter's probability and the number of paths.
+ *
+ * The world shader is evaluated here, as light sampling evaluates it (integrate_light_nee(): the
+ * light nodes with PATH_RAY_EMISSION and no ray type, where a ray that leaves the scene evaluates
+ * it with its own type, decision D21), or taken from its constant. So a photon from a black part
+ * of the sky ends here, and a shader that reads the ray's origin sees the photon's start point.
+ * Returns false if the photon carries nothing. */
+ccl_device bool photon_emit_world(KernelGlobals kg,
+                                  IntegratorState state,
+                                  const ccl_private KernelPhotonEmit *emit,
+                                  const uint photon_index,
+                                  const ccl_private PhotonLight *light,
+                                  const float light_pdf,
+                                  ccl_private Ray *ray,
+                                  ccl_private Spectrum *power)
+{
+  const float radius = emit->bounds_radius;
+  if (!(radius > 0.0f)) {
+    return false;
+  }
+
+  /* The direction the light comes from, and the one it travels in. */
+  float pdf_direction = 0.0f;
+  const float3 sky_D = photon_world_direction_sample(
+      kg, photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION), &pdf_direction);
+  if (!(pdf_direction > 0.0f)) {
+    return false;
+  }
+  const float3 D = -sky_D;
+
+  /* The start point, as a sun's photon has it (photon_emit_sun_light()). */
+  const float2 rand_position = photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION);
+  float3 P;
+  float pdf_area = 0.0f;
+  if (light->aim_probability == 0.0f) {
+    P = float3(emit->bounds_center) + disk_light_sample(D, rand_position) * radius - D * radius;
+    pdf_area = 1.0f / (M_PI_F * sqr(radius));
+  }
+  else if (!photon_sun_start_aimed(
+               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area))
+  {
+    return false;
+  }
+
+  const float time = 0.5f;
+  Spectrum emission = zero_spectrum();
+  if (!surface_shader_constant_emission(kg, kernel_data.background.surface_shader, &emission)) {
+    ShaderDataTinyStorage emission_sd_storage;
+    ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
+    /* No ray differential: below the importance map's clamp (background_light_clamp_dD()). */
+    shader_setup_from_background(kg, emission_sd, P, sky_D, 0.0f, time);
+    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+        kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
+    /* SR_CACHE_MISS never happens on CPU. On GPU the photon must be retried (M4). */
+    emission = surface_shader_background(emission_sd);
+  }
+
+  *power = emission * (emit->inv_num_paths / (pdf_direction * pdf_area * light_pdf));
+  photon_emit_ray(ray, P, D, time);
+  return !is_zero(*power);
+}
+
 /* Shading-normal correction that turns the weight of a delta closure, sampled from the photon's
  * side, into its adjoint for light transport (Veach 1997, eq. 5.19), with the closure's own normal
  * N: a bump or normal map gives each closure its own. wi points toward the light side, wo is the
@@ -1869,7 +2006,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.is_delta = false;
   light.is_distant = false;
   light.soft_falloff = false;
-  light.is_mesh = (light_id < 0);
+  light.is_world = (light_index == emit->world_emitter);
+  light.is_mesh = !light.is_world && (light_id < 0);
   light.prim = PRIM_NONE;
   light.u = 0.0f;
   light.v = 0.0f;
@@ -1878,7 +2016,33 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
   Ray ray ccl_optional_struct_init;
   Spectrum power;
-  if (light.is_mesh) {
+  if (light.is_world) {
+    /* A BSDF-sampled ray that leaves the scene gets the world's light if the world is visible to
+     * its type, which is tested as a lamp's (integrator_eval_background_shader()). Light sampling
+     * reaches it only through its background light, which has the same ray visibility
+     * (BackgroundLight::copy_to_kernel()), Multiple Importance always, and a shadow ray. */
+    light.id = emit->world_light;
+    light.is_distant = true;
+    light.shader_at_vertex = false;
+    light.shader_flags = kernel_data.background.surface_shader & SHADER_EXCLUDE_ANY;
+    light.object = OBJECT_NONE;
+    light.shadow_linked = false;
+    light_kinds = PHOTON_KINDS_BOUNCE;
+    if (kernel_data.background.use_mis && light.id != LAMP_NONE) {
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light.id);
+      light.shader_flags |= SHADER_USE_MIS | (klight->shader_id & SHADER_CAST_SHADOW);
+      light.object = klight->object_id;
+      light.shadow_linked = photon_light_is_shadow_linked(kg, klight->object_id);
+      light_kinds |= PHOTON_KIND_SHADOW;
+    }
+    else {
+      light.id = LAMP_NONE;
+    }
+    if (!photon_emit_world(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+      return 0;
+    }
+  }
+  else if (light.is_mesh) {
     const ccl_private KernelPhotonMeshEmitter *emitter = &emit->mesh_emitters[~light_id];
     light.id = LAMP_NONE;
     light.object = emitter->object;
@@ -1931,7 +2095,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
     }
     else {
-      /* The background emits no photons yet. */
+      /* The world emits as its own emitter (photon_emit_world()), not as its background light. */
       return 0;
     }
   }
