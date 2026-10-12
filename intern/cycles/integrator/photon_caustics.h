@@ -26,8 +26,8 @@ enum PhotonCausticsCasters {
 
 /* What the caustic photon pass takes from the scene's objects, materials and lights. */
 struct PhotonCausticsSceneData {
-  /* Bounding sphere of the geometry photons can hit, for the photons of sun lights; zero if the
-   * scene has no sun. */
+  /* Bounding sphere of the geometry photons can hit, for the photons of sun lights and the world;
+   * zero if the scene has no sun and a black world. */
   float3 bounds_center = zero_float3();
   float bounds_radius = 0.0f;
   /* Bounding spheres of the caster objects, which photons aim at. */
@@ -45,6 +45,10 @@ struct PhotonCausticsSceneData {
   vector<int> mesh_prims;
   vector<float> mesh_cdf;
   vector<float> mesh_flux;
+  /* The world as an emitter: an estimate of its average radiance, zero if its shader emits
+   * nothing, and its Cast Photon Caustics (Casters: Selected). */
+  float world_radiance = 0.0f;
+  bool world_cast = true;
 };
 
 /* Settings of the caustic photon pass. */
@@ -101,6 +105,9 @@ class PhotonCausticsPass {
   vector<float> light_aim_probability_;
   PhotonCausticsSceneData scene_;
   bool casters_selected_ = false;
+  /* The world among the emitters, and its background light (KernelPhotonEmit). */
+  int world_emitter_ = -1;
+  int world_light_ = LAMP_NONE;
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;

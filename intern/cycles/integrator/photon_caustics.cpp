@@ -4,6 +4,7 @@
 
 #include "integrator/photon_caustics.h"
 
+#include "scene/background.h"
 #include "scene/devicescene.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -42,17 +43,48 @@ static void photon_caustics_box_sphere(const BoundBox &bounds, float3 &center, f
   radius = 0.5f * len(bounds.size()) * 1.001f + 1e-6f;
 }
 
+/* The world as an emitter. It emits photons if its shader's emission isn't zero, with or without
+ * a background light: camera paths get the light of a world that light sampling doesn't serve (a
+ * plain colour, or Multiple Importance off) by rays that leave the scene. The estimate of its
+ * average radiance, for the emitter pick, is the background light's (from the importance map,
+ * LightManager::device_update_background()) or, without one, the shader's emission estimate. */
+static void photon_caustics_world(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  data.world_radiance = 0.0f;
+  data.world_cast = scene->background->get_photon_caustics_cast();
+  const Shader *shader = scene->background->get_shader(scene);
+  if (!shader || is_zero(shader->emission_estimate)) {
+    return;
+  }
+  float radiance = average(fabs(shader->emission_estimate));
+  for (const Object *object : scene->objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (!geometry || !geometry->is_light()) {
+      continue;
+    }
+    const Light *light = static_cast<const Light *>(geometry);
+    if (light->is_background_light() && light->get_is_enabled()) {
+      const float average_radiance =
+          static_cast<const BackgroundLight *>(light)->get_average_radiance();
+      if (average_radiance > 0.0f && isfinite_safe(average_radiance)) {
+        radiance = average_radiance;
+      }
+    }
+  }
+  data.world_radiance = isfinite_safe(radiance) ? radiance : 0.0f;
+}
+
 static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsSceneData &data)
 {
   data.bounds_center = zero_float3();
   data.bounds_radius = 0.0f;
 
-  /* Only sun lights use the bounds: none without them. The same lights as
+  /* Only sun lights and the world use the bounds: none without them. The same lights as
    * PhotonCausticsPass::update_lights() reads. */
   const DeviceScene &dscene = scene->dscene;
   const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
                                 dscene.lights.size());
-  bool has_sun = false;
+  bool has_sun = (data.world_radiance > 0.0f);
   for (size_t i = 0; i < num_lights; i++) {
     if (dscene.lights.data()[i].type == LIGHT_SUN) {
       has_sun = true;
@@ -367,6 +399,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
+  photon_caustics_world(scene, data);
   photon_caustics_scene_bounds(scene, data);
   photon_caustics_casters(scene, data);
   bool any_light_reaching = false;
@@ -380,18 +413,20 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
           << "Caustic photons: Casters is Selected, but no material or object is ticked as "
              "a caster (Cast Photon Caustics): no photon caustics render";
     }
-    else if (!data.mesh_emitters.empty()) {
-      /* Emissive surfaces of a material with Emit Photons on reach every caster. */
+    else if (!data.mesh_emitters.empty() || (data.world_radiance > 0.0f && data.world_cast)) {
+      /* Emissive surfaces of a material with Emit Photons on and the world reach every caster. */
     }
     else if (!any_light_cast) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no area, point, spot or sun light "
-                     "has Cast Photon Caustics on and no emissive material has Emit Photons on: "
-                     "no photon caustics render";
+                     "has Cast Photon Caustics on, no emissive material has Emit Photons on, and "
+                     "the world is black or has Cast Photon Caustics off: no photon caustics "
+                     "render";
     }
     else if (!any_light_reaching) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no light with Cast Photon "
-                     "Caustics on can reach a caster directly and no emissive material has Emit "
-                     "Photons on: no photon caustics render";
+                     "Caustics on can reach a caster directly, no emissive material has Emit "
+                     "Photons on, and the world is black or has Cast Photon Caustics off: no "
+                     "photon caustics render";
     }
   }
 }
@@ -429,6 +464,15 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * aimed photon would leave it in a direction it doesn't emit in. With Casters: All its photons
    * sample the light as without casters, with Selected it emits none. */
   vector<float> power;
+  /* The area that the photons of a distant emitter (a sun, the world) cover: the scene's disk,
+   * or with casters to aim at the casters' disks, where most of them go
+   * (photon_sun_start_aimed()). Weighting by the scene's disk would give a sun over a large
+   * scene almost every photon. */
+  const float scene_area = M_PI_F * sqr(scene_.bounds_radius);
+  float casters_area = 0.0f;
+  for (int i = 0; i < scene_.num_casters; i++) {
+    casters_area += M_PI_F * sqr(scene_.casters[i].radius);
+  }
   const KernelLight *lights = device_scene->lights.data();
   const size_t num_lights = min(size_t(max(device_scene->data.integrator.num_lights, 0)),
                                 device_scene->lights.size());
@@ -467,7 +511,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       }
     }
     else if (klight.type == LIGHT_SUN) {
-      flux = strength * klight.sun.eval_fac / klight.sun.pdf * M_PI_F * sqr(scene_.bounds_radius);
+      flux = strength * klight.sun.eval_fac / klight.sun.pdf *
+             ((light_aim_probability > 0.0f && casters_area > 0.0f) ? casters_area : scene_area);
     }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
@@ -500,6 +545,35 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     }
   }
 
+  /* The world (photon_caustics_world()), last, on the sun's scale: its radiance summed over all
+   * directions times the area its photons cover. It aims as a sun does; with Casters: Selected it
+   * emits if its Cast Photon Caustics is on and there is a caster. Its background light, if light
+   * sampling serves the world, gives the kernel the light's flags and Max Bounces. */
+  world_emitter_ = -1;
+  world_light_ = LAMP_NONE;
+  if (scene_.world_radiance > 0.0f && scene_area > 0.0f &&
+      !(casters_selected_ && (scene_.num_casters == 0 || !scene_.world_cast)))
+  {
+    const float world_aim_probability = (scene_.num_casters > 0) ? aim_probability : 0.0f;
+    const float flux = scene_.world_radiance * M_4PI_F *
+                       ((world_aim_probability > 0.0f && casters_area > 0.0f) ? casters_area :
+                                                                                scene_area);
+    if (flux > 0.0f && isfinite_safe(flux)) {
+      for (size_t i = 0; i < num_lights && i < PHOTON_LIGHT_MASK; i++) {
+        if (lights[i].type == LIGHT_BACKGROUND) {
+          world_light_ = int(i);
+          kernel_map_.light_max_bounces_min = min(kernel_map_.light_max_bounces_min,
+                                                  lights[i].max_bounces);
+          break;
+        }
+      }
+      world_emitter_ = int(light_ids_.size());
+      light_ids_.push_back(world_light_);
+      light_aim_probability_.push_back(world_aim_probability);
+      power.push_back(flux);
+    }
+  }
+
   /* Emitter i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no emitter gets
    * a probability that rounds to zero in the float CDF (its caustics would be lost), and one
    * whose node tree makes it far brighter than its estimate still gets photons. */
@@ -519,6 +593,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     light_cdf_.back() = 1.0f;
   }
   for (size_t i = 0; i < light_ids_.size(); i++) {
+    if (int(i) == world_emitter_) {
+      LOG_DEBUG << "Caustic photons: the world (background light " << world_light_ << ") emits "
+                << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, aim probability "
+                << light_aim_probability_[i];
+      continue;
+    }
     LOG_DEBUG << "Caustic photons: " << ((light_ids_[i] >= 0) ? "light " : "mesh emitter, object ")
               << ((light_ids_[i] >= 0) ? light_ids_[i] :
                                          scene_.mesh_emitters[~light_ids_[i]].object)
@@ -537,6 +617,8 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.light_cdf = light_cdf_.data();
   emit.light_aim_probability = light_aim_probability_.data();
   emit.num_lights = int(light_ids_.size());
+  emit.world_emitter = world_emitter_;
+  emit.world_light = world_light_;
   emit.mesh_emitters = scene_.mesh_emitters.data();
   emit.mesh_prims = scene_.mesh_prims.data();
   emit.mesh_cdf = scene_.mesh_cdf.data();

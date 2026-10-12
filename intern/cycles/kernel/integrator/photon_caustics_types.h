@@ -19,8 +19,8 @@
 CCL_NAMESPACE_BEGIN
 
 /* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits, or for
- * a photon of a mesh emitter (PHOTON_FLAG_MESH_EMITTER) the emitter's object, PhotonFlag bits
- * above. */
+ * a photon of a mesh emitter (PHOTON_FLAG_MESH_EMITTER) the emitter's object, or for a photon of
+ * the world (PHOTON_FLAG_WORLD) its background light, PhotonFlag bits above. */
 #define PHOTON_LIGHT_BITS 24
 #define PHOTON_LIGHT_MASK ((1u << PHOTON_LIGHT_BITS) - 1u)
 
@@ -38,6 +38,10 @@ enum PhotonFlag {
   /* The photon comes from an emissive triangle: the index bits hold the emitter's object, whose
    * light group the photon's light goes to, and no light's Max Bounces applies. */
   PHOTON_FLAG_MESH_EMITTER = (1 << 4),
+  /* The photon comes from the world: its light goes to the world's light group. The index bits
+   * hold the background light, whose Max Bounces applies, or PHOTON_LIGHT_MASK if the world has
+   * none (no light sampling: a plain colour, or Multiple Importance off and no portals). */
+  PHOTON_FLAG_WORLD = (1 << 5),
 };
 
 /* A stored photon, 56 bytes. */
@@ -144,6 +148,11 @@ struct KernelPhotonEmit {
    * casters: such a light emits as without aiming, and draws no random number for it. */
   const float *light_aim_probability = nullptr;
   int num_lights = 0;
+  /* The world: which of the emitters it is, or -1 if it emits no photons, and its background
+   * light in the kernel's light array, or LAMP_NONE if light sampling doesn't serve it
+   * (photon_emit_world()). */
+  int world_emitter = -1;
+  int world_light = LAMP_NONE;
   /* Mesh emitters, their triangles (indices into the kernel's triangle arrays) and the CDFs the
    * triangles are picked with. */
   const KernelPhotonMeshEmitter *mesh_emitters = nullptr;

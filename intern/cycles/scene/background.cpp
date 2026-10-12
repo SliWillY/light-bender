@@ -32,6 +32,8 @@ NODE_DEFINE(Background)
 
   SOCKET_STRING(lightgroup, "Light Group", ustring());
 
+  SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", true);
+
   return type;
 }
 
