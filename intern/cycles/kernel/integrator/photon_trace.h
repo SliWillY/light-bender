@@ -194,6 +194,41 @@
  * through smooth glass, which camera paths reach the light through by a transmission ray, it
  * blocks nothing. Volume Scatter visibility is ignored.
  *
+ * Volumes. A photon carries a volume stack as camera paths do. It starts with the world's volume
+ * and, for an emitter that may lie inside a volume object (bounds, decided on the host), the
+ * volume objects around its start point, found by stock's tracing (photon_volume_stack_init());
+ * it enters or leaves a volume where it crosses a volume-only boundary and at every transmission
+ * through a surface whose shader has a volume (volume_stack_enter_exit()). Every segment, kept and
+ * full throughput alike, is multiplied by the transmittance that stock's shadow ray gets through
+ * the same volumes (photon_volume_transmittance(), which calls
+ * integrate_transparent_volume_shadow()): exact for homogeneous volumes, an unbiased estimate by
+ * null scattering for heterogeneous ones, ray marching with Volumes > Biased. Light sampling at
+ * the first scattering vertex gets that transmittance directly; a BSDF-sampled ray through a
+ * scattering volume either scatters there, and is then no hit any more, or goes on with a weight
+ * whose expectation is that transmittance; through an absorbing volume it gets the same factor.
+ * Suns and the world: stock's rays to them run to infinity, so their photons, which start outside
+ * the scene, also get the world volume's transmittance from the start point outward. A
+ * homogeneous world volume lets none of their light through in the channels it attenuates at all
+ * (no photons), a heterogeneous one gets stock's estimate over that infinite segment (density
+ * samples spread along it). Scenes without volumes do none of this (KERNEL_FEATURE_VOLUME).
+ *
+ * Photons are dimmed by volumes, never scattered. A volume scatter on a camera path clears the
+ * Diffuse visibility bit (path_state_next()), so the cut doesn't apply after one, and the gather
+ * stays at the first diffuse surface vertex (no diffuse bounce before it,
+ * PATH_RAY_DIFFUSE_ANCESTOR): beams, caustics seen in fog and light that fog scatters onto glass
+ * from a diffuse surface stay path-traced, and nothing is counted twice. Lost are the paths whose
+ * caustic part needs a photon to scatter: the camera path is cut at a glossy or transmission
+ * vertex after a diffuse bounce and the light side beyond has a volume scatter (L ... V ... S D
+ * ... E: the caustic of light that fog has scattered toward the glass), and caustic light that a
+ * volume scatters between two diffuse vertices (L S D V D ... E, gathered at the second D). Under
+ * fog, caustics have the brightness of the unscattered light.
+ *
+ * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
+ * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
+ * that one ray kind entered on its stack when a later ray of another kind leaves it unseen, and
+ * the photon's start stack uses camera visibility, as the camera's does. A light with Cast Shadow
+ * off inside a volume isn't checked. The stack holds as many volumes as camera paths' does.
+ *
  * Limits on the light side, where photons don't do what camera paths do:
  * - Emissive volumes, curves and point clouds emit no photons: with photons on, their caustics
  *   are cut from camera paths and lost.
