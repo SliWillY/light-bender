@@ -396,6 +396,59 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
             << data.mesh_prims.size() << " emissive triangles";
 }
 
+/* Emitters that may lie inside a volume object: those whose bounds overlap the bounds of an
+ * object with a volume, as Camera::device_update_volume() decides it for the camera. Only their
+ * photons find the volume objects around their start point by tracing
+ * (photon_volume_stack_init()); the others start with the world's volume alone. Suns and the
+ * world start outside the scene's bounds, which hold every object photons can hit. */
+static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  const DeviceScene &dscene = scene->dscene;
+  const size_t num_lights = min(size_t(max(dscene.data.integrator.num_lights, 0)),
+                                dscene.lights.size());
+  data.light_in_volume.assign(num_lights, false);
+  data.mesh_in_volume.assign(data.mesh_emitters.size(), false);
+  vector<BoundBox> volumes;
+  for (const Object *object : scene->objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (geometry && geometry->has_volume && object->bounds.valid()) {
+      volumes.push_back(object->bounds);
+    }
+  }
+  if (volumes.empty()) {
+    return;
+  }
+  auto overlaps_volume = [&](const BoundBox &bounds) {
+    for (BoundBox volume : volumes) {
+      if (volume.intersects(bounds)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (size_t i = 0; i < num_lights; i++) {
+    const KernelLight &klight = dscene.lights.data()[i];
+    float3 extent;
+    if (klight.type == LIGHT_AREA) {
+      extent = 0.5f * (fabs(float3(klight.area.axis_u)) * klight.area.len_u +
+                       fabs(float3(klight.area.axis_v)) * klight.area.len_v);
+    }
+    else if (klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT) {
+      extent = make_float3(klight.spot.radius);
+    }
+    else {
+      continue;
+    }
+    /* A margin, so that rounding can't put a light on a volume's boundary outside. */
+    extent += make_float3(1e-4f * (1.0f + reduce_max(fabs(float3(klight.co)))));
+    data.light_in_volume[i] = overlaps_volume(
+        BoundBox(float3(klight.co) - extent, float3(klight.co) + extent));
+  }
+  for (size_t i = 0; i < data.mesh_emitters.size(); i++) {
+    data.mesh_in_volume[i] = overlaps_volume(scene->objects[data.mesh_emitters[i].object]->bounds);
+  }
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
@@ -405,6 +458,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
   photon_caustics_mesh_emitters(scene, params.casters_selected, data);
+  photon_caustics_volumes(scene, data);
 
   /* Called once per render, and again when the scene changes. */
   if (params.casters_selected) {
@@ -592,6 +646,22 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   if (!light_ids_.empty()) {
     light_cdf_.back() = 1.0f;
   }
+
+  light_volume_init_.assign(light_ids_.size(), 0);
+  for (size_t i = 0; i < light_ids_.size(); i++) {
+    const int id = light_ids_[i];
+    if (int(i) == world_emitter_) {
+      continue;
+    }
+    if (id >= 0) {
+      light_volume_init_[i] = size_t(id) < scene_.light_in_volume.size() &&
+                              scene_.light_in_volume[id];
+    }
+    else {
+      light_volume_init_[i] = size_t(~id) < scene_.mesh_in_volume.size() &&
+                              scene_.mesh_in_volume[~id];
+    }
+  }
   for (size_t i = 0; i < light_ids_.size(); i++) {
     if (int(i) == world_emitter_) {
       LOG_DEBUG << "Caustic photons: the world (background light " << world_light_ << ") emits "
@@ -603,7 +673,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
               << ((light_ids_[i] >= 0) ? light_ids_[i] :
                                          scene_.mesh_emitters[~light_ids_[i]].object)
               << " emits " << light_cdf_[i + 1] - light_cdf_[i]
-              << " of the photons, aim probability " << light_aim_probability_[i];
+              << " of the photons, aim probability " << light_aim_probability_[i]
+              << (light_volume_init_[i] ? ", may be inside a volume object" : "");
   }
 }
 
@@ -616,6 +687,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.light_ids = light_ids_.data();
   emit.light_cdf = light_cdf_.data();
   emit.light_aim_probability = light_aim_probability_.data();
+  emit.light_volume_init = light_volume_init_.data();
   emit.num_lights = int(light_ids_.size());
   emit.world_emitter = world_emitter_;
   emit.world_light = world_light_;

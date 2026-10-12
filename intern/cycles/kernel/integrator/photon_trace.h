@@ -244,10 +244,13 @@
 
 #include "kernel/geom/shader_data.h"
 
+#include "kernel/integrator/intersect_volume_stack.h"
 #include "kernel/integrator/path_state.h"
 #include "kernel/integrator/photon_caustics.h"
+#include "kernel/integrator/shade_shadow.h"
 #include "kernel/integrator/shade_surface.h"
 #include "kernel/integrator/surface_shader.h"
+#include "kernel/integrator/volume_stack.h"
 
 #include "kernel/light/area.h"
 #include "kernel/light/light.h"
@@ -2002,6 +2005,51 @@ ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
          photon_light_bounces_allow(kg, light->id, bounce, flags);
 }
 
+#ifdef __VOLUME__
+/* The photon's volume stack is the shadow path's of the scratch state (on the CPU its own
+ * member), so that stock's shadow transmittance reads and updates it as a shadow ray's. */
+ccl_device_inline IntegratorShadowState photon_volume_state(IntegratorState state)
+{
+  return &state->shadow;
+}
+
+/* The photon's volume stack at its start point P, as a camera path's starts at the camera
+ * (integrator_volume_stack_init()): the world's volume, and if the emitter may lie inside a
+ * volume object (`inside_objects`, decided on the host by bounds, see
+ * PhotonCausticsPass::update_lights()), the volume objects around P, found by stock's tracing.
+ * Other emitters don't trace. */
+ccl_device void photon_volume_stack_init(KernelGlobals kg,
+                                         IntegratorState state,
+                                         IntegratorShadowState shadow_state,
+                                         const float3 P,
+                                         const float time,
+                                         const bool inside_objects)
+{
+  if (inside_objects) {
+    Ray ray ccl_optional_struct_init;
+    ray.P = P;
+    ray.D = make_float3(0.0f, 0.0f, 1.0f);
+    ray.tmin = 0.0f;
+    ray.tmax = FLT_MAX;
+    ray.time = time;
+    ray.dP = differential_zero_compact();
+    ray.dD = differential_zero_compact();
+    integrator_state_write_ray(state, &ray);
+    integrator_volume_stack_init(kg, state);
+    integrator_state_copy_volume_stack_to_shadow(kg, shadow_state, state);
+    return;
+  }
+  int index = 0;
+  if (kernel_data.background.volume_shader != SHADER_NONE) {
+    const VolumeStack world = {kernel_data.background.object_index,
+                               kernel_data.background.volume_shader};
+    integrator_state_write_shadow_volume_stack(shadow_state, index++, world);
+  }
+  const VolumeStack end = {OBJECT_NONE, SHADER_NONE};
+  integrator_state_write_shadow_volume_stack(shadow_state, index, end);
+}
+#endif
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
  * photons and returns how many it stored. The path ends when it has stored that many, so a return
  * value of `max_photons` tells the caller that the path may have been cut short. `state` is
@@ -2142,6 +2190,23 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.P = ray.P;
   light.D = ray.D;
 
+#ifdef __VOLUME__
+  /* Volumes (see the top). Scenes without volumes do no stack work. */
+  const bool use_volumes = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME);
+  IntegratorShadowState volume_state = photon_volume_state(state);
+  if (use_volumes) {
+    INTEGRATOR_STATE_WRITE(volume_state, shadow_path, rng_pixel) = hash_uint2(photon_index,
+                                                                              emit->seed);
+    INTEGRATOR_STATE_WRITE(volume_state, shadow_path, sample) = emit->pass;
+    photon_volume_stack_init(kg,
+                             state,
+                             volume_state,
+                             ray.P,
+                             ray.time,
+                             !light.is_distant && emit->light_volume_init[light_index]);
+  }
+#endif
+
   /* Throughput relative to the emitted power: through every closure, and through only the
    * closures that the caustics cut keeps on camera paths. */
   Spectrum throughput = one_spectrum();
@@ -2193,8 +2258,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 #endif
 
     /* Volume boundaries are passed through. Like camera paths (path_state_volume_next()), not as
-     * a transparent bounce: the step limit bounds them. */
+     * a transparent bounce: the step limit bounds them. The photon enters or leaves the object's
+     * volume. */
     if (sd.shader_flag & SD_HAS_ONLY_VOLUME) {
+#ifdef __VOLUME__
+      if (use_volumes) {
+        volume_stack_enter_exit<true>(kg, volume_state, &sd);
+      }
+#endif
       ray.P = sd.P;
       ray.self.object = sd.object;
       ray.self.prim = sd.prim;
@@ -2337,6 +2408,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       /* The camera path's ray of this delta doesn't see the previous vertex. */
       break;
     }
+
+#ifdef __VOLUME__
+    if (use_volumes && (label & LABEL_TRANSMIT)) {
+      /* Into or out of the surface's volume, as camera paths at every transmission
+       * (integrate_surface()). sd is still shaded from the photon's side, so its backfacing
+       * flag says which. */
+      volume_stack_enter_exit<true>(kg, volume_state, &sd);
+    }
+#endif
 
     /* Casters: Selected. The photon leaves a caster surface by a bounce that makes caustics,
      * glossy or transmission (mirrors and smooth refraction included), or straight through a

@@ -147,6 +147,10 @@ struct KernelPhotonEmit {
    * casters. Zero for a light that can't reach any caster, and for every light if there are no
    * casters: such a light emits as without aiming, and draws no random number for it. */
   const float *light_aim_probability = nullptr;
+  /* num_lights entries: whether the emitter may lie inside a volume object (its bounds overlap
+   * one's), so that its photons find their volume stack by tracing (photon_volume_stack_init()).
+   * Zero for distant emitters. */
+  const int *light_volume_init = nullptr;
   int num_lights = 0;
   /* The world: which of the emitters it is, or -1 if it emits no photons, and its background
    * light in the kernel's light array, or LAMP_NONE if light sampling doesn't serve it

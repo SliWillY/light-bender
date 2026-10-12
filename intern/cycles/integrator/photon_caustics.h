@@ -49,6 +49,10 @@ struct PhotonCausticsSceneData {
    * nothing, and its Cast Photon Caustics (Casters: Selected). */
   float world_radiance = 0.0f;
   bool world_cast = true;
+  /* Per light of the device scene's light array and per mesh emitter: whether it may lie inside
+   * a volume object (photon_caustics_volumes()). */
+  vector<bool> light_in_volume;
+  vector<bool> mesh_in_volume;
 };
 
 /* Settings of the caustic photon pass. */
@@ -103,6 +107,8 @@ class PhotonCausticsPass {
   vector<float> light_cdf_;
   /* Probability that a photon of each emitting light aims at the casters. */
   vector<float> light_aim_probability_;
+  /* Whether each emitter may lie inside a volume object (KernelPhotonEmit). */
+  vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;
   bool casters_selected_ = false;
   /* The world among the emitters, and its background light (KernelPhotonEmit). */
