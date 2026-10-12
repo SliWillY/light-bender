@@ -2310,12 +2310,28 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 #endif
 
     /* Volume boundaries are passed through. Like camera paths (path_state_volume_next()), not as
-     * a transparent bounce: the step limit bounds them. The photon enters or leaves the object's
-     * volume. */
+     * a transparent bounce: the step limit bounds them. The kinds of camera ray that see the
+     * volume object enter or leave its volume here, the others pass it unchanged; if both can
+     * carry light, one is picked as at a surface (object ray visibility, see the top). */
     if (sd.shader_flag & SD_HAS_ONLY_VOLUME) {
 #ifdef __VOLUME__
-      if (use_volumes) {
+      const uint seen = kinds &
+                        (scattered ?
+                             photon_bounce_kinds_seeing(kg, sd.object) :
+                             photon_light_segment_kinds_seeing(kg, &light, sd.object, sd.shader));
+      bool cross = (seen != 0);
+      if (seen && seen != kinds) {
+        const float rand_pass = photon_rng_1D(emit, photon_index, PHOTON_RNG_PASS_BASE + step);
+        cross = !(rand_pass < 0.5f);
+        throughput *= 2.0f;
+        throughput_kept *= 2.0f;
+      }
+      if (cross) {
+        kinds = seen;
         volume_stack_enter_exit<true>(kg, volume_state, &sd);
+      }
+      else {
+        kinds &= ~seen;
       }
 #endif
       ray.P = sd.P;
