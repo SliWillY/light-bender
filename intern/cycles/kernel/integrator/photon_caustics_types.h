@@ -116,10 +116,21 @@ struct KernelPhotonCaster {
   float radius;
 };
 
+/* A mesh emitter: an object whose emissive triangles emit photons (photon_emit_mesh_light()). */
+struct KernelPhotonMeshEmitter {
+  int object;
+  /* Its emissive triangles are KernelPhotonEmit::mesh_prims[prim_offset .. prim_offset +
+   * num_prims - 1], and triangle i is picked with probability mesh_cdf[cdf_offset + i + 1] -
+   * mesh_cdf[cdf_offset + i]: num_prims + 1 entries from 0 to 1. */
+  int prim_offset;
+  int cdf_offset;
+  int num_prims;
+};
+
 /* What the photon tracing kernel needs to emit the photons of one pass. */
 struct KernelPhotonEmit {
-  /* Lights to emit from, chosen with probability mostly proportional to an estimate of their
-   * power. */
+  /* Emitters, chosen with probability mostly proportional to an estimate of their power: a light
+   * (its index in the kernel's light array), or mesh emitter i as ~i. */
   const int *light_ids = nullptr;
   /* num_lights + 1 entries, from 0 to 1. */
   const float *light_cdf = nullptr;
@@ -129,6 +140,11 @@ struct KernelPhotonEmit {
    * casters: such a light emits as without aiming, and draws no random number for it. */
   const float *light_aim_probability = nullptr;
   int num_lights = 0;
+  /* Mesh emitters, their triangles (indices into the kernel's triangle arrays) and the CDFs the
+   * triangles are picked with. */
+  const KernelPhotonMeshEmitter *mesh_emitters = nullptr;
+  const int *mesh_prims = nullptr;
+  const float *mesh_cdf = nullptr;
   /* Pass number, starting at 1. */
   uint pass = 0;
   /* Seed for the random numbers of this pass. */

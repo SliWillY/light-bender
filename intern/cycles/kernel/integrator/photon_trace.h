@@ -228,7 +228,29 @@ enum PhotonRandomDimension {
    * camera rays don't see (object ray visibility, see the top). Drawn only at such surfaces, so a
    * scene where every object is visible to every ray draws none. */
   PHOTON_RNG_PASS_BASE = PHOTON_RNG_AIM + 1,
+
+  /* Which triangle of a mesh emitter (photon_emit_mesh_light()), after every step's dimension.
+   * Drawn only by photons of mesh emitters. */
+  PHOTON_RNG_TRIANGLE = PHOTON_RNG_PASS_BASE + PHOTON_MAX_PATH_STEPS,
 };
+
+/* The entry of a CDF of num + 1 values from 0 to 1 that rand falls in: the first i with
+ * rand < cdf[i + 1], or the last entry. Its probability is cdf[i + 1] - cdf[i]. */
+ccl_device_inline int photon_cdf_pick(const float *cdf, const int num, const float rand)
+{
+  int low = 0;
+  int high = num - 1;
+  while (low < high) {
+    const int mid = (low + high) >> 1;
+    if (rand < cdf[mid + 1]) {
+      high = mid;
+    }
+    else {
+      low = mid + 1;
+    }
+  }
+  return low;
+}
 
 ccl_device_inline float photon_rng_1D(const ccl_private KernelPhotonEmit *emit,
                                       const uint index,
@@ -291,11 +313,22 @@ ccl_device_inline Intersection photon_light_isect(const int light_id,
   return isect;
 }
 
-/* The light a photon path starts from. */
+/* The light a photon path starts from: a light, or an emissive triangle of a mesh emitter. */
 struct PhotonLight {
+  /* Index in the kernel's light array; LAMP_NONE for a mesh emitter. */
   int id;
-  /* KernelLight::shader_id: SHADER_USE_MIS and the light's ray visibility (SHADER_EXCLUDE_*). */
+  /* KernelLight::shader_id: SHADER_USE_MIS, SHADER_CAST_SHADOW and the light's ray visibility
+   * (SHADER_EXCLUDE_*). For a mesh emitter the same flags as light sampling gives its triangles
+   * (light_sample(), triangle_light_sample()): its object's ray visibility, and SHADER_USE_MIS
+   * only if light sampling serves the side the photon leaves from (Emission Sampling). */
   int shader_flags;
+  /* A mesh emitter: the photon leaves triangle `prim` of `object` at (u, v). Camera paths get its
+   * light by BSDF-sampled rays of the kinds that see the object, and by light sampling only with
+   * SHADER_USE_MIS. */
+  bool is_mesh;
+  int prim;
+  float u;
+  float v;
   /* A point or spot light of radius 0, or a sun of angle 0: camera paths reach it by light
    * sampling only. */
   bool is_delta;
@@ -307,7 +340,7 @@ struct PhotonLight {
    * see the light (Light Falloff, Light Path's Ray Length): photon_light_connect() evaluates it
    * at the photon's first scattering vertex, and the photon's power at emission leaves it out. */
   bool shader_at_vertex;
-  /* The light's object, for light and shadow linking. */
+  /* The light's object, for light and shadow linking; the mesh emitter's object. */
   int object;
   /* The light has shadow linking: camera paths reach it by a BSDF-sampled ray through a dedicated
    * shadow ray (photon_light_segment_kinds_seeing()). */
@@ -491,12 +524,14 @@ ccl_device float photon_aim_pdf(const ccl_private KernelPhotonEmit *emit,
 }
 
 /* A light's own direction sampling: cosine-weighted about N (area lights), uniform on the sphere
- * (point lights), or uniform in the cone of directions whose cosine to N is at least cos_cone
- * (spot lights). */
+ * (point lights), uniform in the cone of directions whose cosine to N is at least cos_cone
+ * (spot lights), or cosine-weighted on both sides of the surface, |cos| / (2 pi) (emissive
+ * triangles, which emit on both sides unless their shader says otherwise). */
 enum PhotonEmitDirection {
   PHOTON_EMIT_COSINE,
   PHOTON_EMIT_SPHERE,
   PHOTON_EMIT_CONE,
+  PHOTON_EMIT_COSINE_TWO_SIDED,
 };
 
 ccl_device_inline float3 photon_emit_direction_sample(const PhotonEmitDirection type,
@@ -511,6 +546,12 @@ ccl_device_inline float3 photon_emit_direction_sample(const PhotonEmitDirection 
   }
   else if (type == PHOTON_EMIT_SPHERE) {
     D = sample_uniform_sphere(rand);
+  }
+  else if (type == PHOTON_EMIT_COSINE_TWO_SIDED) {
+    /* A side, then cosine-weighted about that side's normal. */
+    const bool back = (rand.x >= 0.5f);
+    const float2 rand_side = make_float2(back ? 2.0f * rand.x - 1.0f : 2.0f * rand.x, rand.y);
+    sample_cos_hemisphere(back ? -N : N, rand_side, &D, &pdf);
   }
   else {
     float cos_theta;
@@ -529,6 +570,9 @@ ccl_device_inline float photon_emit_direction_pdf(const PhotonEmitDirection type
   }
   if (type == PHOTON_EMIT_SPHERE) {
     return 0.25f * M_1_PI_F;
+  }
+  if (type == PHOTON_EMIT_COSINE_TWO_SIDED) {
+    return fabsf(dot(D, N)) * M_1_2PI_F;
   }
   const float one_minus_cos = 1.0f - cos_cone;
   return (one_minus_cos > 0.0f && dot(D, N) >= cos_cone) ? M_1_2PI_F / one_minus_cos : 0.0f;
@@ -707,6 +751,183 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
                        emit->inv_num_paths);
 
   photon_emit_ray(ray, P, D, time);
+  return !is_zero(*power);
+}
+
+/* The emissive triangle of a mesh emitter as a camera ray from P along -light->D sees it at
+ * distance t: the shader data that light sampling sets up to evaluate a triangle light
+ * (integrate_light_nee()), which is also what a ray that hits the triangle gets. */
+ccl_device_inline void photon_mesh_light_setup(KernelGlobals kg,
+                                               const ccl_private PhotonLight *light,
+                                               const float3 P,
+                                               const float t,
+                                               ccl_private ShaderData *emission_sd)
+{
+  Ray camera_ray ccl_optional_struct_init;
+  photon_emit_ray(&camera_ray, P, -light->D, 0.5f);
+  camera_ray.tmax = t;
+
+  Intersection isect ccl_optional_struct_init;
+  isect.t = t;
+  isect.u = light->u;
+  isect.v = light->v;
+  isect.prim = light->prim;
+  isect.object = light->object;
+  isect.type = kernel_data_fetch(objects, light->object).primitive_type;
+
+  shader_setup_from_ray(kg, emission_sd, &camera_ray, &isect);
+}
+
+/* The emission of a mesh emitter's triangle toward P at distance t, evaluated as light sampling
+ * evaluates a triangle light (integrate_light_nee()): the light nodes of the surface shader, with
+ * PATH_RAY_EMISSION for the Light Path node. A camera ray that hits the triangle evaluates the
+ * shader with its own ray type instead, which photons don't know (decision D21). */
+ccl_device Spectrum photon_mesh_light_shader_eval(KernelGlobals kg,
+                                                  IntegratorState state,
+                                                  const ccl_private PhotonLight *light,
+                                                  const float3 P,
+                                                  const float t)
+{
+  ShaderDataCausticsStorage emission_sd_storage;
+  ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
+  photon_mesh_light_setup(kg, light, P, t, emission_sd);
+  surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+      kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
+  /* SR_CACHE_MISS never happens on CPU. On GPU the photon must be retried (M4). */
+  return surface_shader_emission(emission_sd);
+}
+
+/* The flags light sampling gives the triangles of a mesh emitter, without SHADER_USE_MIS: the
+ * object's ray visibility as light_object_visibility_flags() packs it (the bits that matter to
+ * photons), and SHADER_CAST_SHADOW, which every surface shader id has. */
+ccl_device_inline int photon_mesh_light_shader_flags(KernelGlobals kg, const int object)
+{
+  const uint visibility = kernel_data_fetch(objects, object).visibility;
+  int flags = SHADER_CAST_SHADOW;
+  if (!(visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
+    flags |= SHADER_EXCLUDE_DIFFUSE;
+  }
+  if (!(visibility & PATH_RAY_VISIBILITY_GLOSSY)) {
+    flags |= SHADER_EXCLUDE_GLOSSY;
+  }
+  if (!(visibility & PATH_RAY_VISIBILITY_TRANSMIT)) {
+    flags |= SHADER_EXCLUDE_TRANSMIT;
+  }
+  return flags;
+}
+
+/* Emit a photon from an emissive triangle of a mesh emitter: a triangle picked by the emitter's
+ * CDF, a uniform position on it, and a direction cosine-weighted on both sides (with casters, the
+ * aiming mixture from that position). The surface emits on both sides unless its shader says
+ * otherwise, whatever Emission Sampling is: that setting only chooses the sides light sampling
+ * serves, which `light` records as SHADER_USE_MIS for the side the photon leaves from.
+ *
+ * The photon's power is the emission times |cos| over the density of the sample,
+ *
+ *   P(triangle) / area * pdf(direction) * P(emitter),
+ *
+ * over the number of paths. A constant emission is in the power from the start; any other is
+ * evaluated at the photon's first scattering vertex, with the ray length a camera path there sees
+ * (photon_light_connect()). Returns false if the photon carries nothing. */
+ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
+                                       const ccl_private KernelPhotonEmit *emit,
+                                       const uint photon_index,
+                                       const ccl_private KernelPhotonMeshEmitter *emitter,
+                                       ccl_private PhotonLight *light,
+                                       const float light_pdf,
+                                       ccl_private Ray *ray,
+                                       ccl_private Spectrum *power)
+{
+  /* The triangle's probability is read from the table it is picked with. */
+  const float *cdf = emit->mesh_cdf + emitter->cdf_offset;
+  const float rand_triangle = photon_rng_1D(emit, photon_index, PHOTON_RNG_TRIANGLE);
+  const int index = photon_cdf_pick(cdf, emitter->num_prims, rand_triangle);
+  const float triangle_pdf = cdf[index + 1] - cdf[index];
+  if (!(triangle_pdf > 0.0f)) {
+    return false;
+  }
+  const int object = emitter->object;
+  const int prim = emit->mesh_prims[emitter->prim_offset + index];
+
+  /* The triangle in world space, as triangle_light_sample() has it. */
+  const float time = 0.5f;
+  float3 V[3];
+  triangle_world_space_vertices(kg, object, prim, time, V);
+  float3 N0 = cross(V[1] - V[0], V[2] - V[0]);
+  if (kernel_data_fetch(object_flag, object) & SD_OBJECT_NEGATIVE_SCALE) {
+    N0 = -N0;
+  }
+  float len_N0 = 0.0f;
+  const float3 Ng = safe_normalize_len(N0, &len_N0);
+  const float area = 0.5f * len_N0;
+  if (!(area > 0.0f)) {
+    return false;
+  }
+
+  /* Uniform position (the area sampling of triangle_light_sample()). */
+  const float2 rand_position = photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION);
+  float u = rand_position.x;
+  float v = rand_position.y;
+  if (v > u) {
+    u *= 0.5f;
+    v -= u;
+  }
+  else {
+    v *= 0.5f;
+    u -= v;
+  }
+  const float3 P = (1.0f - u - v) * V[0] + u * V[1] + v * V[2];
+
+  const float2 rand_direction = photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION);
+  float3 D;
+  float pdf_direction;
+  if (light->aim_probability == 0.0f) {
+    D = photon_emit_direction_sample(PHOTON_EMIT_COSINE_TWO_SIDED, Ng, 0.0f, rand_direction);
+    pdf_direction = photon_emit_direction_pdf(PHOTON_EMIT_COSINE_TWO_SIDED, Ng, 0.0f, D);
+  }
+  else if (!photon_emit_direction_aimed(emit,
+                                        photon_index,
+                                        light->aim_probability,
+                                        P,
+                                        0.0f,
+                                        PHOTON_EMIT_COSINE_TWO_SIDED,
+                                        Ng,
+                                        0.0f,
+                                        rand_direction,
+                                        &D,
+                                        &pdf_direction))
+  {
+    return false;
+  }
+  const float cos_light = fabsf(dot(D, Ng));
+  if (pdf_direction <= 0.0f || cos_light <= 0.0f) {
+    return false;
+  }
+
+  const int shader = kernel_data_fetch(tri_shader, prim);
+  Spectrum emission = one_spectrum();
+  light->shader_at_vertex = !surface_shader_constant_emission(kg, shader, &emission);
+  if (light->shader_at_vertex) {
+    emission = one_spectrum();
+  }
+
+  /* Light sampling serves the side the shading point is on if the shader has multiple importance
+   * for it, the side being told by the normal as triangle_light_sample() tells it. */
+  const int shader_flag = kernel_data_fetch(shaders, shader & SHADER_MASK).flags;
+  if (shader_flag & ((dot(D, N0) < 0.0f) ? SD_MIS_BACK : SD_MIS_FRONT)) {
+    light->shader_flags |= SHADER_USE_MIS;
+  }
+  light->prim = prim;
+  light->u = u;
+  light->v = v;
+
+  *power = emission * (cos_light * area / (triangle_pdf * pdf_direction * light_pdf) *
+                       emit->inv_num_paths);
+
+  /* The ray leaves the triangle itself. */
+  photon_emit_ray(ray, P, D, time);
+  ray->self.object = object;
+  ray->self.prim = prim;
   return !is_zero(*power);
 }
 
