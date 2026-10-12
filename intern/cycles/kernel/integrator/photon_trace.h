@@ -114,6 +114,11 @@
  * Bounces, path tracing still gets the BSDF-sampled share of the light at a rough or diffuse x1
  * (with multiple importance sampling), photons nothing.
  *
+ * Limit: the record counts each of the photon's bounces after x1 by the label of the direction
+ * the photon sampled there, the camera path by the closure it picks. At a vertex with several
+ * lobes (Principled) under a per-kind limit that binds (Glossy 0), the two split the vertex's
+ * light between the kinds differently. Total limits and single-lobe vertices are exact.
+ *
  * Example: Light Paths Total 2, a glass pane on a floor seen directly. The photon refracts at the
  * pane's two faces x1 and x2 and lands on the floor x3. The camera path has no bounces at x3; the
  * floor's bounce and x2's make 2 on arrival at x1, below the limit of 2 + 1, so the caustic
@@ -139,7 +144,9 @@
  * it, the others pass it untouched; if both can carry light, the photon picks one with probability
  * 1/2 and weight 2 (one random number, PHOTON_RNG_PASS_BASE, drawn only there). Passing is no
  * bounce. Interacting, a transparent closure continues the segment for the kinds that see the
- * surface; a scattering ends it, weighted by the part of the camera's closure sampling toward wi
+ * surface (on the light segment without S if the material has Transparent Shadows off, which
+ * blocks shadow rays, and without any kind toward a shadow-linked light, which every ray reaches
+ * by a shadow ray); a scattering ends it, weighted by the part of the camera's closure sampling toward wi
  * whose ray kind can carry the segment (photon_closure_sums_total()), and at x1 by light sampling
  * only if S can and by BSDF sampling only for those kinds (photon_closure_sums_light_eval()); a
  * delta is kept only if its own kind can. At x1 the light must also be linked to x1's object
