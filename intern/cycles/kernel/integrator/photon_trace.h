@@ -92,7 +92,13 @@
  * light's own segment, light sampling's shadow ray is never cut and crosses with the full weight,
  * and only a BSDF-sampled diffuse ray that hits the light with the cut one: the kept throughput
  * follows the full one there, and at the first scattering vertex the hit's share of it is scaled
- * by the ratio of the two (first_segment_hit_scale).
+ * by the ratio of the two (first_segment_hit_scale). Limit: that covers the light that scatters on
+ * at that vertex. Where the vertex is the camera path's own first diffuse vertex, the light
+ * straight through the pane comes by the camera path's light sampling (full weight) and by its
+ * diffuse ray (cut weight), and the fraction F^2 of the ray's share isn't made up by a photon:
+ * 0.16% of it at normal incidence for IOR 1.5, more at grazing angles; all of the direct light
+ * for an emitter that only rays reach (a plain-colour world, Emission Sampling None), next to
+ * nothing for a small lamp.
  *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
