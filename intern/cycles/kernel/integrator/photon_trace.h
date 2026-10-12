@@ -2048,6 +2048,31 @@ ccl_device void photon_volume_stack_init(KernelGlobals kg,
   const VolumeStack end = {OBJECT_NONE, SHADER_NONE};
   integrator_state_write_shadow_volume_stack(shadow_state, index, end);
 }
+
+/* Transmittance of the volumes on the photon's stack along `ray` from ray->tmin to tmax: what
+ * stock gives a shadow ray over the same segment and stack
+ * (integrate_transparent_volume_shadow()): exact for homogeneous volumes, else by null scattering
+ * or, with Volumes > Biased, ray marching. Its random numbers come from the photon's own seed and
+ * pass (set on the shadow path at the start) and the step. */
+ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
+                                                IntegratorShadowState shadow_state,
+                                                const ccl_private Ray *ray,
+                                                const float tmax,
+                                                const int step)
+{
+  if (integrator_state_shadow_volume_stack_is_empty(kg, shadow_state)) {
+    return one_spectrum();
+  }
+  Ray segment = *ray;
+  segment.tmax = tmax;
+  segment.dP = differential_zero_compact();
+  segment.dD = differential_zero_compact();
+  integrator_state_write_shadow_ray(shadow_state, &segment);
+  INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
+  Spectrum transmittance = one_spectrum();
+  integrate_transparent_volume_shadow(kg, shadow_state, 0, 0, 0, &transmittance);
+  return transmittance;
+}
 #endif
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
@@ -2247,6 +2272,20 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     if (!scene_intersect(kg, &ray, PHOTON_TRACE_VISIBILITY, &isect)) {
       break;
     }
+
+#ifdef __VOLUME__
+    if (use_volumes) {
+      /* The segment's transmittance, for the kept throughput as for the full one: the cut
+       * doesn't touch volumes. */
+      const Spectrum transmittance = photon_volume_transmittance(
+          kg, volume_state, &ray, isect.t, step);
+      if (is_zero(transmittance)) {
+        break;
+      }
+      throughput *= transmittance;
+      throughput_kept *= transmittance;
+    }
+#endif
 
     ShaderData sd;
     shader_setup_from_ray(kg, &sd, &ray, &isect);
