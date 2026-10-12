@@ -540,14 +540,29 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
     label |= LABEL_REFLECT;
   }
 
-  if (osl_closure_skip(kg, path_visibility, label)) {
+  /* Caustic photon pass: smooth thin glass is a transparent closure for non-camera rays
+   * (bsdf_thin_glass_transmission_setup()), which the caustics switches would remove with the
+   * rest. It stays, so light still goes straight through thin windows; only the reflection is
+   * cut. */
+  bool thin_transparent = false;
+  if (kernel_data.integrator.use_photon_caustics && has_transmission &&
+      !(path_visibility & PATH_RAY_VISIBILITY_CAMERA))
+  {
+    const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
+        closure->roughness, closure->ior);
+    thin_transparent = roughness_is_almost_specular(transmission_roughness,
+                                                    transmission_roughness);
+  }
+
+  if (!thin_transparent && osl_closure_skip(kg, path_visibility, label)) {
     return;
   }
 
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
-                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0) ||
+                                   thin_transparent;
 
   const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(
       sd, safe_normalize_fallback(closure->N, sd->N));

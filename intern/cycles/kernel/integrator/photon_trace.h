@@ -70,10 +70,16 @@
  * own bounce counts), and OSL raytype(), which doesn't flag the shader, so its closure swaps are
  * missed at mirrors and smooth refraction.
  *
- * Limit: shadow rays are never cut, so camera paths reach the light through smooth thin glass
- * (transparent for non-camera rays) by light sampling. Before its first scattering bounce a photon
- * therefore stores nothing for such transparency, and the BSDF-sampled MIS share of direct light
- * through smooth thin glass is lost (within noise in the thin pane test: -0.08%, z -0.9).
+ * Smooth thin-walled glass (decision D35). For non-camera rays stock makes its transmission a
+ * transparent closure (bsdf_thin_glass_transmission_setup()), which the caustics switches would
+ * remove with the rest of the glass. With photons on it stays (svm/closure.h and
+ * osl_closure_thin_glass_setup(), the only two changes to stock shading), so after a diffuse
+ * bounce camera paths still see through thin windows and get light through them by rays that hit
+ * an emitter or the world, as with caustics on; the reflection is cut and comes from photons.
+ * Under the cut the closure's weight is (1 - F)^2 where the full one is (1 - F) / (1 + F): stock
+ * drops the pane's inter-reflections with its reflection (bsdf_thin_glass_fresnel()). The photon's
+ * kept shading runs the same code, so photons store that difference, a fraction F^2 of the light
+ * through the pane, at every crossing after their first scattering vertex.
  *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a

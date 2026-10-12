@@ -296,13 +296,26 @@ ccl_device
       /* Transmission component */
       const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
       if (transmission_weight > CLOSURE_WEIGHT_CUTOFF) {
-        if (reflective_caustics || refractive_caustics) {
+        /* Caustic photon pass: smooth thin glass is a transparent closure for non-camera rays
+         * (bsdf_thin_glass_transmission_setup()), which the caustics switches would remove with
+         * the rest. It stays, so light still goes straight through thin windows; only the
+         * reflection is cut. */
+        bool thin_transparent = false;
+        if (kernel_data.integrator.use_photon_caustics && thin_wall && !refractive_caustics &&
+            !(ray_visibility & PATH_RAY_VISIBILITY_CAMERA))
+        {
+          const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
+              sqr(roughness), ior);
+          thin_transparent = roughness_is_almost_specular(transmission_roughness,
+                                                          transmission_roughness);
+        }
+        if (reflective_caustics || refractive_caustics || thin_transparent) {
           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
           if (thin_wall) {
             bsdf_thin_glass_setup(kg,
                                   sd,
                                   reflective_caustics,
-                                  refractive_caustics,
+                                  refractive_caustics || thin_transparent,
                                   {specular_tint, clamped_base_color},
                                   transmission_weight * weight,
                                   valid_reflection_N,
