@@ -82,23 +82,12 @@
  * Smooth thin-walled glass (decision D35). For non-camera rays stock makes its transmission a
  * transparent closure (bsdf_thin_glass_transmission_setup()), which the caustics switches would
  * remove with the rest of the glass. With photons on it stays (svm/closure.h and
- * osl_closure_thin_glass_setup(), the only two changes to stock shading), so after a diffuse
+ * osl_closure_thin_glass_setup(), the only two changes to stock shading), with the weight it has
+ * with caustics on: the pane's transmittance, inter-reflections included. So after a diffuse
  * bounce camera paths still see through thin windows and get light through them by rays that hit
- * an emitter or the world, as with caustics on; the reflection is cut and comes from photons.
- * Under the cut the closure's weight is (1 - F)^2 where the full one is (1 - F) / (1 + F): stock
- * drops the pane's inter-reflections with its reflection (bsdf_thin_glass_fresnel()). The photon's
- * kept shading runs the same code, so photons store that difference, a fraction F^2 of the light
- * through the pane, at every crossing after their first scattering vertex. Before it, on the
- * light's own segment, light sampling's shadow ray is never cut and crosses with the full weight,
- * and only a BSDF-sampled diffuse ray that hits the light with the cut one: the kept throughput
- * follows the full one there, and at the first scattering vertex the hit's share of it is scaled
- * by the ratio of the two (first_segment_hit_scale). Limit: that covers the light that scatters on
- * at that vertex. Where the vertex is the camera path's own first diffuse vertex, the light
- * straight through the pane comes by the camera path's light sampling (full weight) and by its
- * diffuse ray (cut weight), and the fraction F^2 of the ray's share isn't made up by a photon:
- * 0.16% of it at normal incidence for IOR 1.5, more at grazing angles; all of the direct light
- * for an emitter that only rays reach (a plain-colour world, Emission Sampling None), next to
- * nothing for a small lamp.
+ * an emitter or the world, exactly as with caustics on; the reflection is cut and comes from
+ * photons. The photon's kept shading runs the same code, so a crossing scales the kept and the
+ * full throughput alike and leaves nothing for the photons to store.
  *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
@@ -1842,8 +1831,7 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
                                                    const ccl_private PhotonClosureSums *sums,
                                                    const ccl_private PhotonLight *light,
                                                    const float3 wi,
-                                                   const float t,
-                                                   const Spectrum hit_scale)
+                                                   const float t)
 {
   Spectrum eval = zero_spectrum();
   Spectrum eval_nee = zero_spectrum();
@@ -1873,7 +1861,7 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
   if ((light->is_mesh || light->is_world) && !(light->shader_flags & SHADER_USE_MIS)) {
     /* Only BSDF-sampled rays reach this side of the triangle, or a world without a background
      * light. */
-    return (pdf > 0.0f) ? eval * hit_scale * (pdf_visible / pdf) : zero_spectrum();
+    return (pdf > 0.0f) ? eval * (pdf_visible / pdf) : zero_spectrum();
   }
   if (!(light->shader_flags & SHADER_USE_MIS) || pdf == 0.0f || sample_weight == 0.0f) {
     /* Only light sampling reaches the light. */
@@ -1937,7 +1925,7 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
         kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
   }
 
-  return eval_nee * (1.0f - mis_weight) + eval * hit_scale * (mis_weight * pdf_visible / pdf);
+  return eval_nee * (1.0f - mis_weight) + eval * (mis_weight * pdf_visible / pdf);
 }
 
 /* photon_closure_sums_light_eval() at the light side (light is not null). Elsewhere the plain sum,
@@ -1951,11 +1939,10 @@ ccl_device_inline Spectrum photon_closure_sums_total(KernelGlobals kg,
                                                      const ccl_private PhotonClosureSums *sums,
                                                      const ccl_private PhotonLight *light,
                                                      const float3 wi,
-                                                     const float t,
-                                                     const Spectrum hit_scale)
+                                                     const float t)
 {
   if (light) {
-    return photon_closure_sums_light_eval(kg, state, sd, sums, light, wi, t, hit_scale);
+    return photon_closure_sums_light_eval(kg, state, sd, sums, light, wi, t);
   }
   if ((sums->kinds & PHOTON_KINDS_BOUNCE) == PHOTON_KINDS_BOUNCE) {
     return photon_closure_sums_eval(sums);
@@ -2163,11 +2150,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                       (light.is_world ? uint(PHOTON_FLAG_WORLD) : 0u);
   /* The kinds of camera ray that can carry the light of the current segment (PhotonRayKind). */
   uint kinds = light_kinds;
-  /* Transparent surfaces before the first scattering vertex that the cut changes for the camera
-   * path's diffuse rays: the cut transparency over the full one, which light sampling's shadow
-   * ray sees (photon_closure_sums_light_eval()). */
-  Spectrum first_segment_hit_scale = one_spectrum();
-  bool first_segment_cut = false;
 
   for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
     /* A degenerate sample can make the throughput non-finite; such a photon can't store anything
@@ -2382,11 +2364,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const uint vertex_kinds = transparent ? uint(PHOTON_KINDS_ALL) : kinds;
     const uint required_kinds = first_vertex ? PHOTON_KINDS_ALL : PHOTON_KINDS_BOUNCE;
     const bool kinds_partial = (vertex_kinds & required_kinds) != required_kinds;
-    /* The light's first segment crossed a surface that the cut makes less transparent (smooth
-     * thin glass): the kept weight takes the hit's share scaled. */
-    const bool hit_scaled = first_vertex && first_segment_cut;
-    const bool light_side = first_vertex && ((light.shader_flags & PHOTON_LIGHT_EXCLUDE) ||
-                                             kinds_partial || hit_scaled);
+    const bool light_side = first_vertex &&
+                            ((light.shader_flags & PHOTON_LIGHT_EXCLUDE) || kinds_partial);
 
     /* The vertex's factors for the full and the kept throughput. */
     Spectrum weight;
@@ -2451,8 +2430,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 light_side && light.is_mesh,
                                 vertex_kinds,
                                 &full_sums);
-        weight = photon_closure_sums_total(
-                     kg, state, &sd, &full_sums, side_light, wi, light_t, one_spectrum()) *
+        weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
                  factor;
       }
       else {
@@ -2462,26 +2440,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if (transparent && !scattered) {
         /* Before the first scattering bounce the kept throughput follows the full one: shadow
          * rays are never cut, so light sampling at the first scattering vertex crosses with the
-         * full weight. A BSDF-sampled diffuse ray from there crosses with the cut one (smooth thin
-         * glass: (1 - F)^2 for (1 - F) / (1 + F)): the ratio scales the hit's share there. */
+         * full weight, and so does a BSDF-sampled diffuse ray from there, since the cut leaves
+         * transparent closures as they are (smooth thin glass too, see the top). */
         weight_kept = weight;
-        if (photon_cut_can_change(&sd)) {
-          photon_shade(
-              kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
-          const Spectrum weight_cut = photon_camera_side_eval(kg, &sd, wi, true) * factor;
-          if (!(weight_cut == weight)) {
-            first_segment_hit_scale *= safe_divide(weight_cut, weight);
-            first_segment_cut = true;
-          }
-        }
       }
       else if (!photon_cut_can_change(&sd)) {
-        weight_kept =
-            hit_scaled ?
-                photon_closure_sums_total(
-                    kg, state, &sd, &full_sums, side_light, wi, light_t, first_segment_hit_scale) *
-                    factor :
-                weight;
+        weight_kept = weight;
       }
       else {
         const uint64_t full_types = photon_closure_types(&sd);
@@ -2503,10 +2467,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
             photon_closure_sums_cap(&kept_sums, &full_sums);
           }
-          weight_kept =
-              photon_closure_sums_total(
-                  kg, state, &sd, &kept_sums, side_light, wi, light_t, first_segment_hit_scale) *
-              factor;
+          weight_kept = photon_closure_sums_total(
+                            kg, state, &sd, &kept_sums, side_light, wi, light_t) *
+                        factor;
         }
         else {
           weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
