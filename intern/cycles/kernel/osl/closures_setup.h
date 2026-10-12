@@ -548,8 +548,8 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
   if (kernel_data.integrator.use_photon_caustics && has_transmission &&
       !(path_visibility & PATH_RAY_VISIBILITY_CAMERA))
   {
-    const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
-        closure->roughness, closure->ior);
+    const float transmission_roughness = bsdf_thin_glass_transmission_roughness(closure->roughness,
+                                                                                closure->ior);
     thin_transparent = roughness_is_almost_specular(transmission_roughness,
                                                     transmission_roughness);
   }
