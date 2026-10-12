@@ -133,7 +133,10 @@
  * 0), photons follow light sampling at a non-singular x1 and BSDF sampling at a singular x1 (a
  * mirror or smooth refraction, which only BSDF sampling reaches). Limit: past a light's Max
  * Bounces, path tracing still gets the BSDF-sampled share of the light at a rough or diffuse x1
- * (with multiple importance sampling), photons nothing.
+ * (with multiple importance sampling), photons nothing. The same holds for World > Max Bounces
+ * when the world has a background light (photon_light_bounces_allow()): past it the whole photon
+ * is dropped, while path tracing keeps the share of rays that leave the scene. A world without a
+ * background light has no such limit, for photons as for path tracing.
  *
  * Limit: the record counts each of the photon's bounces after x1 by the label of the direction
  * the photon sampled there, the camera path by the closure it picks. At a vertex with several
@@ -1196,18 +1199,22 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
  * off its weight is zero for light sampling, which then relies on the portals, so here it counts
  * as one. A world without a background light is sampled uniformly. Photons have no second
  * sampler to fall back on as camera paths have, hence the uniform share: every direction keeps a
- * density, also where the map's pixels are black. `pdf` is the mixture's density in solid angle.
- */
+ * density, also where the map's pixels are black. A map that is black everywhere is left out.
+ * `pdf` is the mixture's density in solid angle. */
 ccl_device float3 photon_world_direction_sample(KernelGlobals kg,
                                                 float2 rand,
                                                 ccl_private float *pdf)
 {
-  const bool has_map = (kernel_data.background.map_res_x > 0 &&
-                        kernel_data.background.map_res_y > 0);
-  float sun_pdf = has_map ? kernel_data.background.sun_weight : 0.0f;
+  const int map_res_y = kernel_data.background.map_res_y;
+  const bool has_light = (kernel_data.background.map_res_x > 0 && map_res_y > 0);
+  /* A map whose total is zero (the last entry's function value) is black in every pixel: it has
+   * no density anywhere, and sampling it would send its share of the photons to one corner. */
+  const bool has_map = has_light &&
+                       kernel_data_fetch(light_background_marginal_cdf, map_res_y).x > 0.0f;
+  float sun_pdf = has_light ? kernel_data.background.sun_weight : 0.0f;
   float map_pdf = has_map ? max(kernel_data.background.map_weight, 1.0f) : 0.0f;
   float uniform_pdf = 1.0f;
-  if (has_map) {
+  if (sun_pdf + map_pdf > 0.0f) {
     uniform_pdf = PHOTON_WORLD_UNIFORM;
     const float scale = (1.0f - uniform_pdf) / (sun_pdf + map_pdf);
     sun_pdf *= scale;
@@ -1220,7 +1227,7 @@ ccl_device float3 photon_world_direction_sample(KernelGlobals kg,
   if (rand.x < sun_pdf) {
     rand.x = min(rand.x / sun_pdf, 0.99999994f);
     D = background_sun_sample(kg, rand, &sun_D_pdf);
-    map_D_pdf = background_map_pdf(kg, D);
+    map_D_pdf = (map_pdf != 0.0f) ? background_map_pdf(kg, D) : 0.0f;
   }
   else if (rand.x < sun_pdf + map_pdf) {
     rand.x = min((rand.x - sun_pdf) / map_pdf, 0.99999994f);
