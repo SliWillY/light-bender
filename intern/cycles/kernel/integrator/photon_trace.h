@@ -1940,6 +1940,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       /* Straight through, like camera paths: not a bounce. Only the kinds that see the surface
        * cross it this way. */
       kinds = seen;
+      if (!scattered && !(sd.shader_flag & SD_HAS_TRANSPARENT_SHADOW)) {
+        /* Transparent Shadows off on the material: a shadow ray is blocked here (the shadow
+         * filter in bvh/intersect_filter.h), so light sampling at the first scattering vertex
+         * gets nothing through this surface. BSDF-sampled rays still cross it, except toward a
+         * shadow-linked light, which they reach only by a dedicated shadow ray. */
+        kinds &= light.shadow_linked ? 0u : ~uint(PHOTON_KIND_SHADOW);
+      }
       if (!kinds) {
         break;
       }
