@@ -85,14 +85,19 @@ ccl_device_inline bool photon_path_transparent_allows(KernelGlobals kg,
 }
 
 /* A light's Max Bounces for a camera path with this total count at x1. A mesh emitter has none
- * (`light` is then its object). */
+ * (`light` is then its object), nor has the world without a background light (`light` is then
+ * LAMP_NONE, or PHOTON_LIGHT_MASK from a photon's record). */
 ccl_device_inline bool photon_light_bounces_allow(KernelGlobals kg,
                                                   const int light,
                                                   const int bounce,
                                                   const uint flags)
 {
-  return (flags & (PHOTON_FLAG_SINGULAR_FIRST | PHOTON_FLAG_MESH_EMITTER)) ||
-         !(float(bounce) > kernel_data_fetch(lights, light).max_bounces);
+  if ((flags & (PHOTON_FLAG_SINGULAR_FIRST | PHOTON_FLAG_MESH_EMITTER)) ||
+      ((flags & PHOTON_FLAG_WORLD) && (uint(light) & PHOTON_LIGHT_MASK) == PHOTON_LIGHT_MASK))
+  {
+    return true;
+  }
+  return !(float(bounce) > kernel_data_fetch(lights, light).max_bounces);
 }
 
 /* The camera path's bounce counts on arrival at the receiver. */
@@ -184,12 +189,17 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
                                                     const uint light_flags,
                                                     const Spectrum light)
 {
-  /* The light's object, or the mesh emitter's. */
+  /* The world's group, or that of the light's object or the mesh emitter's. */
   const int id = int(light_flags & PHOTON_LIGHT_MASK);
-  const int object = ((light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_MESH_EMITTER) ?
-                         id :
-                         kernel_data_fetch(lights, id).object_id;
-  const int group = object_lightgroup(kg, object);
+  const uint flags = light_flags >> PHOTON_LIGHT_BITS;
+  int group;
+  if (flags & PHOTON_FLAG_WORLD) {
+    group = kernel_data.background.lightgroup;
+  }
+  else {
+    group = object_lightgroup(
+        kg, (flags & PHOTON_FLAG_MESH_EMITTER) ? id : kernel_data_fetch(lights, id).object_id);
+  }
   if (group == LIGHTGROUP_NONE) {
     return;
   }

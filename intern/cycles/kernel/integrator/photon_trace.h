@@ -1808,6 +1808,10 @@ ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLig
   if (light->is_mesh) {
     return true;
   }
+  if (light->is_world) {
+    /* A ray that leaves the scene gets the world's light with or without a background light. */
+    return photon_label_sees_light(light->shader_flags, label);
+  }
   if (!light->is_delta && !(light->shader_flags & SHADER_USE_MIS)) {
     return false;
   }
@@ -1890,7 +1894,16 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
 #endif
 
   float mis_weight;
-  if (light->is_mesh) {
+  if (light->is_world) {
+    /* The weight of a ray from this vertex that leaves the scene, as integrate_background() gets
+     * it: the background light's pdf as light sampling at this vertex has it (portals included,
+     * which depend on the vertex), from the ray in the state. */
+    INTEGRATOR_STATE_WRITE(state, ray, P) = sd->P;
+    INTEGRATOR_STATE_WRITE(state, ray, D) = wi;
+    mis_weight = light_sample_mis_weight_forward_background(
+        kg, state, PATH_RAY_VISIBILITY_NONE, path_flag);
+  }
+  else if (light->is_mesh) {
     /* The weight of a ray from this vertex that hits the triangle, as
      * integrate_surface_emission() gets it: the triangle's pdf as light sampling at this vertex
      * has it, from the emitter's shader data and the ray's origin in the state. */
@@ -2259,7 +2272,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * (on the light segment only at an object the light is linked to, see below), or if the
        * kinds that see the surface can cross it through a transparent closure. */
       const bool scatter_carries = photon_bounce_kinds_seeing(kg, sd.object) &&
-                                   (scattered ||
+                                   (scattered || light.is_world ||
                                     light_link_object_match(kg, sd.object, light.object));
       const bool interact_carries = (sd.runtime_flag & SR_BSDF) &&
                                     (scatter_carries ||
@@ -2343,8 +2356,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     float light_t = 0.0f;
     if (first_vertex) {
       /* Light linking: camera paths at this vertex sample the light and hit it only if it is
-       * linked to this object (light_sample(), lights_intersect_impl()). */
-      if (!light_link_object_match(kg, object, light.object)) {
+       * linked to this object (light_sample(), lights_intersect_impl()). A ray that leaves the
+       * scene gets the world's light from any object; for the world's background light see
+       * photon_closure_sums_light_eval(). */
+      if (!light.is_world && !light_link_object_match(kg, object, light.object)) {
         break;
       }
       Spectrum light_eval;
