@@ -187,6 +187,17 @@
  *   photons from the vertex (a stock inconsistency), so with Multiple Importance a Light Falloff
  *   other than quadratic or a Ray Length in the light's shader can differ.
  * - Receivers inside a sphere light: photons start on the sphere and never reach them.
+ * - World photons don't start at portals: they start outside the scene's bounds in every
+ *   direction the sky is sampled in, as without portals. That is correct, but in a room lit
+ *   through windows most of them hit the outside of the building: tick the casters, so that the
+ *   photons aim at them.
+ * - A world shader that depends on the ray's origin (Object or Camera texture coordinates) is
+ *   evaluated at the photon's start point, outside the scene, not at the camera path's vertex.
+ * - Fast GI's AO factor on world light (ao_bounces_factor in integrate_background()) isn't
+ *   mirrored.
+ * - A lamp inside or touching a mesh (a point light in a glass bulb that it pokes through, an
+ *   area light lying on a wall): photons start on the lamp's surface, so the mesh blocks them
+ *   differently from the rays of camera paths, which start at the shading point.
  * - Shadow catchers: the Shadow Catcher pass gets no photon light (see
  *   integrate_surface_photon_gather()), so caustics that path tracing makes with shadow catcher
  *   objects alone (a catcher that is a mirror) are missing from it.
@@ -227,6 +238,14 @@ CCL_NAMESPACE_BEGIN
 
 /* Upper bound on surface interactions along one photon path, transparent ones included. */
 #define PHOTON_MAX_PATH_STEPS 1024
+
+/* Share of a mesh emitter's photons that pick their triangle uniformly instead of by the
+ * emitter's CDF (photon_emit_mesh_light()). */
+#define PHOTON_MESH_TRIANGLE_UNIFORM 0.1f
+
+/* Share of the world's photons that take a direction uniform on the sphere instead of one from
+ * the background light's importance sampling (photon_world_direction_sample()). */
+#define PHOTON_WORLD_UNIFORM 0.1f
 
 /* Random number dimensions of a photon path. Photon i of a pass is sample i of an Owen-scrambled
  * Sobol sequence seeded by the pass, so the photons of one pass are stratified. */
@@ -860,14 +879,25 @@ ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
                                        ccl_private Ray *ray,
                                        ccl_private Spectrum *power)
 {
-  /* The triangle's probability is read from the table it is picked with. */
+  /* A triangle by the emitter's CDF or, with probability PHOTON_MESH_TRIANGLE_UNIFORM, any of
+   * them alike, as the emitter itself is picked: a triangle whose step in the float CDF rounds
+   * to zero still emits. Its probability is read from the table it is picked with. */
   const float *cdf = emit->mesh_cdf + emitter->cdf_offset;
   const float rand_triangle = photon_rng_1D(emit, photon_index, PHOTON_RNG_TRIANGLE);
-  const int index = photon_cdf_pick(cdf, emitter->num_prims, rand_triangle);
-  const float triangle_pdf = cdf[index + 1] - cdf[index];
-  if (!(triangle_pdf > 0.0f)) {
-    return false;
+  int index;
+  if (rand_triangle < PHOTON_MESH_TRIANGLE_UNIFORM) {
+    index = min(int(rand_triangle * (float(emitter->num_prims) / PHOTON_MESH_TRIANGLE_UNIFORM)),
+                emitter->num_prims - 1);
   }
+  else {
+    index = photon_cdf_pick(cdf,
+                            emitter->num_prims,
+                            (rand_triangle - PHOTON_MESH_TRIANGLE_UNIFORM) /
+                                (1.0f - PHOTON_MESH_TRIANGLE_UNIFORM));
+  }
+  const float triangle_pdf = (1.0f - PHOTON_MESH_TRIANGLE_UNIFORM) *
+                                 (cdf[index + 1] - cdf[index]) +
+                             PHOTON_MESH_TRIANGLE_UNIFORM / float(emitter->num_prims);
   const int object = emitter->object;
   const int prim = emit->mesh_prims[emitter->prim_offset + index];
 

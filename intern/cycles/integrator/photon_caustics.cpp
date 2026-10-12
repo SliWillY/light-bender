@@ -255,9 +255,9 @@ static bool photon_caustics_lights(const Scene *scene,
  * triangles of materials with Emit Photons on.
  *
  * Each emitter gets its emissive triangles and a CDF over them by world area times the shader's
- * emission estimate. The kernel reads a triangle's probability back from the same float CDF, so
- * the estimate only spends the photons, it can't bias them. Textures, and whether a side emits at
- * all, are accounted for per photon. */
+ * emission estimate. The kernel reads a triangle's probability back from the same float CDF and
+ * mixes a uniform pick into it, so the estimate only spends the photons, it can't bias them.
+ * Textures, and whether a side emits at all, are accounted for per photon. */
 static void photon_caustics_mesh_emitters(const Scene *scene,
                                           const bool casters_selected,
                                           PhotonCausticsSceneData &data)
@@ -270,7 +270,6 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
   vector<float> shader_emission;
   vector<double> weights;
   size_t num_unrecorded = 0;
-  size_t num_lost = 0;
   for (const Object *object : scene->objects) {
     const Geometry *geometry = object->get_geometry();
     if (!geometry || !geometry->is_mesh() || !photon_caustics_object_traced(object)) {
@@ -346,33 +345,20 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
     /* The flux of one side, as for an area light of that area and radiance. */
     data.mesh_flux.push_back(float(M_PI * total));
 
-    /* Float CDF. A triangle whose step would round to zero gets the smallest step instead, or it
-     * would never emit; past about a million triangles some steps can still be lost. */
+    /* Float CDF. The step of a small triangle can round to zero: the kernel mixes a uniform pick
+     * into it (PHOTON_MESH_TRIANGLE_UNIFORM), so every triangle still emits. */
     data.mesh_cdf.push_back(0.0f);
     double sum = 0.0;
-    float previous = 0.0f;
     for (const double weight : weights) {
       sum += weight;
-      float value = min(float(sum / total), 1.0f);
-      if (!(value > previous)) {
-        value = min(std::nextafter(previous, 2.0f), 1.0f);
-      }
-      data.mesh_cdf.push_back(value);
-      previous = value;
+      data.mesh_cdf.push_back(min(float(sum / total), 1.0f));
     }
     data.mesh_cdf.back() = 1.0f;
-    for (size_t i = emitter.cdf_offset; i + 1 < data.mesh_cdf.size(); i++) {
-      num_lost += !(data.mesh_cdf[i + 1] > data.mesh_cdf[i]);
-    }
   }
 
   if (num_unrecorded) {
     LOG_WARNING << "Caustic photons: " << num_unrecorded << " emissive objects beyond the first "
                 << PHOTON_LIGHT_MASK + 1 << " objects emit no photons";
-  }
-  if (num_lost) {
-    LOG_WARNING << "Caustic photons: " << num_lost
-                << " emissive triangles are too small a part of their object to emit photons";
   }
   LOG_DEBUG << "Caustic photons: " << data.mesh_emitters.size() << " mesh emitters with "
             << data.mesh_prims.size() << " emissive triangles";
