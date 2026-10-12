@@ -38,6 +38,13 @@ struct PhotonCausticsSceneData {
   /* Per light of the device scene's light array: whether it can reach a caster's bounding sphere
    * directly, so that its photons can aim. */
   vector<bool> light_reaches;
+  /* Mesh emitters: the objects whose emissive triangles emit photons, those triangles with the
+   * CDFs they are picked with (KernelPhotonMeshEmitter), and per emitter an estimate of its flux
+   * on the scale of the lights' (PhotonCausticsPass::update_lights()). */
+  vector<KernelPhotonMeshEmitter> mesh_emitters;
+  vector<int> mesh_prims;
+  vector<float> mesh_cdf;
+  vector<float> mesh_flux;
 };
 
 /* Settings of the caustic photon pass. */
@@ -59,16 +66,16 @@ struct PhotonCausticsParams {
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
- * update. With Casters: Selected and no caster, no light ticked or no ticked light that can reach
- * a caster, warns that no photon caustics render. */
+ * update. With Casters: Selected and no caster, or no emitter (a ticked light that can reach a
+ * caster, or an emissive material with Emit Photons on), warns that no photon caustics render. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
-  /* Choose the emitting lights, their probabilities and how often each aims at the casters from
-   * the scene's lights, and take what emission and the gather need from params (scene data,
-   * Casters, Intensity). */
+  /* Choose the emitters (lights and mesh emitters), their probabilities and how often each aims
+   * at the casters, and take what emission and the gather need from params (scene data, Casters,
+   * Intensity). */
   void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the

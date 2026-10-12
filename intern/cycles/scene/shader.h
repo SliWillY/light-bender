@@ -87,6 +87,9 @@ class Shader : public Node {
 
   /* Caustic photon pass: surfaces with this shader are photon casters. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
+  /* Caustic photon pass: with Casters: Selected, emissive surfaces with this shader emit
+   * photons. */
+  NODE_SOCKET_API(bool, photon_caustics_emit)
 
   /* displacement */
   NODE_SOCKET_API(DisplacementMethod, displacement_method)

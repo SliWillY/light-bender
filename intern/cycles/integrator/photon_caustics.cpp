@@ -6,6 +6,7 @@
 
 #include "scene/devicescene.h"
 #include "scene/light.h"
+#include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
@@ -248,6 +249,135 @@ static bool photon_caustics_lights(const Scene *scene,
   return any;
 }
 
+/* Mesh emitters: the mesh objects (not volumes) that camera paths can hit by a bounce and that
+ * have emissive triangles, whatever their materials' Emission Sampling: camera paths get the light
+ * of a triangle that isn't sampled as a light by hitting it. With Casters: Selected only the
+ * triangles of materials with Emit Photons on.
+ *
+ * Each emitter gets its emissive triangles and a CDF over them by world area times the shader's
+ * emission estimate. The kernel reads a triangle's probability back from the same float CDF, so
+ * the estimate only spends the photons, it can't bias them. Textures, and whether a side emits at
+ * all, are accounted for per photon. */
+static void photon_caustics_mesh_emitters(const Scene *scene,
+                                          const bool casters_selected,
+                                          PhotonCausticsSceneData &data)
+{
+  data.mesh_emitters.clear();
+  data.mesh_prims.clear();
+  data.mesh_cdf.clear();
+  data.mesh_flux.clear();
+
+  vector<float> shader_emission;
+  vector<double> weights;
+  size_t num_unrecorded = 0;
+  size_t num_lost = 0;
+  for (const Object *object : scene->objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (!geometry || !geometry->is_mesh() || !photon_caustics_object_traced(object)) {
+      continue;
+    }
+    const Mesh *mesh = static_cast<const Mesh *>(geometry);
+
+    /* Emission estimate of each used shader; zero for one that emits no photons. */
+    const array<Node *> &used_shaders = mesh->get_used_shaders();
+    shader_emission.assign(used_shaders.size(), 0.0f);
+    bool any_emission = false;
+    for (size_t i = 0; i < used_shaders.size(); i++) {
+      const Shader *shader = static_cast<const Shader *>(used_shaders[i]);
+      if (casters_selected && !shader->get_photon_caustics_emit()) {
+        continue;
+      }
+      shader_emission[i] = average(fabs(shader->emission_estimate));
+      any_emission |= shader_emission[i] > 0.0f;
+    }
+    if (!any_emission) {
+      continue;
+    }
+    if (object->index < 0 || uint(object->index) > PHOTON_LIGHT_MASK) {
+      /* The photon record has PHOTON_LIGHT_BITS bits for the emitter's object. */
+      num_unrecorded++;
+      continue;
+    }
+
+    const size_t num_triangles = mesh->num_triangles();
+    const packed_float3 *positions = mesh->get_position();
+    const array<int> &triangle_shader = mesh->get_shader();
+    const bool transform_applied = mesh->transform_applied;
+    const Transform tfm = object->get_tfm();
+    const size_t prim_offset = data.mesh_prims.size();
+    weights.clear();
+    double total = 0.0;
+    for (size_t i = 0; i < num_triangles; i++) {
+      const size_t shader_index = size_t(triangle_shader[i]);
+      if (shader_index >= shader_emission.size() || !(shader_emission[shader_index] > 0.0f)) {
+        continue;
+      }
+      const Mesh::Triangle triangle = mesh->get_triangle(i);
+      if (!triangle.valid(positions)) {
+        continue;
+      }
+      float3 p1 = positions[triangle.v[0]];
+      float3 p2 = positions[triangle.v[1]];
+      float3 p3 = positions[triangle.v[2]];
+      if (!transform_applied) {
+        p1 = transform_point(&tfm, p1);
+        p2 = transform_point(&tfm, p2);
+        p3 = transform_point(&tfm, p3);
+      }
+      const double weight = double(triangle_area(p1, p2, p3)) *
+                            double(shader_emission[shader_index]);
+      if (!(weight > 0.0) || !std::isfinite(weight)) {
+        continue;
+      }
+      data.mesh_prims.push_back(int(i + mesh->prim_offset));
+      weights.push_back(weight);
+      total += weight;
+    }
+    if (weights.empty()) {
+      continue;
+    }
+
+    KernelPhotonMeshEmitter emitter;
+    emitter.object = object->index;
+    emitter.prim_offset = int(prim_offset);
+    emitter.cdf_offset = int(data.mesh_cdf.size());
+    emitter.num_prims = int(weights.size());
+    data.mesh_emitters.push_back(emitter);
+    /* The flux of one side, as for an area light of that area and radiance. */
+    data.mesh_flux.push_back(float(M_PI * total));
+
+    /* Float CDF. A triangle whose step would round to zero gets the smallest step instead, or it
+     * would never emit; past about a million triangles some steps can still be lost. */
+    data.mesh_cdf.push_back(0.0f);
+    double sum = 0.0;
+    float previous = 0.0f;
+    for (const double weight : weights) {
+      sum += weight;
+      float value = min(float(sum / total), 1.0f);
+      if (!(value > previous)) {
+        value = min(std::nextafter(previous, 2.0f), 1.0f);
+      }
+      data.mesh_cdf.push_back(value);
+      previous = value;
+    }
+    data.mesh_cdf.back() = 1.0f;
+    for (size_t i = emitter.cdf_offset; i + 1 < data.mesh_cdf.size(); i++) {
+      num_lost += !(data.mesh_cdf[i + 1] > data.mesh_cdf[i]);
+    }
+  }
+
+  if (num_unrecorded) {
+    LOG_WARNING << "Caustic photons: " << num_unrecorded << " emissive objects beyond the first "
+                << PHOTON_LIGHT_MASK + 1 << " objects emit no photons";
+  }
+  if (num_lost) {
+    LOG_WARNING << "Caustic photons: " << num_lost
+                << " emissive triangles are too small a part of their object to emit photons";
+  }
+  LOG_DEBUG << "Caustic photons: " << data.mesh_emitters.size() << " mesh emitters with "
+            << data.mesh_prims.size() << " emissive triangles";
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
@@ -255,6 +385,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   photon_caustics_casters(scene, data);
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
+  photon_caustics_mesh_emitters(scene, params.casters_selected, data);
 
   /* Called once per render, and again when the scene changes. */
   if (params.casters_selected) {
@@ -263,13 +394,18 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
           << "Caustic photons: Casters is Selected, but no material or object is ticked as "
              "a caster (Cast Photon Caustics): no photon caustics render";
     }
+    else if (!data.mesh_emitters.empty()) {
+      /* Emissive surfaces of a material with Emit Photons on reach every caster. */
+    }
     else if (!any_light_cast) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no area, point, spot or sun light "
-                     "has Cast Photon Caustics on: no photon caustics render";
+                     "has Cast Photon Caustics on and no emissive material has Emit Photons on: "
+                     "no photon caustics render";
     }
     else if (!any_light_reaching) {
       LOG_WARNING << "Caustic photons: Casters is Selected, but no light with Cast Photon "
-                     "Caustics on can reach a caster directly: no photon caustics render";
+                     "Caustics on can reach a caster directly and no emissive material has Emit "
+                     "Photons on: no photon caustics render";
     }
   }
 }
@@ -361,8 +497,25 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                                             lights[id].max_bounces);
   }
 
-  /* Light i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no light gets a
-   * probability that rounds to zero in the float CDF (its caustics would be lost), and a light
+  /* Mesh emitters (photon_caustics_mesh_emitters()), after the lights as ~index, with the flux
+   * of one side of their emissive triangles: an emissive quad gets about the photons of the area
+   * light it stands for. They aim as a light that reaches every caster; with Casters: Selected
+   * they hold only the triangles of materials with Emit Photons on, and none emit if there is no
+   * caster. A light's Max Bounces doesn't apply to them. */
+  if (!(casters_selected_ && scene_.num_casters == 0)) {
+    for (size_t i = 0; i < scene_.mesh_emitters.size(); i++) {
+      const float flux = scene_.mesh_flux[i];
+      if (!(flux > 0.0f) || !isfinite_safe(flux)) {
+        continue;
+      }
+      light_ids_.push_back(~int(i));
+      light_aim_probability_.push_back((scene_.num_casters > 0) ? aim_probability : 0.0f);
+      power.push_back(flux);
+    }
+  }
+
+  /* Emitter i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no emitter gets
+   * a probability that rounds to zero in the float CDF (its caustics would be lost), and one
    * whose node tree makes it far brighter than its estimate still gets photons. */
   double total = 0.0;
   for (const float p : power) {
@@ -380,7 +533,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     light_cdf_.back() = 1.0f;
   }
   for (size_t i = 0; i < light_ids_.size(); i++) {
-    LOG_DEBUG << "Caustic photons: light " << light_ids_[i] << " emits "
+    LOG_DEBUG << "Caustic photons: "
+              << ((light_ids_[i] >= 0) ? "light " : "mesh emitter, object ")
+              << ((light_ids_[i] >= 0) ? light_ids_[i] :
+                                         scene_.mesh_emitters[~light_ids_[i]].object)
+              << " emits "
               << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, aim probability "
               << light_aim_probability_[i];
   }
@@ -396,6 +553,9 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.light_cdf = light_cdf_.data();
   emit.light_aim_probability = light_aim_probability_.data();
   emit.num_lights = int(light_ids_.size());
+  emit.mesh_emitters = scene_.mesh_emitters.data();
+  emit.mesh_prims = scene_.mesh_prims.data();
+  emit.mesh_cdf = scene_.mesh_cdf.data();
   emit.pass = uint(pass);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;

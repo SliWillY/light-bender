@@ -71,6 +71,7 @@ NODE_DEFINE(Shader)
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
   SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", false);
+  SOCKET_BOOLEAN(photon_caustics_emit, "Emit Photons", true);
 
   static NodeEnum displacement_method_enum;
   displacement_method_enum.insert("bump", DISPLACE_BUMP);
