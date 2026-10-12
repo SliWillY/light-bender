@@ -2229,6 +2229,19 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                              ray.P,
                              ray.time,
                              !light.is_distant && emit->light_volume_init[light_index]);
+    if (light.is_distant && kernel_data.background.volume_shader != SHADER_NONE) {
+      /* Stock's shadow ray to a sun or the world, and a ray that leaves the scene, run through
+       * the world's volume to infinity. Photons start outside the scene's bounds, so they get
+       * the part beyond their start point here, by the same function: a homogeneous world volume
+       * lets nothing through in the channels it attenuates, so mostly no photons. */
+      Ray outward = ray;
+      outward.D = -ray.D;
+      outward.tmin = 0.0f;
+      power *= photon_volume_transmittance(kg, volume_state, &outward, FLT_MAX, -1);
+      if (is_zero(power)) {
+        return 0;
+      }
+    }
   }
 #endif
 
