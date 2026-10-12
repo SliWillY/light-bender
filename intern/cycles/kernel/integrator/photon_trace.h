@@ -153,18 +153,19 @@
  * bounce. Interacting, a transparent closure continues the segment for the kinds that see the
  * surface (on the light segment without S if the material has Transparent Shadows off, which
  * blocks shadow rays, and without any kind toward a shadow-linked light, which every ray reaches
- * by a shadow ray); a scattering ends it, weighted by the part of the camera's closure sampling toward wi
- * whose ray kind can carry the segment (photon_closure_sums_total()), and at x1 by light sampling
- * only if S can and by BSDF sampling only for those kinds (photon_closure_sums_light_eval()); a
- * delta is kept only if its own kind can. At x1 the light must also be linked to x1's object
- * (light_link_object_match()); where the caustic lands doesn't matter. A photon is stored only if
- * a diffuse reflection or a transmission at the receiver can carry it, and the record says which
- * (PHOTON_FLAG_NO_REFLECT_RECEIVER, PHOTON_FLAG_NO_TRANSMIT_RECEIVER, tested in the gather); the
- * receiver's own visibility is the camera path's business, but nothing is stored on objects that
- * no camera ray can reach. So an object visible only to the camera gets caustics, an object with
- * Shadow off still blocks what bounces see, and a shadow-only blocker (a hidden light blocker)
- * blocks only light sampling: through smooth glass, which camera paths reach the light through by
- * a transmission ray, it blocks nothing. Volume Scatter visibility is ignored.
+ * by a shadow ray); a scattering ends it, weighted by the part of the camera's closure sampling
+ * toward wi whose ray kind can carry the segment (photon_closure_sums_total()), and at x1 by light
+ * sampling only if S can and by BSDF sampling only for those kinds
+ * (photon_closure_sums_light_eval()); a delta is kept only if its own kind can. At x1 the light
+ * must also be linked to x1's object (light_link_object_match()); where the caustic lands doesn't
+ * matter. A photon is stored only if a diffuse reflection or a transmission at the receiver can
+ * carry it, and the record says which (PHOTON_FLAG_NO_REFLECT_RECEIVER,
+ * PHOTON_FLAG_NO_TRANSMIT_RECEIVER, tested in the gather); the receiver's own visibility is the
+ * camera path's business, but nothing is stored on objects that no camera ray can reach. So an
+ * object visible only to the camera gets caustics, an object with Shadow off still blocks what
+ * bounces see, and a shadow-only blocker (a hidden light blocker) blocks only light sampling:
+ * through smooth glass, which camera paths reach the light through by a transmission ray, it
+ * blocks nothing. Volume Scatter visibility is ignored.
  *
  * Limits on the light side, where photons don't do what camera paths do:
  * - Emissive volumes, curves and point clouds emit no photons: with photons on, their caustics
@@ -936,8 +937,8 @@ ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
   light->u = u;
   light->v = v;
 
-  *power = emission * (cos_light * area / (triangle_pdf * pdf_direction * light_pdf) *
-                       emit->inv_num_paths);
+  *power = emission *
+           (cos_light * area / (triangle_pdf * pdf_direction * light_pdf) * emit->inv_num_paths);
 
   /* The ray leaves the triangle itself. */
   photon_emit_ray(ray, P, D, time);
@@ -1881,8 +1882,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     else if (klight->type == LIGHT_POINT || klight->type == LIGHT_SPOT) {
       light.is_delta = (klight->spot.radius == 0.0f);
       light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
-      if (!photon_emit_point_light(
-              kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+      if (!photon_emit_point_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
       {
         return 0;
       }
@@ -1890,8 +1890,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     else if (klight->type == LIGHT_SUN) {
       light.is_delta = (klight->sun.angle == 0.0f);
       light.is_distant = true;
-      if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
-      {
+      if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
         return 0;
       }
     }
@@ -2019,8 +2018,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
-        photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
-                              PHOTON_LIGHT_MASK) |
+        photon.light_flags = (uint(light.is_mesh ? light.object : light.id) & PHOTON_LIGHT_MASK) |
                              ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
         if (num_stored == max_photons) {
           /* The caller's buffer is full: nothing more can be stored, so stop tracing. */

@@ -533,13 +533,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     light_cdf_.back() = 1.0f;
   }
   for (size_t i = 0; i < light_ids_.size(); i++) {
-    LOG_DEBUG << "Caustic photons: "
-              << ((light_ids_[i] >= 0) ? "light " : "mesh emitter, object ")
+    LOG_DEBUG << "Caustic photons: " << ((light_ids_[i] >= 0) ? "light " : "mesh emitter, object ")
               << ((light_ids_[i] >= 0) ? light_ids_[i] :
                                          scene_.mesh_emitters[~light_ids_[i]].object)
-              << " emits "
-              << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, aim probability "
-              << light_aim_probability_[i];
+              << " emits " << light_cdf_[i + 1] - light_cdf_[i]
+              << " of the photons, aim probability " << light_aim_probability_[i];
   }
 }
 
