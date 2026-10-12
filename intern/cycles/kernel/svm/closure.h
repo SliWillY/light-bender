@@ -321,8 +321,45 @@ ccl_device
                                                                thinfilm,
                                                                ior,
                                                                dot(valid_reflection_N, sd->wi));
-          bsdf_transparent_setup(
-              sd, fresnel.transmittance * (transmission_weight * weight), path_flag);
+          Spectrum transparent_weight = transmission_weight * weight;
+          const float coat_weight = fmaxf(stack_load(stack, data.coat_weight), 0.0f);
+          if (coat_weight > CLOSURE_WEIGHT_CUTOFF) {
+            /* The cut also removed the coat, and with it the attenuation of the layers below by
+             * the coat's albedo (bsdf_coat_setup() returns albedo 0 then). Give the pane that
+             * attenuation back: the coat's albedo is estimated as bsdf_coat_setup() does it,
+             * without allocating the coat, and the factor of the layering with it replaces the
+             * one without. */
+            const float3 coat_N = maybe_ensure_valid_specular_reflection(
+                sd,
+                safe_normalize_fallback(
+                    stack_load_float3_default(stack, data.coat_normal_offset, N), sd->N));
+            const float coat_ior = fmaxf(stack_load(stack, data.coat_ior), 1.0f);
+            Spectrum coat_tint = rgb_to_spectrum(
+                max(stack_load(stack, data.coat_tint), zero_float3()));
+            if (!isequal(coat_tint, one_spectrum())) {
+              coat_tint = slab_color_at_angle(coat_tint, dot(sd->wi, coat_N), coat_ior);
+            }
+            MicrofacetBsdf coat_bsdf;
+            coat_bsdf.weight = coat_weight * weight;
+            coat_bsdf.sample_weight = 1.0f;
+            coat_bsdf.N = coat_N;
+            coat_bsdf.T = zero_float3();
+            coat_bsdf.ior = coat_ior;
+            coat_bsdf.alpha_x = coat_bsdf.alpha_y = sqr(
+                saturatef(stack_load(stack, data.coat_roughness)));
+            bsdf_microfacet_ggx_setup(&coat_bsdf);
+            bsdf_microfacet_setup_fresnel_dielectric(kg, &coat_bsdf, sd->wi);
+            const Spectrum coat_albedo = bsdf_microfacet_estimate_albedo(
+                kg, sd->wi, &coat_bsdf, true, false);
+            /* closure_layering_weight() of the layers' weight w >= 0 and the coat's return value
+             * (1 - tint (1 - albedo)) coat_weight w is w saturate(1 - coat_weight (1 - tint
+             * (1 - albedo))). */
+            const Spectrum one = one_spectrum();
+            transparent_weight *= safe_divide(
+                saturate(one - coat_weight * (one - coat_tint * (one - coat_albedo))),
+                saturate(one - coat_weight * (one - coat_tint)));
+          }
+          bsdf_transparent_setup(sd, fresnel.transmittance * transparent_weight, path_flag);
         }
         else if (reflective_caustics || refractive_caustics) {
           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};

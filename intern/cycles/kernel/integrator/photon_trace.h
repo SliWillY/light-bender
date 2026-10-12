@@ -83,11 +83,21 @@
  * transparent closure (bsdf_thin_glass_transmission_setup()), which the caustics switches would
  * remove with the rest of the glass. With photons on it stays (svm/closure.h and
  * osl_closure_thin_glass_setup(), the only two changes to stock shading), with the weight it has
- * with caustics on: the pane's transmittance, inter-reflections included. So after a diffuse
- * bounce camera paths still see through thin windows and get light through them by rays that hit
- * an emitter or the world, exactly as with caustics on; the reflection is cut and comes from
- * photons. The photon's kept shading runs the same code, so a crossing scales the kept and the
- * full throughput alike and leaves nothing for the photons to store.
+ * with caustics on: the pane's transmittance, inter-reflections included, and under a Principled
+ * Coat the attenuation by the coat's albedo, which the cut would drop with the coat (decision
+ * D37). So after a diffuse bounce camera paths still see through thin windows and get light
+ * through them by rays that hit an emitter or the world, as with caustics on; the reflection is
+ * cut and comes from photons. The photon's kept shading runs the same code, so a crossing scales
+ * the kept and the full throughput alike (up to rounding) and leaves nothing for the photons to
+ * store. That holds without a cut layer above the pane other than the SVM Principled Coat, and
+ * without a Light Path node.
+ *
+ * Limit: an OSL layer() above a smooth thin pane (Principled's Coat with Open Shading Language on,
+ * or a coat built from OSL closures) is cut as a
+ * whole and no longer attenuates the pane, so a diffuse ray of a camera path that crosses the
+ * pane to an emitter or the world gets too much light (about 4% at normal incidence for an IOR
+ * 1.5 layer). Light that reaches the pane after a photon's first scattering vertex is right: the
+ * photons store the (negative) difference. Principled's Sheen isn't cut and needs nothing.
  *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
@@ -1443,9 +1453,12 @@ ccl_device_inline bool photon_kept_has_other_closures(const uint64_t full_types,
 }
 
 /* Whether shading sd with the cut can give other closures than sd has without it. The cut drops
- * glossy, transmission and coat closures (smooth thin glass shows up as Transparent without it),
- * and only then re-weights what Principled layers under them. A Light Path node can change the
- * closures in any way. Without either, the kept closures are the full ones and need no shading. */
+ * glossy, transmission and coat closures, and only then re-weights what Principled layers under
+ * them. Smooth thin glass is a Transparent closure with and without the cut (see the top), so
+ * Transparent alone would need no second shading; it is still counted, for an OSL shader that is
+ * Transparent only for some ray types (raytype()), which doesn't flag the shader. A Light Path
+ * node can change the closures in any way. Without any of these, the kept closures are the full
+ * ones and need no shading. */
 ccl_device_inline bool photon_cut_can_change(const ccl_private ShaderData *sd)
 {
   if (sd->shader_flag & SD_HAS_LIGHT_PATH_NODE) {
@@ -2448,7 +2461,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         /* Before the first scattering bounce the kept throughput follows the full one: shadow
          * rays are never cut, so light sampling at the first scattering vertex crosses with the
          * full weight, and so does a BSDF-sampled diffuse ray from there, since the cut leaves
-         * transparent closures as they are (smooth thin glass too, see the top). */
+         * transparent closures as they are (smooth thin glass too, with its coat's attenuation,
+         * see the top). Not so under a cut OSL layer or with a Light Path node: there light
+         * sampling and a diffuse ray cross with different weights, and photons take the
+         * former's. */
         weight_kept = weight;
       }
       else if (!photon_cut_can_change(&sd)) {
