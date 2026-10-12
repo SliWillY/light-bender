@@ -84,13 +84,14 @@ ccl_device_inline bool photon_path_transparent_allows(KernelGlobals kg,
   return transparent <= ((flags & PHOTON_FLAG_SINGULAR_FIRST) ? max(limit, 1) : limit);
 }
 
-/* A light's Max Bounces for a camera path with this total count at x1. */
+/* A light's Max Bounces for a camera path with this total count at x1. A mesh emitter has none
+ * (`light` is then its object). */
 ccl_device_inline bool photon_light_bounces_allow(KernelGlobals kg,
                                                   const int light,
                                                   const int bounce,
                                                   const uint flags)
 {
-  return (flags & PHOTON_FLAG_SINGULAR_FIRST) ||
+  return (flags & (PHOTON_FLAG_SINGULAR_FIRST | PHOTON_FLAG_MESH_EMITTER)) ||
          !(float(bounce) > kernel_data_fetch(lights, light).max_bounces);
 }
 
@@ -183,8 +184,12 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
                                                     const uint light_flags,
                                                     const Spectrum light)
 {
-  const int light_id = int(light_flags & PHOTON_LIGHT_MASK);
-  const int group = object_lightgroup(kg, kernel_data_fetch(lights, light_id).object_id);
+  /* The light's object, or the mesh emitter's. */
+  const int id = int(light_flags & PHOTON_LIGHT_MASK);
+  const int object = ((light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_MESH_EMITTER) ?
+                         id :
+                         kernel_data_fetch(lights, id).object_id;
+  const int group = object_lightgroup(kg, object);
   if (group == LIGHTGROUP_NONE) {
     return;
   }

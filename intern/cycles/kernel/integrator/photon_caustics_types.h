@@ -18,8 +18,9 @@
 
 CCL_NAMESPACE_BEGIN
 
-/* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits,
- * PhotonFlag bits above. */
+/* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits, or for
+ * a photon of a mesh emitter (PHOTON_FLAG_MESH_EMITTER) the emitter's object, PhotonFlag bits
+ * above. */
 #define PHOTON_LIGHT_BITS 24
 #define PHOTON_LIGHT_MASK ((1u << PHOTON_LIGHT_BITS) - 1u)
 
@@ -34,6 +35,9 @@ enum PhotonFlag {
    * see the object the photon came from, or what lies between (object ray visibility). */
   PHOTON_FLAG_NO_REFLECT_RECEIVER = (1 << 2),
   PHOTON_FLAG_NO_TRANSMIT_RECEIVER = (1 << 3),
+  /* The photon comes from an emissive triangle: the index bits hold the emitter's object, whose
+   * light group the photon's light goes to, and no light's Max Bounces applies. */
+  PHOTON_FLAG_MESH_EMITTER = (1 << 4),
 };
 
 /* A stored photon, 56 bytes. */
@@ -56,7 +60,7 @@ struct KernelPhoton {
   uint8_t glossy_bounce;
   uint8_t transmission_bounce;
   uint8_t transparent_bounce;
-  /* Light index and PhotonFlag bits (PHOTON_LIGHT_BITS). */
+  /* Light index, or the object of a mesh emitter, and PhotonFlag bits (PHOTON_LIGHT_BITS). */
   uint light_flags;
 };
 

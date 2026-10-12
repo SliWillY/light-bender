@@ -8,13 +8,20 @@
  * own shader evaluated as camera paths evaluate it, at the distance they see the light from
  * (photon_emit_area_light(), photon_emit_point_light(), photon_emit_sun_light(),
  * photon_light_connect()); only the Light Path node's depth outputs in a light's shader read the
- * photon's bounce counts. Mesh and background emitters don't emit photons yet. If the scene has
- * casters (surfaces whose material or object is ticked), most photons aim at their bounding
- * spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by the density of
- * the mixture: the expected result is unchanged, only where the photons go. With Casters:
- * Selected, photons come only from the ticked lights, all of them aim at the casters, and only
- * light that has left a caster surface by a glossy, transmission or transparent bounce is stored,
- * on objects that receive: what a caster scatters diffusely makes no caustics in that mode. So a
+ * photon's bounce counts. Emissive triangles of mesh objects emit too (photon_emit_mesh_light()),
+ * on both sides and whatever their material's Emission Sampling: a camera path gets a triangle's
+ * light by a BSDF-sampled ray that hits it, if the ray's kind sees the object, and by light
+ * sampling only from a side that Emission Sampling serves, weighted against the hit as stock does
+ * (photon_closure_sums_light_eval()). So a side without multiple importance is the opposite of a
+ * light with Multiple Importance off: hits only. The background doesn't emit photons yet.
+ *
+ * If the scene has casters (surfaces whose material or object is ticked), most photons aim at
+ * their bounding spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by
+ * the density of the mixture: the expected result is unchanged, only where the photons go. With
+ * Casters: Selected, photons come only from the ticked lights and from emissive triangles whose
+ * material has Emit Photons on, all of them aim at the casters, and only light that has left a
+ * caster surface by a glossy, transmission or transparent bounce is stored, on objects that
+ * receive: what a caster scatters diffusely makes no caustics in that mode. So a
  * caster that a ticked light reaches only indirectly (via a wall or an unticked mirror) gets no
  * caustic in that mode.
  *
@@ -160,6 +167,14 @@
  * a transmission ray, it blocks nothing. Volume Scatter visibility is ignored.
  *
  * Limits on the light side, where photons don't do what camera paths do:
+ * - Emissive volumes, curves and point clouds emit no photons: with photons on, their caustics
+ *   are cut from camera paths and lost.
+ * - A Light Path node in the emission shader of a mesh: photons evaluate the shader as light
+ *   sampling does (PATH_RAY_EMISSION, no ray type), where a camera ray that hits the surface
+ *   evaluates it with its own ray type (decision D21).
+ * - A mesh emitter whose emission isn't constant (a texture, Backfacing) is evaluated at the
+ *   photon's first scattering vertex, so photons that leave a black part of it are traced that
+ *   far for nothing.
  * - A transparent surface between the light and the first scattering vertex: camera paths that
  *   hit the light measure its distance from the last transparent surface, light sampling and
  *   photons from the vertex (a stock inconsistency), so with Multiple Importance a Light Falloff
@@ -1446,12 +1461,16 @@ ccl_device_inline bool photon_label_sees_light(const int light_shader_flags, con
 
 /* Sums for the camera side of sd toward wi. With light ray visibility flags, also the parts that
  * light sampling and BSDF sampling see of that light (photon_closure_sums_light_eval()). With
- * fewer kinds than PHOTON_KINDS_BOUNCE, pdf_visible counts only the samples of those kinds. */
+ * fewer kinds than PHOTON_KINDS_BOUNCE, pdf_visible counts only the samples of those kinds. A
+ * BSDF-sampled ray hits a mesh emitter if its kind sees the emitter's object, which the kinds of
+ * the light segment already say, so the light's own test (photon_label_sees_light()) is left out
+ * for it. */
 ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         ccl_private ShaderData *sd,
                                         const float3 wi,
                                         const bool transparent,
                                         const int light_shader_flags,
+                                        const bool light_is_mesh,
                                         const uint kinds,
                                         ccl_private PhotonClosureSums *sums)
 {
@@ -1493,7 +1512,9 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
       sums->eval_nee[entry] += contribution;
     }
     const int label = bsdf_label(kg, sc, wi);
-    if ((photon_label_kind(label) & kinds) && photon_label_sees_light(light_shader_flags, label)) {
+    if ((photon_label_kind(label) & kinds) &&
+        (light_is_mesh || photon_label_sees_light(light_shader_flags, label)))
+    {
       sums->pdf_visible[entry] += pdf_weighted;
     }
   }
@@ -1552,6 +1573,10 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
     if (!light->shader_at_vertex) {
       return true;
     }
+    if (light->is_mesh) {
+      *eval = photon_mesh_light_shader_eval(kg, state, light, P, *t);
+      return !is_zero(*eval);
+    }
     if (light_sample_shader_eval_forward(kg, state, light->id, P, -light->D, *t, 0.5f, *eval) !=
         SHADER_EVAL_OK)
     {
@@ -1596,10 +1621,15 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
  * at the photon's first scattering vertex reaches the light. Light sampling can't evaluate a
  * delta, so only the BSDF-sampled ray can: it hits only lights with Multiple Importance on, and
  * only if the light is visible to its ray type. A delta light can't be hit at all: photons still
- * give its caustics, the limit of a small light. */
+ * give its caustics, the limit of a small light. A ray hits a mesh emitter whatever its Emission
+ * Sampling, if the ray's kind sees the emitter's object: the trace has tested that kind against
+ * the kinds of the light segment. */
 ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLight *light,
                                                      const int label)
 {
+  if (light->is_mesh) {
+    return true;
+  }
   if (!light->is_delta && !(light->shader_flags & SHADER_USE_MIS)) {
     return false;
   }
@@ -1613,7 +1643,11 @@ ccl_device_inline bool photon_light_reached_by_delta(const ccl_private PhotonLig
  * a ray type the light is visible to, and only for lights with Multiple Importance. The camera
  * path weights the two by multiple importance sampling, with its own BSDF pdf and the light's pdf
  * from this vertex. So the expected value at wi, as a factor on the light, is (1 - w) * eval_nee +
- * w * eval * pdf_visible / pdf, w being the BSDF hit's MIS weight. */
+ * w * eval * pdf_visible / pdf, w being the BSDF hit's MIS weight.
+ *
+ * A mesh emitter is the same with the hit's weight as integrate_surface_emission() has it for the
+ * triangle, if light sampling serves the side the photon left from. If not, there is no light
+ * sampling and the hit has weight 1: eval * pdf_visible / pdf. */
 ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
                                                    IntegratorState state,
                                                    const ccl_private ShaderData *sd,
@@ -1640,6 +1674,10 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
      */
     eval_nee = zero_spectrum();
   }
+  if (light->is_mesh && !(light->shader_flags & SHADER_USE_MIS)) {
+    /* Only BSDF-sampled rays reach this side of the triangle. */
+    return (pdf > 0.0f) ? eval * (pdf_visible / pdf) : zero_spectrum();
+  }
   if (!(light->shader_flags & SHADER_USE_MIS) || pdf == 0.0f || sample_weight == 0.0f) {
     /* Only light sampling reaches the light. */
     return eval_nee;
@@ -1664,20 +1702,34 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
   }
 #endif
 
-  /* The light's pdf as light sampling at this vertex has it, as integrate_light_forward() and,
-   * for a sun, integrate_sun_lights() get it (light_sample_mis_weight_forward_distant() is
-   * light_sample_mis_weight_forward_lamp() from the ray's origin). */
-  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
-  LightEval light_eval;
-  if (light->is_distant) {
-    light_eval = sun_light_eval_from_intersection(klight, wi);
+  float mis_weight;
+  if (light->is_mesh) {
+    /* The weight of a ray from this vertex that hits the triangle, as
+     * integrate_surface_emission() gets it: the triangle's pdf as light sampling at this vertex
+     * has it, from the emitter's shader data and the ray's origin in the state. */
+    INTEGRATOR_STATE_WRITE(state, ray, P) = sd->P;
+    ShaderDataTinyStorage emission_sd_storage;
+    ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
+    photon_mesh_light_setup(kg, light, sd->P, t, emission_sd);
+    mis_weight = light_sample_mis_weight_forward_surface(
+        kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, emission_sd);
   }
   else {
-    const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
-    light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+    /* The light's pdf as light sampling at this vertex has it, as integrate_light_forward() and,
+     * for a sun, integrate_sun_lights() get it (light_sample_mis_weight_forward_distant() is
+     * light_sample_mis_weight_forward_lamp() from the ray's origin). */
+    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
+    LightEval light_eval;
+    if (light->is_distant) {
+      light_eval = sun_light_eval_from_intersection(klight, wi);
+    }
+    else {
+      const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
+      light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+    }
+    mis_weight = light_sample_mis_weight_forward_lamp(
+        kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
   }
-  const float mis_weight = light_sample_mis_weight_forward_lamp(
-      kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
 
   return eval_nee * (1.0f - mis_weight) + eval * (mis_weight * pdf_visible / pdf);
 }
@@ -1765,57 +1817,88 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, throughput) = one_spectrum();
 
-  /* Pick a light, mostly in proportion to its estimated power (see
+  /* Pick an emitter, mostly in proportion to its estimated power (see
    * PhotonCausticsPass::update_lights()). */
   const float rand_light = photon_rng_1D(emit, photon_index, PHOTON_RNG_LIGHT);
-  int light_index = 0;
-  while (light_index < emit->num_lights - 1 && rand_light >= emit->light_cdf[light_index + 1]) {
-    light_index++;
-  }
+  const int light_index = photon_cdf_pick(emit->light_cdf, emit->num_lights, rand_light);
   const float light_pdf = emit->light_cdf[light_index + 1] - emit->light_cdf[light_index];
   if (light_pdf <= 0.0f) {
     return 0;
   }
   const int light_id = emit->light_ids[light_index];
-  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
 
   PhotonLight light;
-  light.id = light_id;
   light.aim_probability = emit->light_aim_probability[light_index];
-  light.shader_flags = klight->shader_id;
-  light.object = klight->object_id;
-  light.shadow_linked = photon_light_is_shadow_linked(kg, klight->object_id);
   light.is_delta = false;
   light.is_distant = false;
   light.soft_falloff = false;
-  Spectrum constant_emission;
-  light.shader_at_vertex = !surface_shader_constant_emission(
-      kg, klight->shader_id, &constant_emission);
+  light.is_mesh = (light_id < 0);
+  light.prim = PRIM_NONE;
+  light.u = 0.0f;
+  light.v = 0.0f;
+  /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
+  uint light_kinds = PHOTON_KINDS_ALL;
 
   Ray ray ccl_optional_struct_init;
   Spectrum power;
-  if (klight->type == LIGHT_AREA) {
-    if (!photon_emit_area_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+  if (light.is_mesh) {
+    const ccl_private KernelPhotonMeshEmitter *emitter = &emit->mesh_emitters[~light_id];
+    light.id = LAMP_NONE;
+    light.object = emitter->object;
+    light.shader_flags = photon_mesh_light_shader_flags(kg, emitter->object);
+    light.shadow_linked = photon_light_is_shadow_linked(kg, emitter->object);
+    light.shader_at_vertex = false;
+    if (!photon_emit_mesh_light(kg, emit, photon_index, emitter, &light, light_pdf, &ray, &power))
+    {
       return 0;
     }
-  }
-  else if (klight->type == LIGHT_POINT || klight->type == LIGHT_SPOT) {
-    light.is_delta = (klight->spot.radius == 0.0f);
-    light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
-    if (!photon_emit_point_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
-      return 0;
+    /* A BSDF-sampled ray hits the triangle if its kind sees the emitter's object; light sampling
+     * reaches it only from a side with multiple importance. */
+    light_kinds = photon_bounce_kinds_seeing(kg, emitter->object);
+    if (light.shader_flags & SHADER_USE_MIS) {
+      light_kinds |= PHOTON_KIND_SHADOW;
     }
-  }
-  else if (klight->type == LIGHT_SUN) {
-    light.is_delta = (klight->sun.angle == 0.0f);
-    light.is_distant = true;
-    if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+    if (!light_kinds) {
       return 0;
     }
   }
   else {
-    /* Mesh and background emitters come later. */
-    return 0;
+    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
+    light.id = light_id;
+    light.shader_flags = klight->shader_id;
+    light.object = klight->object_id;
+    light.shadow_linked = photon_light_is_shadow_linked(kg, klight->object_id);
+    Spectrum constant_emission;
+    light.shader_at_vertex = !surface_shader_constant_emission(
+        kg, klight->shader_id, &constant_emission);
+
+    if (klight->type == LIGHT_AREA) {
+      if (!photon_emit_area_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+      {
+        return 0;
+      }
+    }
+    else if (klight->type == LIGHT_POINT || klight->type == LIGHT_SPOT) {
+      light.is_delta = (klight->spot.radius == 0.0f);
+      light.soft_falloff = !light.is_delta && !klight->spot.is_sphere;
+      if (!photon_emit_point_light(
+              kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+      {
+        return 0;
+      }
+    }
+    else if (klight->type == LIGHT_SUN) {
+      light.is_delta = (klight->sun.angle == 0.0f);
+      light.is_distant = true;
+      if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+      {
+        return 0;
+      }
+    }
+    else {
+      /* The background emits no photons yet. */
+      return 0;
+    }
   }
   light.P = ray.P;
   light.D = ray.D;
@@ -1844,9 +1927,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int record_glossy = 0;
   int record_transmission = 0;
   int record_transparent = 0;
-  uint record_flags = 0;
+  uint record_flags = light.is_mesh ? uint(PHOTON_FLAG_MESH_EMITTER) : 0u;
   /* The kinds of camera ray that can carry the light of the current segment (PhotonRayKind). */
-  uint kinds = PHOTON_KINDS_ALL;
+  uint kinds = light_kinds;
 
   for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
     /* A degenerate sample can make the throughput non-finite; such a photon can't store anything
@@ -1936,7 +2019,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
-        photon.light_flags = (uint(light.id) & PHOTON_LIGHT_MASK) |
+        photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
+                              PHOTON_LIGHT_MASK) |
                              ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
         if (num_stored == max_photons) {
           /* The caller's buffer is full: nothing more can be stored, so stop tracing. */
@@ -2117,8 +2201,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       PhotonClosureSums full_sums;
       full_sums.num_types = 0;
       if (per_type) {
-        photon_camera_side_sums(
-            kg, &sd, wi, transparent, light_shader_flags, vertex_kinds, &full_sums);
+        photon_camera_side_sums(kg,
+                                &sd,
+                                wi,
+                                transparent,
+                                light_shader_flags,
+                                light_side && light.is_mesh,
+                                vertex_kinds,
+                                &full_sums);
         weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
                  factor;
       }
@@ -2145,8 +2235,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         }
         else if (per_type) {
           PhotonClosureSums kept_sums;
-          photon_camera_side_sums(
-              kg, &sd, wi, transparent, light_shader_flags, vertex_kinds, &kept_sums);
+          photon_camera_side_sums(kg,
+                                  &sd,
+                                  wi,
+                                  transparent,
+                                  light_shader_flags,
+                                  light_side && light.is_mesh,
+                                  vertex_kinds,
+                                  &kept_sums);
           if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
             photon_closure_sums_cap(&kept_sums, &full_sums);
           }
