@@ -2510,13 +2510,19 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * Non-finite photons are not stored: one would make every gather that finds it non-finite.
      * With Casters: Selected, only light that has left a caster surface by a glossy, transmission
      * or transparent bounce is stored, and only on objects that receive: the caustics of other
-     * surfaces drop out, as with the caustics cut alone. */
+     * surfaces drop out, as with the caustics cut alone.
+     * Stored on surfaces with a diffuse closure and on subsurface surfaces: a camera path gathers
+     * at the exit point of its walk, with the diffuse closure stock sets up there
+     * (integrate_surface()). Burley subsurface is a diffuse closure here already, as for a camera
+     * path after a diffuse bounce (bssrdf_setup()). */
     const bool store = (!emit->casters_selected ||
                         (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))) &&
                        (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);
-    if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
+    if (num_stored < max_photons && store &&
+        (photon_shader_has_diffuse(&sd) || (sd.runtime_flag & SR_BSSRDF)))
+    {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
@@ -2585,8 +2591,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Sample the next direction with Cycles' closure sampling, from the photon's side. */
     float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
     const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
-    if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_RAY_PORTAL(sc->type)) {
-      /* Subsurface scattering and ray portals come later. */
+    if (!CLOSURE_IS_BSDF(sc->type)) {
+      /* Random Walk subsurface scattering: the photon was stored above and stops. The light that
+       * would cross the object and light other surfaces is lost (see the top). */
+      break;
+    }
+    if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
+      /* Ray portals come later. */
       break;
     }
 
