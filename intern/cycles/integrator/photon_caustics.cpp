@@ -37,6 +37,18 @@ static bool photon_caustics_object_traced(const Object *object)
                                       PATH_RAY_VISIBILITY_TRANSMIT));
 }
 
+/* An object's world bounds, motion included. With motion blur, Object::compute_bounds() samples
+ * the motion at t = 0, 1/128 .. 127/128 and misses its end: the bounds at t = 1 are added here. */
+static BoundBox photon_caustics_object_bounds(const Scene *scene, const Object *object)
+{
+  BoundBox bounds = object->bounds;
+  if (scene->need_motion() == Scene::MOTION_BLUR && object->use_motion()) {
+    const array<Transform> &motion = object->get_motion();
+    bounds.grow(object->get_geometry()->bounds.transformed(&motion[motion.size() - 1]));
+  }
+  return bounds;
+}
+
 /* The sphere around a box, slightly larger so that rounding can't leave geometry outside. */
 static void photon_caustics_box_sphere(const BoundBox &bounds, float3 &center, float &radius)
 {
@@ -99,7 +111,7 @@ static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsScene
   BoundBox bounds = BoundBox::empty;
   for (const Object *object : scene->objects) {
     if (photon_caustics_object_traced(object)) {
-      bounds.grow(object->bounds);
+      bounds.grow(photon_caustics_object_bounds(scene, object));
     }
   }
   if (bounds.valid()) {
@@ -142,7 +154,7 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
     }
     float3 center;
     float radius;
-    photon_caustics_box_sphere(object->bounds, center, radius);
+    photon_caustics_box_sphere(photon_caustics_object_bounds(scene, object), center, radius);
     KernelPhotonCaster caster;
     caster.center = center;
     caster.radius = radius;
@@ -417,7 +429,7 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
     const Object *object = scene->objects[i];
     const Geometry *geometry = object->get_geometry();
     if (geometry && geometry->has_volume && object->bounds.valid()) {
-      volumes.push_back(object->bounds);
+      volumes.push_back(photon_caustics_object_bounds(scene, object));
       volume_objects.push_back(int(i));
     }
   }
@@ -454,7 +466,8 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
   }
   for (size_t i = 0; i < data.mesh_emitters.size(); i++) {
     const int object = data.mesh_emitters[i].object;
-    data.mesh_in_volume[i] = overlaps_volume(scene->objects[object]->bounds, object);
+    data.mesh_in_volume[i] = overlaps_volume(
+        photon_caustics_object_bounds(scene, scene->objects[object]), object);
   }
 }
 
