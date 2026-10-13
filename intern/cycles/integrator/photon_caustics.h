@@ -49,6 +49,9 @@ struct PhotonCausticsSceneData {
    * nothing, and its Cast Photon Caustics (Casters: Selected). */
   float world_radiance = 0.0f;
   bool world_cast = true;
+  /* The caustics cut can keep a closure that camera paths sample as glossy: SVM's hair closures,
+   * or any closure with Open Shading Language (photon_caustics_shading()). */
+  bool cut_keeps_glossy = false;
   /* Per light of the device scene's light array and per mesh emitter: whether it may lie inside
    * a volume object (photon_caustics_volumes()). */
   vector<bool> light_in_volume;

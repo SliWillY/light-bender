@@ -1574,6 +1574,19 @@ ccl_device_inline uint64_t photon_closure_types(const ccl_private ShaderData *sd
   return types;
 }
 
+/* The summed weight of sd's closures of one type. */
+ccl_device_inline Spectrum photon_closure_type_weight(const ccl_private ShaderData *sd,
+                                                      const ClosureType type)
+{
+  Spectrum weight = zero_spectrum();
+  for (int i = 0; i < sd->num_closure; i++) {
+    if (sd->closure[i].type == type) {
+      weight += sd->closure[i].weight;
+    }
+  }
+  return weight;
+}
+
 /* Whether the kept closures include a type that the full ones don't have. The cut only drops and
  * re-weights closures, so this is a shader that depends on the ray type (see the limit at the
  * top), e.g. Transparent for diffuse rays and Glass otherwise. A camera's diffuse ray then sees
@@ -2680,6 +2693,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       kinds = seen;
       if (!scattered) {
         kinds &= light.shadow_linked ? 0u : ~uint(PHOTON_KIND_SHADOW);
+        if (!light.via_portal && (light.soft_falloff || light.shader_at_vertex)) {
+          /* A camera path reaches the light by the ray that leaves the other portal here, toward
+           * the light: a Soft Falloff light and a shader that isn't constant are evaluated from
+           * here, the photon's first scattering vertex lies elsewhere (photon_light_connect()). */
+          Spectrum light_eval;
+          float portal_t;
+          if (!photon_light_connect(kg, state, &light, sd.P, &light_eval, &portal_t)) {
+            break;
+          }
+          power *= light_eval;
+        }
         light.via_portal = true;
         record_flags |= PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT;
       }
@@ -2778,11 +2802,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if (!light.is_world && !light_link_object_match(kg, object, light.object)) {
         break;
       }
+      /* Through a ray portal the light was connected where the camera's ray leaves it. */
       Spectrum light_eval;
-      if (!photon_light_connect(kg, state, &light, P, &light_eval, &light_t)) {
+      if (!light.via_portal && !photon_light_connect(kg, state, &light, P, &light_eval, &light_t))
+      {
         break;
       }
-      if (light.soft_falloff || light.shader_at_vertex) {
+      if (!light.via_portal && (light.soft_falloff || light.shader_at_vertex)) {
         power *= light_eval;
       }
     }
@@ -2821,20 +2847,27 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * ray type swaps closures, which takes a Light Path node. OSL's cut never touches singular
        * closures (osl_closure_skip() tests the glossy label only): reflection(), refraction() and
        * a smooth thin glass without transmission stay, while the smooth microfacet closures are
-       * cut as glossy. If the kept shading still has the picked closure's type, it wasn't cut. */
+       * cut as glossy. If the kept shading still has the picked closure's type, the kept share of that
+       * type's weight wasn't cut. */
       weight_kept = zero_spectrum();
       if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
           (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
       {
         const uint64_t full_types = photon_closure_types(&sd);
         const uint64_t picked_type = uint64_t(1) << sc->type;
+        const ClosureType picked = sc->type;
+        const Spectrum full_weight = photon_closure_type_weight(&sd, picked);
         photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
         const uint64_t kept_types = photon_closure_types(&sd);
         if (photon_kept_has_other_closures(full_types, kept_types)) {
           weight_kept = weight;
         }
         else if (kept_types & picked_type) {
-          weight_kept = weight;
+          /* reflection() is GGX with alpha 0, the type of a smooth microfacet closure that the cut
+           * drops: of the picked type, the cut keeps this share. */
+          weight_kept = weight * min(safe_divide_color(photon_closure_type_weight(&sd, picked),
+                                                       full_weight),
+                                     make_spectrum(PHOTON_LIGHT_PATH_MAX_KEPT_RATIO));
           glossy_share_kept = 1.0f;
         }
       }
@@ -2880,7 +2913,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       else {
         weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
       }
-      if (!transparent) {
+      if (!transparent && emit->cut_keeps_glossy) {
         glossy_share = photon_camera_side_glossy_share(kg, &sd, wi);
       }
 
@@ -2924,7 +2957,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         else {
           weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
         }
-        if (!transparent && !photon_kept_has_other_closures(full_types, photon_closure_types(&sd)))
+        if (!transparent && emit->cut_keeps_glossy &&
+            !photon_kept_has_other_closures(full_types, photon_closure_types(&sd)))
         {
           glossy_share_kept = photon_camera_side_glossy_share(kg, &sd, wi);
         }

@@ -820,7 +820,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
       subsurface_shader_data_setup(kg, &sd);
       INTEGRATOR_STATE_WRITE(state, path, flag) &= ~PATH_RAY_SUBSURFACE;
 
-#ifdef __PHOTON_CAUSTICS__
+#  ifdef __PHOTON_CAUSTICS__
       /* Caustic photon pass: the exit point of subsurface scattering is the path's first diffuse
        * vertex if no diffuse bounce came before the entry point. Gather with its diffuse closure;
        * the ray sampled from it is a diffuse ray, so the cut applies from here on. */
@@ -828,7 +828,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
       {
         integrate_surface_photon_gather(kg, state, &sd, render_buffer);
       }
-#endif
+#  endif
     }
     else
 #endif

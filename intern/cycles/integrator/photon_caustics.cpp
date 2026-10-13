@@ -11,6 +11,7 @@
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
+#include "scene/shader_graph.h"
 
 #include "util/algorithm.h"
 #include "util/hash.h"
@@ -457,6 +458,35 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
   }
 }
 
+/* Whether the caustics cut can leave a closure that camera paths sample as glossy: with SVM only
+ * the hair closures (Hair BSDF, Principled Hair), which the cut never drops; with Open Shading
+ * Language reflection(), refraction() and phong_ramp() too, in any shader. Without such a closure
+ * photons skip the share of glossy rays at their vertices (integrator_photon_trace()). */
+static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData &data)
+{
+  data.cut_keeps_glossy = scene->shader_manager->use_osl();
+  for (const Shader *shader : scene->shaders) {
+    if (data.cut_keeps_glossy) {
+      break;
+    }
+    if (!shader->reference_count() || !shader->graph) {
+      continue;
+    }
+    for (ShaderNode *node : shader->graph->nodes) {
+      if (node->special_type != SHADER_SPECIAL_TYPE_CLOSURE) {
+        continue;
+      }
+      const ClosureType type = node->get_closure_type();
+      if (type == CLOSURE_BSDF_HAIR_REFLECTION_ID || type == CLOSURE_BSDF_HAIR_TRANSMISSION_ID ||
+          type == CLOSURE_BSDF_HAIR_CHIANG_ID || type == CLOSURE_BSDF_HAIR_HUANG_ID)
+      {
+        data.cut_keeps_glossy = true;
+        break;
+      }
+    }
+  }
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
@@ -467,6 +497,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
   photon_caustics_mesh_emitters(scene, params.casters_selected, data);
   photon_caustics_volumes(scene, data);
+  photon_caustics_shading(scene, data);
 
   /* Called once per render, and again when the scene changes. */
   if (params.casters_selected) {
@@ -712,6 +743,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
     emit.casters[i] = scene_.casters[i];
   }
   emit.casters_selected = casters_selected_;
+  emit.cut_keeps_glossy = scene_.cut_keeps_glossy;
   return emit;
 }
 

@@ -178,6 +178,10 @@ struct KernelPhotonEmit {
    * transmission or transparent bounce, and only on objects that receive
    * (integrator_photon_trace()). */
   int casters_selected = 0;
+  /* The caustics cut can keep a closure that camera paths sample as glossy (SVM hair closures, or
+   * Open Shading Language): only then does a photon need the throughput of camera paths that
+   * arrive by a glossy or transmission ray, throughput_uncut in integrator_photon_trace(). */
+  int cut_keeps_glossy = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
 
