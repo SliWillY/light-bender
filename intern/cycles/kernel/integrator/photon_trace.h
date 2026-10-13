@@ -73,7 +73,8 @@
  * Light that reaches it after an earlier caustic bounce still crosses it with the full closures
  * where a camera's diffuse ray sees the kept ones (Glass, not Transparent: in the window test the
  * floor behind the window is about 7% too dark). Other uses of the ray type stay approximate:
- * shaders that only re-weight closures by it (kept is capped at 4x full per closure type,
+ * shaders that only re-weight closures by it (where the kept sample weight of a closure type, or
+ * of a delta, exceeds the full one by more than 4x, kept follows full for it:
  * PHOTON_LIGHT_PATH_MAX_KEPT_RATIO), the other Light Path outputs (on the camera side, vertices
  * beyond the first are reached by glossy or transmission rays; the depth outputs read the photon's
  * own bounce counts), and OSL raytype(), which doesn't flag the shader, so its closure swaps are
@@ -1664,15 +1665,37 @@ ccl_device_inline uint64_t photon_closure_types(const ccl_private ShaderData *sd
   return types;
 }
 
-/* The summed weight of sd's closures of one type. */
-ccl_device_inline Spectrum photon_closure_type_weight(const ccl_private ShaderData *sd,
-                                                      const ClosureType type)
+/* The summed weight and sample weight of sd's closures that are the same delta as `picked`, a
+ * singular closure: of its type, with its normal and, for microfacet closures, its roughness,
+ * Fresnel model and, where they use it, its IOR (reflection() leaves it unset). They send the same
+ * light the same way and differ by the weight only, so the kept share of that light is the ratio
+ * of the kept and the full sums. Other closures of the type (rough ones, or a smooth dielectric
+ * next to OSL's reflection(), which has no Fresnel) are other light paths. */
+ccl_device_inline Spectrum photon_closure_delta_weight(const ccl_private ShaderData *sd,
+                                                       const ccl_private ShaderClosure *picked,
+                                                       ccl_private float *sample_weight)
 {
   Spectrum weight = zero_spectrum();
+  *sample_weight = 0.0f;
   for (int i = 0; i < sd->num_closure; i++) {
-    if (sd->closure[i].type == type) {
-      weight += sd->closure[i].weight;
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (sc->type != picked->type || !isequal(sc->N, picked->N)) {
+      continue;
     }
+    if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+      const ccl_private MicrofacetBsdf *a = (const ccl_private MicrofacetBsdf *)sc;
+      const ccl_private MicrofacetBsdf *b = (const ccl_private MicrofacetBsdf *)picked;
+      if (a->alpha_x != b->alpha_x || a->alpha_y != b->alpha_y ||
+          a->fresnel_type != b->fresnel_type ||
+          ((a->fresnel_type != MicrofacetFresnel::NONE || CLOSURE_IS_REFRACTION(sc->type) ||
+            CLOSURE_IS_GLASS(sc->type)) &&
+           a->ior != b->ior))
+      {
+        continue;
+      }
+    }
+    weight += sc->weight;
+    *sample_weight += sc->sample_weight;
   }
   return weight;
 }
@@ -2940,27 +2963,31 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * ray type swaps closures, which takes a Light Path node. OSL's cut never touches singular
        * closures (osl_closure_skip() tests the glossy label only): reflection(), refraction() and
        * a smooth thin glass without transmission stay, while the smooth microfacet closures are
-       * cut as glossy. If the kept shading still has the picked closure's type, the kept share of
-       * that type's weight wasn't cut. */
+       * cut as glossy. reflection() is GGX with alpha 0, the type of those and of rough GGX, so
+       * the kept share is that of the picked delta's own weight (photon_closure_delta_weight()):
+       * each light path through the vertex is counted once, by path tracing or by photons. */
       weight_kept = zero_spectrum();
       if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
           (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
       {
         const uint64_t full_types = photon_closure_types(&sd);
-        const uint64_t picked_type = uint64_t(1) << sc->type;
-        const ClosureType picked = sc->type;
-        const Spectrum full_weight = photon_closure_type_weight(&sd, picked);
+        const ShaderClosure picked = *sc;
+        float full_sample_weight;
+        float kept_sample_weight;
+        const Spectrum full_weight = photon_closure_delta_weight(
+            &sd, &picked, &full_sample_weight);
         photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
-        const uint64_t kept_types = photon_closure_types(&sd);
-        if (photon_kept_has_other_closures(full_types, kept_types)) {
+        const Spectrum kept_weight = photon_closure_delta_weight(
+            &sd, &picked, &kept_sample_weight);
+        if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
           weight_kept = weight;
         }
-        else if (kept_types & picked_type) {
-          /* reflection() is GGX with alpha 0, the type of a smooth microfacet closure that the cut
-           * drops: of the picked type, the cut keeps this share. */
-          weight_kept = weight * min(safe_divide_color(photon_closure_type_weight(&sd, picked),
-                                                       full_weight),
-                                     make_spectrum(PHOTON_LIGHT_PATH_MAX_KEPT_RATIO));
+        else if (!is_zero(kept_weight)) {
+          /* Kept follows full above the cap, as in photon_closure_sums_cap(). */
+          weight_kept = (kept_sample_weight >
+                         PHOTON_LIGHT_PATH_MAX_KEPT_RATIO * full_sample_weight) ?
+                            weight :
+                            weight * safe_divide_color(kept_weight, full_weight);
           glossy_share_kept = 1.0f;
         }
       }
