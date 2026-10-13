@@ -1468,6 +1468,52 @@ ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
   return eval;
 }
 
+/* The share of a camera path's closure sampling at sd toward the light side wi that makes a glossy
+ * or transmission ray: the pdf of the closures that aren't sampled as diffuse over the pdf of all.
+ * After such a bounce the path's next surface is shaded without the caustics cut. Transparent
+ * closures and ray portals keep the ray's type and don't count; a singular closure can't sample
+ * wi. */
+ccl_device float photon_camera_side_glossy_share(KernelGlobals kg,
+                                                 ccl_private ShaderData *sd,
+                                                 const float3 wi)
+{
+  /* Most closure sets are all diffuse, or have nothing diffuse: no evaluation. */
+  bool any_diffuse = false;
+  bool any_glossy = false;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ClosureType type = sd->closure[i].type;
+    if (CLOSURE_IS_BSDF(type) && !CLOSURE_IS_BSDF_SINGULAR(type)) {
+      if (photon_closure_is_diffuse(type)) {
+        any_diffuse = true;
+      }
+      else {
+        any_glossy = true;
+      }
+    }
+  }
+  if (!any_glossy) {
+    return 0.0f;
+  }
+  if (!any_diffuse) {
+    return 1.0f;
+  }
+  float pdf_all = 0.0f;
+  float pdf_glossy = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_BSDF_SINGULAR(sc->type)) {
+      continue;
+    }
+    float pdf = 0.0f;
+    bsdf_eval(kg, sd, sc, wi, &pdf);
+    pdf_all += pdf * sc->sample_weight;
+    if (!photon_closure_is_diffuse(sc->type)) {
+      pdf_glossy += pdf * sc->sample_weight;
+    }
+  }
+  return (pdf_all > 0.0f) ? pdf_glossy / pdf_all : 0.0f;
+}
+
 static_assert(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID < 64, "closure types must fit in 64 bits");
 
 /* The BSDF and BSSRDF closure types present in sd, one bit per type. */
@@ -2328,6 +2374,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
    * closures that the caustics cut keeps on camera paths. */
   Spectrum throughput = one_spectrum();
   Spectrum throughput_kept = one_spectrum();
+  /* And what a camera path with the cut gets of it when it arrives at the photon's last vertex by
+   * a glossy or transmission ray after a diffuse bounce: no cut at that vertex, the cut again
+   * after every diffuse bounce beyond it, and no gather. The kept throughput continues from this
+   * one where the cut leaves a closure that isn't sampled as diffuse (SVM hair, OSL's
+   * reflection(), refraction() and phong_ramp()): a camera path that bounces off one goes on
+   * without the cut, so path tracing keeps that light and photons must not store it. */
+  Spectrum throughput_uncut = one_spectrum();
   const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
   bool spectral = false;
 
@@ -2376,6 +2429,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
       throughput *= transmittance;
       throughput_kept *= transmittance;
+      throughput_uncut *= transmittance;
     }
 #endif
 
@@ -2404,6 +2458,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           cross = !(rand_pass < 0.5f);
           throughput *= 2.0f;
           throughput_kept *= 2.0f;
+          throughput_uncut *= 2.0f;
         }
         if (cross) {
           kinds = seen;
@@ -2444,6 +2499,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       const Spectrum weight = dispersion_throughput_weight(kg, rand_wavelength);
       throughput *= weight;
       throughput_kept *= weight;
+      throughput_uncut *= weight;
       spectral = true;
     }
 #endif
@@ -2510,6 +2566,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         pass = (rand_pass < 0.5f);
         throughput *= 2.0f;
         throughput_kept *= 2.0f;
+        throughput_uncut *= 2.0f;
       }
       if (pass) {
         /* Same segment and direction: not a bounce of any kind. */
@@ -2615,9 +2672,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const bool light_side = first_vertex &&
                             ((light.shader_flags & PHOTON_LIGHT_EXCLUDE) || kinds_partial);
 
-    /* The vertex's factors for the full and the kept throughput. */
+    /* The vertex's factors for the full and the kept throughput, and the share of the camera
+     * path's sampling toward wi that makes a glossy or transmission ray, among the full and among
+     * the kept closures (photon_camera_side_glossy_share()). */
     Spectrum weight;
     Spectrum weight_kept;
+    float glossy_share = 0.0f;
+    float glossy_share_kept = 0.0f;
     if (label & LABEL_SINGULAR) {
       if (first_vertex && !photon_light_reached_by_delta(&light, label)) {
         /* No camera path gets this light through the delta. */
@@ -2632,14 +2693,26 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if ((label & LABEL_TRANSMIT) && eta != 1.0f) {
         weight /= sqr(eta);
       }
-      /* The cut removes every singular closure for diffuse rays, so nothing is kept, unless the
-       * ray type swaps closures, which takes a Light Path node. */
+      glossy_share = 1.0f;
+      /* SVM's cut removes every singular closure for diffuse rays, so nothing is kept, unless the
+       * ray type swaps closures, which takes a Light Path node. OSL's cut never touches singular
+       * closures (osl_closure_skip() tests the glossy label only): reflection(), refraction() and
+       * a smooth thin glass without transmission stay, while the smooth microfacet closures are
+       * cut as glossy. If the kept shading still has the picked closure's type, it wasn't cut. */
       weight_kept = zero_spectrum();
-      if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+      if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
+          (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
+      {
         const uint64_t full_types = photon_closure_types(&sd);
+        const uint64_t picked_type = uint64_t(1) << sc->type;
         photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
-        if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
+        const uint64_t kept_types = photon_closure_types(&sd);
+        if (photon_kept_has_other_closures(full_types, kept_types)) {
           weight_kept = weight;
+        }
+        else if (kept_types & picked_type) {
+          weight_kept = weight;
+          glossy_share_kept = 1.0f;
         }
       }
     }
@@ -2684,6 +2757,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       else {
         weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
       }
+      if (!transparent) {
+        glossy_share = photon_camera_side_glossy_share(kg, &sd, wi);
+      }
 
       if (transparent && !scattered) {
         /* Before the first scattering bounce the kept throughput follows the full one: shadow
@@ -2725,11 +2801,33 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         else {
           weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
         }
+        if (!transparent && !photon_kept_has_other_closures(full_types, photon_closure_types(&sd)))
+        {
+          glossy_share_kept = photon_camera_side_glossy_share(kg, &sd, wi);
+        }
       }
     }
 
+    /* A camera path that arrives here from the sampled direction goes on toward wi by a diffuse
+     * ray, with the cut at the previous vertex (the kept throughput so far), or by a glossy or
+     * transmission ray, without it (the uncut one). A transparent crossing keeps its ray. */
+    const Spectrum uncut_before = throughput_uncut;
+    if (transparent) {
+      throughput_uncut *= weight;
+    }
+    else {
+      throughput_uncut = weight * (throughput_kept * (1.0f - glossy_share) +
+                                   uncut_before * glossy_share);
+    }
     throughput *= weight;
-    throughput_kept *= weight_kept;
+    if (glossy_share_kept > 0.0f) {
+      /* The cut left a closure that isn't sampled as diffuse (see throughput_uncut). */
+      throughput_kept = weight_kept * (throughput_kept * (1.0f - glossy_share_kept) +
+                                       uncut_before * glossy_share_kept);
+    }
+    else {
+      throughput_kept *= weight_kept;
+    }
     if (is_zero(throughput) && is_zero(throughput_kept)) {
       /* Nothing left to store. Stop here instead of following the photon through every
        * transparent surface up to the bounce limit (e.g. alpha cards). */
@@ -2829,6 +2927,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         }
         throughput /= continuation;
         throughput_kept /= continuation;
+        throughput_uncut /= continuation;
       }
     }
 
