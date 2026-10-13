@@ -112,12 +112,48 @@
  * room 4 pixels are 39% darker than path tracing and a face seen through the glass 2% darker.
  * Workaround: a finer mesh, or Bump Map Correction off on the caster's material.
  *
- * Limit: OSL's singular reflection() and refraction() closures are never cut, so caustics through
- * them are counted twice, by camera paths and by photons.
+ * Closures the cut never touches. The cut drops glossy and transmission closures for diffuse rays,
+ * but not all of them: SVM's hair closures (Hair BSDF, Principled Hair) stay, and with Open
+ * Shading Language the singular reflection() and refraction(), a smooth thin glass without
+ * transmission and phong_ramp() (osl_closure_skip() tests the glossy label only; OSL's hair
+ * closures are cut). A camera path that bounces off one of these after a diffuse bounce goes on
+ * by a glossy or transmission ray, so without the cut at its next vertex: path tracing keeps the
+ * caustics made or seen by way of them, as in stock, and photons must not store that light. So a
+ * photon carries a third throughput, what a camera path with the cut gets when it arrives by a
+ * glossy or transmission ray after a diffuse bounce (uncut: no cut at the photon's last vertex,
+ * the cut again after each diffuse bounce beyond it, no gather). At every vertex the kept and
+ * the uncut throughput continue from the kept one for the share of the camera path's sampling
+ * toward the light side that makes a diffuse ray, and from the uncut one for the rest
+ * (photon_camera_side_glossy_share()); the kept shading says which closures are left, so there
+ * is no list of types. Transparent closures and ray portals keep the ray's type. Diffuse,
+ * translucent, sheen, velvet and toon diffuse closures are never cut either, and make the
+ * diffuse rays after which the cut applies.
  *
- * Limit: SVM hair closures are never cut, so a camera path continues uncut after a hair bounce,
- * while photons always apply the cut there: caustics seen via hair are counted twice (OSL hair
- * closures are cut).
+ * Subsurface scattering. A camera path that picks a subsurface closure walks inside the object
+ * and comes out at an exit point, where stock sets up a diffuse closure and collects the light
+ * that arrives there. If no diffuse bounce came before the entry, that exit point is the path's
+ * first diffuse vertex: it gathers there, with the exit's closure and the path's throughput (the
+ * second photon block in integrate_surface()), and the ray sampled from the exit is a diffuse ray,
+ * so the cut applies from there on. The gather at the entry point serves the surface's own
+ * diffuse closures. Photons are stored on every surface with a diffuse closure or a BSSRDF.
+ * Burley subsurface is a diffuse closure for a camera path after a diffuse bounce
+ * (bssrdf_setup()), so for photons too: they are stored and bounce on. Limit: Random Walk shows a
+ * BSSRDF to the photon, which is stored and stops if it picks it. The light that a Random Walk
+ * surface scatters back out or lets through makes no caustics further on (a glass on a marble
+ * table gets no caustic from the light the marble scatters), and neither does caustic light that
+ * crosses such an object: both need the walk run from the light's side.
+ *
+ * Ray portals. A photon that picks a Ray Portal closure goes on from the closure's position along
+ * its direction, with the closure's weight over the probability of picking it, as a camera path
+ * does (integrate_surface_ray_portal()), and counts it as a transparent bounce. Light sampling's
+ * shadow ray is blocked by a portal (shade_shadow.h) and a camera ray that comes out of one hits
+ * a light with weight one (PATH_RAY_MIS_SKIP), so through a portal before its first scattering
+ * vertex a photon carries only the light of BSDF-sampled rays, unweighted. Coming out at another
+ * place, the photon doesn't hit the surface it comes out on. Limit: this is the reverse of a
+ * camera path only for portals in matching pairs (A sends to B, B sends back along the opposite
+ * direction with the same weight), with constant emission and no Soft Falloff for a light seen
+ * through one. Through a one-way portal photons carry light where camera paths get none, and
+ * the other way round.
  *
  * Bounce limits (Light Paths and a light's Max Bounces).
  * A caustic path is a camera path read backwards. The camera path reaches the photon's surface xn,
@@ -197,9 +233,11 @@
  * Volumes. A photon carries a volume stack as camera paths do. It starts with the world's volume
  * and, for an emitter that may lie inside a volume object (bounds, decided on the host), the
  * volume objects around its start point, found by stock's tracing (photon_volume_stack_init());
- * it enters or leaves a volume where it crosses a volume-only boundary and at every transmission
- * through a surface whose shader has a volume (volume_stack_enter_exit()). Every segment, kept and
- * full throughput alike, is multiplied by the transmittance that stock's shadow ray gets through
+ * a mesh emitter whose own material has a volume is inside it exactly when the photon leaves on
+ * the back of its triangle (photon_volume_stack_set_emitter()). It enters or leaves a volume
+ * where it crosses a volume-only boundary and at every transmission through a surface whose
+ * shader has a volume (volume_stack_enter_exit()). Every segment, every throughput alike, is
+ * multiplied by the transmittance that stock's shadow ray gets through
  * the same volumes (photon_volume_transmittance(), which calls
  * integrate_transparent_volume_shadow()): exact for homogeneous volumes, an unbiased estimate by
  * null scattering for heterogeneous ones, ray marching with Volumes > Biased. Light sampling at
@@ -211,6 +249,11 @@
  * homogeneous world volume lets none of their light through in the channels it attenuates at all
  * (no photons), a heterogeneous one gets stock's estimate over that infinite segment (density
  * samples spread along it). Scenes without volumes do none of this (KERNEL_FEATURE_VOLUME).
+ *
+ * Stock difference (decision D39): where a lamp or the world is reached from inside a volume,
+ * stock's Russian roulette darkens the BSDF-sampled share of its light, so photons read brighter
+ * than path tracing there (the caustic by 26% in a test with absorbing fog around the scene).
+ * Path-traced references for such scenes need Min Light Bounces high.
  *
  * Photons are dimmed by volumes, never scattered. A volume scatter on a camera path clears the
  * Diffuse visibility bit (path_state_next()), so the cut doesn't apply after one, and the gather
@@ -269,9 +312,7 @@
  *   Multiple Importance off.
  *
  * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
- * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible).
- * Photons are also stored on Burley subsurface surfaces (diffuse after a diffuse bounce), which
- * camera paths don't gather from yet: wasted photons, no bias. */
+ * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible). */
 
 #pragma once
 
