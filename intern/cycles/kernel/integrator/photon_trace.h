@@ -148,7 +148,10 @@
  * and the light a marble table scatters back out makes its caustics (a glass on it). What the
  * stand-in gets wrong: light that crosses a thin or backlit object comes out on the lit side
  * instead of the far one, the spread over the scattering radius is missing, and so is the walk's
- * loss on open meshes.
+ * loss on open meshes; the walk's interface (its IOR and Fresnel) is ignored, and the stand-in's
+ * sample weight is the weight's average, where stock's BSSRDF has the average times its scattering
+ * channels (usually 3, bssrdf_setup()), so next to other closures it is picked less often than a
+ * camera path picks the walk.
  *
  * Ray portals. A photon that picks a Ray Portal closure goes on from the closure's position along
  * its direction, with the closure's weight over the probability of picking it, as a camera path
@@ -280,12 +283,15 @@
  * of every time. That is exact when the light side holds still during the shutter (the lights,
  * casters and receiver: a camera moving through a still scene) or the camera side does (the
  * camera, the receiver and what lies between them: moving or deforming glass, a moving glowing
- * mesh, seen by a still camera on a still floor). Limits: when both sides move (a tracking shot
- * that follows moving glass) the caustic is smeared along the glass's path and again by the
- * camera; a receiver that moves along its normal (a rising floor) gets a darker caustic, since
- * photons of other times land above or below the disk the camera path gathers in; with rolling
- * shutter a photon's time is that of a random image row, so each row gets the frame's mix of
- * times instead of its own. Without motion blur every photon's time is 0.5, as for camera rays.
+ * mesh, seen by a still camera on a still floor, not through that glass). Limits: when both sides
+ * move (a tracking shot that follows moving glass, or a caustic seen through the moving glass
+ * itself, which is on both sides) the caustic is smeared along the glass's path and again by the
+ * camera side; a receiver that moves along its normal (a rising floor) loses the caustic once it
+ * moves farther than the gather's half thickness, since photons of other times land above or
+ * below the disk the camera path gathers in; with rolling shutter a photon's time is that of a
+ * random image row, so each row gets the frame's mix of times instead of its own, and with a
+ * render border that mix is still the full frame's. Without motion blur every photon's time is
+ * 0.5, as for camera rays.
  *
  * Photons are dimmed by volumes, never scattered. A volume scatter on a camera path clears the
  * Diffuse visibility bit (path_state_next()), so the cut doesn't apply after one, and the gather
