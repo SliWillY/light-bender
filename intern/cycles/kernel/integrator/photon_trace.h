@@ -456,6 +456,10 @@ struct PhotonLight {
   /* The light has shadow linking: camera paths reach it by a BSDF-sampled ray through a dedicated
    * shadow ray (photon_light_segment_kinds_seeing()). */
   bool shadow_linked;
+  /* The photon passed a ray portal before its first scattering vertex. A camera path there
+   * reaches the light through the portal only by a BSDF-sampled ray, and a ray that comes out of
+   * a portal hits a light with weight one (PATH_RAY_MIS_SKIP, path_state_next()). */
+  bool via_portal;
   /* Probability that the photon aims at the casters (KernelPhotonEmit::light_aim_probability);
    * zero without casters, and for a light that can't reach any. */
   float aim_probability;
@@ -1966,6 +1970,15 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
      * scene still gets the world's light, with the same weight. */
     eval_nee = zero_spectrum();
   }
+  if (light->via_portal) {
+    /* Through a ray portal: hits only, with weight one, of a light that rays can hit. */
+    if (!light->is_mesh && !light->is_world && !light->is_delta &&
+        !(light->shader_flags & SHADER_USE_MIS))
+    {
+      return zero_spectrum();
+    }
+    return (pdf > 0.0f) ? eval * (pdf_visible / pdf) : zero_spectrum();
+  }
   if ((light->is_mesh || light->is_world) && !(light->shader_flags & SHADER_USE_MIS)) {
     /* Only BSDF-sampled rays reach this side of the triangle, or a world without a background
      * light. */
@@ -2242,6 +2255,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.u = 0.0f;
   light.v = 0.0f;
   light.leaves_back = false;
+  light.via_portal = false;
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
   uint light_kinds = PHOTON_KINDS_ALL;
 
@@ -2432,6 +2446,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput_uncut *= transmittance;
     }
 #endif
+    /* Only the segment out of a ray portal starts off its origin. */
+    ray.tmin = 0.0f;
 
     ShaderData sd;
     shader_setup_from_ray(kg, &sd, &ray, &isect);
@@ -2597,8 +2613,63 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       break;
     }
     if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
-      /* Ray portals come later. */
-      break;
+      /* A ray portal: go on from the closure's position along its direction, with the closure's
+       * weight over the probability of picking it, as a camera path does
+       * (integrate_surface_ray_portal()), and count it as a transparent bounce
+       * (path_state_next()). The cut doesn't touch portals and the ray keeps its type, so all
+       * throughputs get the same factor. That is the camera path's weight only if the portal at
+       * the other end sends back here with the same weight (see the top). */
+      const ccl_private RayPortalClosure *pc = (const ccl_private RayPortalClosure *)sc;
+      float sum_sample_weight = 0.0f;
+      for (int i = 0; i < sd.num_closure; i++) {
+        if (CLOSURE_IS_BSDF_OR_BSSRDF(sd.closure[i].type)) {
+          sum_sample_weight += sd.closure[i].sample_weight;
+        }
+      }
+      if (!(pc->sample_weight > 0.0f)) {
+        break;
+      }
+      const Spectrum portal_weight = pc->weight * (sum_sample_weight / pc->sample_weight);
+      throughput *= portal_weight;
+      throughput_kept *= portal_weight;
+      throughput_uncut *= portal_weight;
+
+      /* Only the kinds that see the surface take the portal. Light sampling's shadow ray doesn't:
+       * it is blocked here, also on its way to a shadow-linked light. */
+      kinds = seen;
+      if (!scattered) {
+        kinds &= light.shadow_linked ? 0u : ~uint(PHOTON_KIND_SHADOW);
+        light.via_portal = true;
+        record_flags |= PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT;
+      }
+      if (!kinds) {
+        break;
+      }
+      record_transparent++;
+      transparent_bounce++;
+      if (record_transparent > max(kernel_data.integrator.transparent_max_bounce, 1)) {
+        break;
+      }
+      if (emit->casters_selected && photon_surface_is_caster(kg, &sd)) {
+        via_caster = true;
+      }
+#ifdef __VOLUME__
+      if (use_volumes) {
+        /* A portal bounce is a transmission for the surface's volume (integrate_surface()). */
+        volume_stack_enter_exit<true>(kg, volume_state, &sd);
+      }
+#endif
+      const bool moved = len_squared(sd.P - pc->P) > 1e-9f;
+      ray.P = moved ? pc->P : integrate_surface_ray_offset(kg, &sd, pc->P, pc->D);
+      ray.D = pc->D;
+      /* From another place the photon may hit the same polygon again, but not the surface it
+       * comes out on: that is the portal at the other end, which the camera path hits as its
+       * portal bounce and which the weight above stands for. */
+      ray.tmin = moved ? 1e-5f * max(1.0f, reduce_max(fabs(ray.P))) : 0.0f;
+      ray.tmax = FLT_MAX;
+      ray.self.object = moved ? OBJECT_NONE : sd.object;
+      ray.self.prim = moved ? PRIM_NONE : sd.prim;
+      continue;
     }
 
     BsdfEval sample_eval ccl_optional_struct_init;
