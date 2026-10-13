@@ -127,7 +127,10 @@
  * (photon_camera_side_glossy_share()); the kept shading says which closures are left, so there
  * is no list of types. Transparent closures and ray portals keep the ray's type. Diffuse,
  * translucent, sheen, velvet and toon diffuse closures are never cut either, and make the
- * diffuse rays after which the cut applies.
+ * diffuse rays after which the cut applies. Only scenes with such a closure (SVM hair closures, or
+ * Open Shading Language, KernelPhotonEmit::cut_keeps_glossy) compute that share. Limit: the share
+ * counts every glossy sample, whichever ray kinds see the previous vertex, so with object ray
+ * visibility, a vertex with both kinds of lobes and hair or OSL together it can be off.
  *
  * Subsurface scattering. A camera path that picks a subsurface closure walks inside the object
  * and comes out at an exit point, where stock sets up a diffuse closure and collects the light
@@ -137,11 +140,14 @@
  * so the cut applies from there on. The gather at the entry point serves the surface's own
  * diffuse closures. Photons are stored on every surface with a diffuse closure or a BSSRDF.
  * Burley subsurface is a diffuse closure for a camera path after a diffuse bounce
- * (bssrdf_setup()), so for photons too: they are stored and bounce on. Limit: Random Walk shows a
- * BSSRDF to the photon, which is stored and stops if it picks it. The light that a Random Walk
- * surface scatters back out or lets through makes no caustics further on (a glass on a marble
- * table gets no caustic from the light the marble scatters), and neither does caustic light that
- * crosses such an object: both need the walk run from the light's side.
+ * (bssrdf_setup()), so for photons too: they are stored and bounce on. Photons don't run Random
+ * Walk either: it becomes a diffuse closure with the BSSRDF's weight and normal (decision D41,
+ * photon_bssrdf_to_diffuse()), on the photon's side and on the camera side of each vertex alike,
+ * so a photon is stored there and bounces on as off a diffuse surface. Nothing is counted twice,
+ * and the light a marble table scatters back out makes its caustics (a glass on it). What the
+ * stand-in gets wrong: light that crosses a thin or backlit object comes out on the lit side
+ * instead of the far one, the spread over the scattering radius is missing, and so is the walk's
+ * loss on open meshes.
  *
  * Ray portals. A photon that picks a Ray Portal closure goes on from the closure's position along
  * its direction, with the closure's weight over the probability of picking it, as a camera path
@@ -151,9 +157,11 @@
  * vertex a photon carries only the light of BSDF-sampled rays, unweighted. Coming out at another
  * place, the photon doesn't hit the surface it comes out on. Limit: this is the reverse of a
  * camera path only for portals in matching pairs (A sends to B, B sends back along the opposite
- * direction with the same weight), with constant emission and no Soft Falloff for a light seen
- * through one. Through a one-way portal photons carry light where camera paths get none, and
- * the other way round.
+ * direction with the same weight). A camera path reaches the light by the ray that leaves the
+ * portal on the light's side, so through a portal before the first scattering vertex a Soft
+ * Falloff light and a light shader that isn't constant are evaluated where the photon met that
+ * portal (photon_light_connect() from there). Through a one-way portal photons carry light where
+ * camera paths get none, and the other way round.
  *
  * Bounce limits (Light Paths and a light's Max Bounces).
  * A caustic path is a camera path read backwards. The camera path reaches the photon's surface xn,
@@ -234,10 +242,11 @@
  * and, for an emitter that may lie inside a volume object (bounds, decided on the host), the
  * volume objects around its start point, found by stock's tracing (photon_volume_stack_init());
  * a mesh emitter whose own material has a volume is inside it exactly when the photon leaves on
- * the back of its triangle (photon_volume_stack_set_emitter()). It enters or leaves a volume
- * where it crosses a volume-only boundary and at every transmission through a surface whose
- * shader has a volume (volume_stack_enter_exit()). Every segment, every throughput alike, is
- * multiplied by the transmittance that stock's shadow ray gets through
+ * the back of its triangle (photon_volume_stack_set_emitter()), which holds for a closed mesh: an
+ * open emissive mesh with a volume dims the photons that leave its back side. It enters or
+ * leaves a volume where it crosses a volume-only boundary and at every transmission through a
+ * surface whose shader has a volume (volume_stack_enter_exit()). Every segment, every throughput
+ * alike, is multiplied by the transmittance that stock's shadow ray gets through
  * the same volumes (photon_volume_transmittance(), which calls
  * integrate_transparent_volume_shadow()): exact for homogeneous volumes, an unbiased estimate by
  * null scattering for heterogeneous ones, ray marching with Volumes > Biased. Light sampling at
@@ -254,6 +263,28 @@
  * stock's Russian roulette darkens the BSDF-sampled share of its light, so photons read brighter
  * than path tracing there (the caustic by 26% in a test with absorbing fog around the scene).
  * Path-traced references for such scenes need Min Light Bounces high.
+ *
+ * Stock difference (decision D40): for rough refraction stock's light-sampled result is brighter
+ * than its own BSDF-hit result (bsdf_microfacet_eval() returns light for direction pairs no
+ * microfacet refracts; a frosted pane at roughness 0.6 casts a 6% brighter caustic). Photons equal
+ * the hit result, so against a lamp they read darker by that amount. References for rough-glass
+ * casters use an emitter without light sampling.
+ *
+ * Motion blur (decision D42). With motion blur on, each photon draws its own time once, from the
+ * camera's shutter distribution (photon_time_sample()), and uses it everywhere a time goes: its
+ * rays, the shading at its vertices, the emitter's shading, a mesh emitter's triangle and the
+ * light connection at its first scattering vertex, and the volume stack at its start. Lamps and
+ * the world have no motion in Cycles (KernelLight has no motion, light sampling no time), only
+ * their shaders see the time. The gather ignores time: a camera path at time t collects photons
+ * of every time. That is exact when the light side holds still during the shutter (the lights,
+ * casters and receiver: a camera moving through a still scene) or the camera side does (the
+ * camera, the receiver and what lies between them: moving or deforming glass, a moving glowing
+ * mesh, seen by a still camera on a still floor). Limits: when both sides move (a tracking shot
+ * that follows moving glass) the caustic is smeared along the glass's path and again by the
+ * camera; a receiver that moves along its normal (a rising floor) gets a darker caustic, since
+ * photons of other times land above or below the disk the camera path gathers in; with rolling
+ * shutter a photon's time is that of a random image row, so each row gets the frame's mix of
+ * times instead of its own. Without motion blur every photon's time is 0.5, as for camera rays.
  *
  * Photons are dimmed by volumes, never scattered. A volume scatter on a camera path clears the
  * Diffuse visibility bit (path_state_next()), so the cut doesn't apply after one, and the gather
@@ -1484,10 +1515,10 @@ ccl_device_inline float photon_transparent_pick_pdf(const ccl_private ShaderData
 }
 
 /* Random Walk subsurface scattering as a diffuse closure of the same weight and normal (decision
- * D41), as stock replaces Christensen-Burley after a diffuse bounce (bssrdf_setup()): photons don't
- * run the walk, so they bounce off such a surface diffusely, on its own side, and a camera path's
- * walk is read the same way at the photon's vertices. Burley is a diffuse closure here already,
- * since photons shade with PATH_RAY_DIFFUSE_ANCESTOR: only Random Walk sets SR_BSSRDF. */
+ * D41), as stock replaces Christensen-Burley after a diffuse bounce (bssrdf_setup()): photons
+ * don't run the walk, so they bounce off such a surface diffusely, on its own side, and a camera
+ * path's walk is read the same way at the photon's vertices. Burley is a diffuse closure here
+ * already, since photons shade with PATH_RAY_DIFFUSE_ANCESTOR: only Random Walk sets SR_BSSRDF. */
 ccl_device_inline void photon_bssrdf_to_diffuse(ccl_private ShaderData *sd)
 {
   if (!(sd->runtime_flag & SR_BSSRDF)) {
@@ -2909,8 +2940,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * ray type swaps closures, which takes a Light Path node. OSL's cut never touches singular
        * closures (osl_closure_skip() tests the glossy label only): reflection(), refraction() and
        * a smooth thin glass without transmission stay, while the smooth microfacet closures are
-       * cut as glossy. If the kept shading still has the picked closure's type, the kept share of that
-       * type's weight wasn't cut. */
+       * cut as glossy. If the kept shading still has the picked closure's type, the kept share of
+       * that type's weight wasn't cut. */
       weight_kept = zero_spectrum();
       if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
           (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
