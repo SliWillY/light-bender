@@ -337,6 +337,8 @@
 #include "kernel/sample/mapping.h"
 #include "kernel/sample/sobol_burley.h"
 
+#include "kernel/util/lookup_table.h"
+
 CCL_NAMESPACE_BEGIN
 
 /* Upper bound on surface interactions along one photon path, transparent ones included. */
@@ -376,6 +378,10 @@ enum PhotonRandomDimension {
   /* Which triangle of a mesh emitter (photon_emit_mesh_light()), after every step's dimension.
    * Drawn only by photons of mesh emitters. */
   PHOTON_RNG_TRIANGLE = PHOTON_RNG_PASS_BASE + PHOTON_MAX_PATH_STEPS,
+
+  /* The photon's time and, with rolling shutter, the image row it stands for
+   * (photon_time_sample()). Drawn only with motion blur on. */
+  PHOTON_RNG_TIME = PHOTON_RNG_TRIANGLE + 1,
 };
 
 /* The entry of a CDF of num + 1 values from 0 to 1 that rand falls in: the first i with
@@ -420,6 +426,35 @@ ccl_device_inline float3 photon_rng_3D(const ccl_private KernelPhotonEmit *emit,
 ccl_device_inline uint photon_rng_bounce(const int bounce, const uint dimension)
 {
   return PHOTON_RNG_BOUNCE_BASE + uint(bounce) * PHOTON_RNG_BOUNCE_NUM + dimension;
+}
+
+/* The photon's time (decision D42): with motion blur on, drawn once from the camera's shutter
+ * distribution, the table camera_sample() reads, and with rolling shutter for a row picked
+ * uniformly, by camera_sample()'s formula: over all photons, the frame's mix of times. Without
+ * motion blur 0.5, as for camera rays. */
+ccl_device_inline float photon_time_sample(KernelGlobals kg,
+                                           const ccl_private KernelPhotonEmit *emit,
+                                           const uint photon_index)
+{
+  if (kernel_data.cam.shuttertime == -1.0f) {
+    return 0.5f;
+  }
+  const float2 rand = photon_rng_2D(emit, photon_index, PHOTON_RNG_TIME);
+  float time = lookup_table_read(
+      kg, rand.x, kernel_data.cam.shutter_table_offset, SHUTTER_TABLE_SIZE);
+  if (kernel_data.cam.rolling_shutter_type) {
+    const int height = kernel_data.cam.height;
+    const int y = min(int(rand.y * float(height)), height - 1);
+    const float row_time = 1.0f - float(y) / height;
+    const float duration = kernel_data.cam.rolling_shutter_duration;
+    if (duration != 0.0f) {
+      time = (time - 0.5f) * duration + (row_time - 0.5f) * (1.0f - duration) + 0.5f;
+    }
+    else {
+      time = row_time;
+    }
+  }
+  return time;
 }
 
 ccl_device_inline void photon_emit_ray(ccl_private Ray *ray,
@@ -507,6 +542,8 @@ struct PhotonLight {
   /* Start and direction of the photon's first segment. */
   float3 P;
   float3 D;
+  /* The photon's time in the shutter, for every ray, shading and emission (decision D42). */
+  float time;
 };
 
 /* The light's shader in the photon's power at emission, for a photon leaving P along D: a constant
@@ -893,7 +930,7 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
   }
 
   /* Radiance leaving P in direction D, exactly as a camera path arriving along -D sees it. */
-  const float time = 0.5f;
+  const float time = light->time;
   const LightEval light_eval = area_light_eval_from_intersection(klight, P + D, -D, 1.0f);
   if (light_eval.eval_fac == 0.0f) {
     return false;
@@ -920,7 +957,7 @@ ccl_device_inline void photon_mesh_light_setup(KernelGlobals kg,
                                                ccl_private ShaderData *emission_sd)
 {
   Ray camera_ray ccl_optional_struct_init;
-  photon_emit_ray(&camera_ray, P, -light->D, 0.5f);
+  photon_emit_ray(&camera_ray, P, -light->D, light->time);
   camera_ray.tmax = t;
 
   Intersection isect ccl_optional_struct_init;
@@ -1017,7 +1054,7 @@ ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
   const int prim = emit->mesh_prims[emitter->prim_offset + index];
 
   /* The triangle in world space, as triangle_light_sample() has it. */
-  const float time = 0.5f;
+  const float time = light->time;
   float3 V[3];
   triangle_world_space_vertices(kg, object, prim, time, V);
   float3 N0 = cross(V[1] - V[0], V[2] - V[0]);
@@ -1186,7 +1223,7 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
     }
   }
 
-  const float time = 0.5f;
+  const float time = light->time;
   const float factor = line_area / (pdf_direction * light_pdf) * emit->inv_num_paths;
   if (radius > 0.0f && !klight->spot.is_sphere) {
     /* Soft Falloff: the light is evaluated by photon_light_connect(). */
@@ -1270,7 +1307,7 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
     return false;
   }
 
-  const float time = 0.5f;
+  const float time = light->time;
   Spectrum emission;
   if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
     return false;
@@ -1395,7 +1432,7 @@ ccl_device bool photon_emit_world(KernelGlobals kg,
     return false;
   }
 
-  const float time = 0.5f;
+  const float time = light->time;
   Spectrum emission = zero_spectrum();
   if (!surface_shader_constant_emission(kg, kernel_data.background.surface_shader, &emission)) {
     ShaderDataTinyStorage emission_sd_storage;
@@ -1938,7 +1975,8 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
       *eval = photon_mesh_light_shader_eval(kg, state, light, P, *t);
       return !is_zero(*eval);
     }
-    if (light_sample_shader_eval_forward(kg, state, light->id, P, -light->D, *t, 0.5f, *eval) !=
+    if (light_sample_shader_eval_forward(
+            kg, state, light->id, P, -light->D, *t, light->time, *eval) !=
         SHADER_EVAL_OK)
     {
       /* SHADER_EVAL_CACHE_MISS, which never happens on CPU. On GPU the photon must be retried
@@ -1950,7 +1988,7 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
 
   const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
   Ray camera_ray ccl_optional_struct_init;
-  photon_emit_ray(&camera_ray, P, -light->D, 0.5f);
+  photon_emit_ray(&camera_ray, P, -light->D, light->time);
   float t_light = 0.0f;
   const bool hit = (klight->type == LIGHT_SPOT) ?
                        spot_light_intersect(klight, &camera_ray, &t_light) :
@@ -2332,6 +2370,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.v = 0.0f;
   light.leaves_back = false;
   light.via_portal = false;
+  light.time = photon_time_sample(kg, emit, photon_index);
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
   uint light_kinds = PHOTON_KINDS_ALL;
 
