@@ -1446,6 +1446,27 @@ ccl_device_inline float photon_transparent_pick_pdf(const ccl_private ShaderData
   return (sum_sample_weight > 0.0f) ? sum_transparent / sum_sample_weight : 0.0f;
 }
 
+/* Random Walk subsurface scattering as a diffuse closure of the same weight and normal (decision
+ * D41), as stock replaces Christensen-Burley after a diffuse bounce (bssrdf_setup()): photons don't
+ * run the walk, so they bounce off such a surface diffusely, on its own side, and a camera path's
+ * walk is read the same way at the photon's vertices. Burley is a diffuse closure here already,
+ * since photons shade with PATH_RAY_DIFFUSE_ANCESTOR: only Random Walk sets SR_BSSRDF. */
+ccl_device_inline void photon_bssrdf_to_diffuse(ccl_private ShaderData *sd)
+{
+  if (!(sd->runtime_flag & SR_BSSRDF)) {
+    return;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSSRDF(sc->type)) {
+      /* What bsdf_diffuse_setup() makes of the weight; the closure's base holds N. */
+      sc->type = CLOSURE_BSDF_DIFFUSE_ID;
+      sc->sample_weight = fabsf(average(sc->weight));
+    }
+  }
+  sd->runtime_flag = (sd->runtime_flag & ~SR_BSSRDF) | SR_BSDF | SR_BSDF_HAS_EVAL;
+}
+
 /* Set up and shade the photon's vertex as a path arriving along `ray` sees it, with the photon's
  * wavelength and as reached by a diffuse reflection. */
 ccl_device_inline void photon_shade(KernelGlobals kg,
@@ -1465,6 +1486,7 @@ ccl_device_inline void photon_shade(KernelGlobals kg,
 #endif
   surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
       kg, state, sd, nullptr, visibility, PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR);
+  photon_bssrdf_to_diffuse(sd);
 #ifndef __SPECTRAL__
   (void)rand_wavelength;
 #endif
@@ -2562,6 +2584,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                                           PATH_RAY_VISIBILITY_NONE,
                                                           PATH_RAY_REFLECT |
                                                               PATH_RAY_DIFFUSE_ANCESTOR);
+    photon_bssrdf_to_diffuse(&sd);
 
 #ifdef __SPECTRAL__
     if ((sd.runtime_flag & SR_BSDF_HAS_DISPERSION) && !spectral) {
@@ -2584,7 +2607,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * Stored on surfaces with a diffuse closure and on subsurface surfaces: a camera path gathers
      * at the exit point of its walk, with the diffuse closure stock sets up there
      * (integrate_surface()). Burley subsurface is a diffuse closure here already, as for a camera
-     * path after a diffuse bounce (bssrdf_setup()). */
+     * path after a diffuse bounce (bssrdf_setup()), and Random Walk becomes one
+     * (photon_bssrdf_to_diffuse()). */
     const bool store = (!emit->casters_selected ||
                         (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))) &&
                        (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
@@ -2662,8 +2686,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
     const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
     if (!CLOSURE_IS_BSDF(sc->type)) {
-      /* Random Walk subsurface scattering: the photon was stored above and stops. The light that
-       * would cross the object and light other surfaces is lost (see the top). */
+      /* A BSSRDF, which photon_bssrdf_to_diffuse() leaves none of. */
       break;
     }
     if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
