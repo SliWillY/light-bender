@@ -400,7 +400,9 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
  * object with a volume, as Camera::device_update_volume() decides it for the camera. Only their
  * photons find the volume objects around their start point by tracing
  * (photon_volume_stack_init()); the others start with the world's volume alone. Suns and the
- * world start outside the scene's bounds, which hold every object photons can hit. */
+ * world start outside the scene's bounds, which hold every object photons can hit. A mesh
+ * emitter's own volume doesn't count: the kernel tells from the side a photon leaves on whether
+ * it starts inside (photon_volume_stack_set_emitter()). */
 static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData &data)
 {
   const DeviceScene &dscene = scene->dscene;
@@ -409,18 +411,23 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
   data.light_in_volume.assign(num_lights, false);
   data.mesh_in_volume.assign(data.mesh_emitters.size(), false);
   vector<BoundBox> volumes;
-  for (const Object *object : scene->objects) {
+  vector<int> volume_objects;
+  for (size_t i = 0; i < scene->objects.size(); i++) {
+    const Object *object = scene->objects[i];
     const Geometry *geometry = object->get_geometry();
     if (geometry && geometry->has_volume && object->bounds.valid()) {
       volumes.push_back(object->bounds);
+      volume_objects.push_back(int(i));
     }
   }
   if (volumes.empty()) {
     return;
   }
-  auto overlaps_volume = [&](const BoundBox &bounds) {
-    for (BoundBox volume : volumes) {
-      if (volume.intersects(bounds)) {
+  auto overlaps_volume = [&](const BoundBox &bounds, const int own_object) {
+    for (size_t i = 0; i < volumes.size(); i++) {
+      /* BoundBox::intersects() isn't const. */
+      BoundBox &volume = volumes[i];
+      if (volume_objects[i] != own_object && volume.intersects(bounds)) {
         return true;
       }
     }
@@ -442,10 +449,11 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
     /* A margin, so that rounding can't put a light on a volume's boundary outside. */
     extent += make_float3(1e-4f * (1.0f + reduce_max(fabs(float3(klight.co)))));
     data.light_in_volume[i] = overlaps_volume(
-        BoundBox(float3(klight.co) - extent, float3(klight.co) + extent));
+        BoundBox(float3(klight.co) - extent, float3(klight.co) + extent), OBJECT_NONE);
   }
   for (size_t i = 0; i < data.mesh_emitters.size(); i++) {
-    data.mesh_in_volume[i] = overlaps_volume(scene->objects[data.mesh_emitters[i].object]->bounds);
+    const int object = data.mesh_emitters[i].object;
+    data.mesh_in_volume[i] = overlaps_volume(scene->objects[object]->bounds, object);
   }
 }
 

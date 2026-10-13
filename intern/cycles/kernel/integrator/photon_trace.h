@@ -433,6 +433,9 @@ struct PhotonLight {
   int prim;
   float u;
   float v;
+  /* A mesh emitter: the photon leaves on the back of its triangle, the side of the volume if the
+   * emitter's material has one. */
+  bool leaves_back;
   /* The world (photon_emit_world()): `id` is its background light, or LAMP_NONE if it has none.
    * Camera paths get its light by BSDF-sampled rays that leave the scene, if the world is visible
    * to their ray type, and by light sampling only with SHADER_USE_MIS. */
@@ -1039,6 +1042,7 @@ ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
   light->prim = prim;
   light->u = u;
   light->v = v;
+  light->leaves_back = (dot(D, N0) < 0.0f);
 
   *power = emission *
            (cos_light * area / (triangle_pdf * pdf_direction * light_pdf) * emit->inv_num_paths);
@@ -2084,6 +2088,38 @@ ccl_device void photon_volume_stack_init(KernelGlobals kg,
   integrator_state_write_shadow_volume_stack(shadow_state, index, end);
 }
 
+/* A mesh emitter whose own material has a volume (a bulb of tinted glass, glowing liquid): its
+ * photons start on the volume's boundary, where the trace above can't tell the side, and the
+ * host doesn't count the emitter's own bounds. A photon is inside the emitter's volume exactly if
+ * it leaves on the back of its triangle, as a camera path's ray that hits the triangle from that
+ * side is, and its shadow ray to it. */
+ccl_device void photon_volume_stack_set_emitter(KernelGlobals kg,
+                                                IntegratorShadowState shadow_state,
+                                                const int object,
+                                                const int shader,
+                                                const bool inside)
+{
+  int size = 0;
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(shadow_state, i);
+    if (entry.shader == SHADER_NONE) {
+      break;
+    }
+    if (entry.object != object) {
+      if (size != i) {
+        integrator_state_write_shadow_volume_stack(shadow_state, size, entry);
+      }
+      size++;
+    }
+  }
+  if (inside && size < kernel_data.volume_stack_size - 1) {
+    const VolumeStack own = {object, shader};
+    integrator_state_write_shadow_volume_stack(shadow_state, size++, own);
+  }
+  const VolumeStack end = {OBJECT_NONE, SHADER_NONE};
+  integrator_state_write_shadow_volume_stack(shadow_state, size, end);
+}
+
 /* Transmittance of the volumes on the photon's stack along `ray` from ray->tmin to tmax: what
  * stock gives a shadow ray over the same segment and stack
  * (integrate_transparent_volume_shadow()): exact for homogeneous volumes, else by null scattering
@@ -2159,6 +2195,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.prim = PRIM_NONE;
   light.u = 0.0f;
   light.v = 0.0f;
+  light.leaves_back = false;
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
   uint light_kinds = PHOTON_KINDS_ALL;
 
@@ -2264,6 +2301,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                              ray.P,
                              ray.time,
                              !light.is_distant && emit->light_volume_init[light_index]);
+    if (light.is_mesh) {
+      const int shader = kernel_data_fetch(tri_shader, light.prim) & SHADER_MASK;
+      if (kernel_data_fetch(shaders, shader).flags & SD_HAS_VOLUME) {
+        photon_volume_stack_set_emitter(
+            kg, volume_state, light.object, shader, light.leaves_back);
+      }
+    }
     if (light.is_distant && kernel_data.background.volume_shader != SHADER_NONE) {
       /* Stock's shadow ray to a sun or the world, and a ray that leaves the scene, run through
        * the world's volume to infinity. Photons start outside the scene's bounds, so they get
@@ -2350,23 +2394,24 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * carry light, one is picked as at a surface (object ray visibility, see the top). */
     if (sd.shader_flag & SD_HAS_ONLY_VOLUME) {
 #ifdef __VOLUME__
-      const uint seen = kinds &
-                        (scattered ?
-                             photon_bounce_kinds_seeing(kg, sd.object) :
-                             photon_light_segment_kinds_seeing(kg, &light, sd.object, sd.shader));
-      bool cross = (seen != 0);
-      if (seen && seen != kinds) {
-        const float rand_pass = photon_rng_1D(emit, photon_index, PHOTON_RNG_PASS_BASE + step);
-        cross = !(rand_pass < 0.5f);
-        throughput *= 2.0f;
-        throughput_kept *= 2.0f;
-      }
-      if (cross) {
-        kinds = seen;
-        volume_stack_enter_exit<true>(kg, volume_state, &sd);
-      }
-      else {
-        kinds &= ~seen;
+      if (use_volumes) {
+        const uint seen = kinds & (scattered ? photon_bounce_kinds_seeing(kg, sd.object) :
+                                               photon_light_segment_kinds_seeing(
+                                                   kg, &light, sd.object, sd.shader));
+        bool cross = (seen != 0);
+        if (seen && seen != kinds) {
+          const float rand_pass = photon_rng_1D(emit, photon_index, PHOTON_RNG_PASS_BASE + step);
+          cross = !(rand_pass < 0.5f);
+          throughput *= 2.0f;
+          throughput_kept *= 2.0f;
+        }
+        if (cross) {
+          kinds = seen;
+          volume_stack_enter_exit<true>(kg, volume_state, &sd);
+        }
+        else {
+          kinds &= ~seen;
+        }
       }
 #endif
       ray.P = sd.P;
