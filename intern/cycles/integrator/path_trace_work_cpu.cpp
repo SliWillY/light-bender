@@ -474,7 +474,7 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
   constexpr int max_photons_per_path = PHOTON_MAX_STORED_PER_PATH;
   const int num_chunks = divide_up(num_paths, chunk_size);
   vector<vector<KernelPhoton>> chunk_photons(num_chunks);
-  /* Paths that filled their buffer: the kernel ends a path there, so it may be cut short. */
+  /* Paths that the kernel ended with a full buffer and light left to store. */
   vector<int> chunk_num_capped(num_chunks, 0);
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
@@ -491,10 +491,11 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
       const int begin = chunk * chunk_size;
       const int end = min(begin + chunk_size, num_paths);
       for (int i = begin; i < end; i++) {
+        bool capped = false;
         const int num = kernels_.integrator_photon_trace(
-            kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path);
+            kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path, &capped);
         out.insert(out.end(), path_photons, path_photons + num);
-        if (num == max_photons_per_path) {
+        if (capped) {
           chunk_num_capped[chunk]++;
         }
       }

@@ -2389,15 +2389,16 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
 #endif
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
- * photons and returns how many it stored. The path ends when it has stored that many, so a return
- * value of `max_photons` tells the caller that the path may have been cut short. `state` is
- * scratch space for shader evaluation. */
+ * photons and returns how many it stored. A path that has light to store with the buffer full
+ * ends there and sets `*r_capped`, so the caller knows its later light is missing; otherwise
+ * `*r_capped` is left as it is. `state` is scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
                                        ccl_private KernelPhoton *photons,
-                                       const int max_photons)
+                                       const int max_photons,
+                                       ccl_private bool *r_capped)
 {
   if (emit->num_lights == 0) {
     return 0;
@@ -2722,12 +2723,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                        (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);
-    if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
+    if (store && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
           isfinite_safe(sd.Ng))
       {
+        if (num_stored == max_photons) {
+          /* The caller's buffer is full and this light can't be stored: stop tracing. */
+          *r_capped = true;
+          break;
+        }
         ccl_private KernelPhoton &photon = photons[num_stored++];
         photon.P = sd.P;
         photon.N = sd.Ng;
@@ -2742,10 +2748,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
         photon.light_flags = (uint(light.is_mesh ? light.object : light.id) & PHOTON_LIGHT_MASK) |
                              ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
-        if (num_stored == max_photons) {
-          /* The caller's buffer is full: nothing more can be stored, so stop tracing. */
-          break;
-        }
       }
     }
 

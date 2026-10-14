@@ -73,9 +73,8 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
   return uint8_t(min(max(count, 0), 255));
 }
 
-/* Most photons one photon path stores. The path ends when it has stored that many
- * (integrator_photon_trace()), so what it would have stored further on is missing; the render
- * logs how many paths ended there. */
+/* Most photons one photon path stores. A path that has more light to store ends there
+ * (integrator_photon_trace()), so that light is missing; the render logs how many paths did. */
 #define PHOTON_MAX_STORED_PER_PATH 64
 
 /* Hash grid over the photons of one pass, read by the gather. */

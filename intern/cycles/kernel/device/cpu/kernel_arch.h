@@ -29,13 +29,15 @@ KERNEL_INTEGRATOR_INIT_FUNCTION(init_from_camera);
 KERNEL_INTEGRATOR_INIT_FUNCTION(init_from_bake);
 KERNEL_INTEGRATOR_SHADE_FUNCTION(megakernel);
 
-/* Caustic photon pass: trace one photon path, returns the number of photons stored. */
+/* Caustic photon pass: trace one photon path, returns the number of photons stored and sets
+ * `*r_capped` if the path ended with light left to store. */
 int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobalsCPU *kg,
                                                        IntegratorStateCPU *state,
                                                        const KernelPhotonEmit *emit,
                                                        uint photon_index,
                                                        KernelPhoton *photons,
-                                                       int max_photons);
+                                                       int max_photons,
+                                                       bool *r_capped);
 
 #undef KERNEL_INTEGRATOR_FUNCTION
 #undef KERNEL_INTEGRATOR_INIT_FUNCTION

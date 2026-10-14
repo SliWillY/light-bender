@@ -40,7 +40,8 @@ class CPUKernels {
                                                                   const KernelPhotonEmit *emit,
                                                                   uint photon_index,
                                                                   KernelPhoton *photons,
-                                                                  int max_photons)>;
+                                                                  int max_photons,
+                                                                  bool *r_capped)>;
   IntegratorPhotonTraceFunction integrator_photon_trace;
 
   /* Shader evaluation. */

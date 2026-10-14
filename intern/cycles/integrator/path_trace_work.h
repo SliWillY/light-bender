@@ -167,8 +167,8 @@ class PathTraceWork {
     return false;
   }
   /* Trace `num_paths` photon paths and append the stored photons to `photons`, in an order that
-   * does not depend on threading. Returns the number of paths that stored as many photons as one
-   * path can store and ended there. */
+   * does not depend on threading. Returns the number of paths that had stored as many photons as
+   * one path can store and ended with light left to store. */
   virtual int trace_photons(const KernelPhotonEmit & /*emit*/,
                             const int /*num_paths*/,
                             vector<KernelPhoton> & /*photons*/)

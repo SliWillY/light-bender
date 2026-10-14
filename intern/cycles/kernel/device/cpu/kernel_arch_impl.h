@@ -88,7 +88,8 @@ int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobals
                                                        const KernelPhotonEmit *emit,
                                                        const uint photon_index,
                                                        KernelPhoton *photons,
-                                                       const int max_photons)
+                                                       const int max_photons,
+                                                       bool *r_capped)
 {
 #ifdef KERNEL_STUB
   STUB_ASSERT(KERNEL_ARCH, integrator_photon_trace);
@@ -98,9 +99,10 @@ int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobals
   (void)photon_index;
   (void)photons;
   (void)max_photons;
+  (void)r_capped;
   return 0;
 #else
-  return integrator_photon_trace(kg, state, emit, photon_index, photons, max_photons);
+  return integrator_photon_trace(kg, state, emit, photon_index, photons, max_photons, r_capped);
 #endif
 }
 
