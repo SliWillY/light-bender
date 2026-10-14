@@ -323,7 +323,13 @@ ccl_device
                                                                dot(valid_reflection_N, sd->wi));
           Spectrum transparent_weight = transmission_weight * weight;
           const float coat_weight = fmaxf(stack_load(stack, data.coat_weight), 0.0f);
-          if (coat_weight > CLOSURE_WEIGHT_CUTOFF) {
+          /* With caustics on, bsdf_coat_setup() has an albedo only if it gets a closure
+           * (bsdf_alloc_maybe_emission()). A path at a bounce limit is shaded without closures
+           * (surface_shader_eval()): there the coat attenuates nothing, and the pane's transparent
+           * closure still lets the path through to a light (bsdf_transparent_setup()). */
+          const bool coat_has_albedo = (sd->num_closure_left > 0) ||
+                                       (sd->shader_flag & SD_HAS_EMISSION);
+          if (coat_weight > CLOSURE_WEIGHT_CUTOFF && coat_has_albedo) {
             /* The cut also removed the coat, and with it the attenuation of the layers below by
              * the coat's albedo (bsdf_coat_setup() returns albedo 0 then). Give the pane that
              * attenuation back: the coat's albedo is estimated as bsdf_coat_setup() does it,
