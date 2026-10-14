@@ -93,6 +93,16 @@
  * store. That holds without a cut layer above the pane other than the SVM Principled Coat, and
  * without a Light Path node.
  *
+ * A camera path at a bounce limit is shaded without closures: stock's coat then has no albedo and
+ * the pane, whose transparent closure still passes the path, has its full transmittance. The SVM
+ * hunk does the same (without it the floor of a coated wall window read -0.25%, and -2.5% with
+ * Diffuse Bounces 1).
+ *
+ * Limit: photons cross a coated pane with the coat's attenuation also where the camera path that
+ * gathers them reaches its limit at their first scattering vertex, which only the gather knows.
+ * Such photons are too dark by the coat's albedo (4-9%). It takes a limit that low on a path with
+ * a caustic: with Diffuse Bounces 1 the window's floor reads -0.26%, at 8 within noise.
+ *
  * Limit: an OSL layer() above a smooth thin pane (Principled's Coat with Open Shading Language on,
  * or a coat built from OSL closures) is cut as a
  * whole and no longer attenuates the pane, so a diffuse ray of a camera path that crosses the
