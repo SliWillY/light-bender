@@ -348,6 +348,11 @@
  *   a sun of angle 0 can't be hit either, but photons do give its caustics (the limit of a small
  *   light), so as the radius or angle goes to 0 such caustics appear suddenly for lights with
  *   Multiple Importance off.
+ * - A photon path ends when it has stored PHOTON_MAX_STORED_PER_PATH (64) photons or after
+ *   PHOTON_MAX_PATH_STEPS (1024) steps: the light it would store further on is lost. The render
+ *   logs how many paths stopped at the first limit with light left to store.
+ * - Clamp Direct / Indirect (decision D26) and Filter Glossy don't apply to photon light: stock's
+ *   own caustic was 46% dimmer with Filter Glossy 1.0 in M2.T7's test, the photons' unchanged.
  *
  * Notes: weights divide by the pdf of the photon's side, whose diffuse samplers reject directions
  * below Ng that the closures still evaluate (a sliver at the shading terminator, negligible). */
