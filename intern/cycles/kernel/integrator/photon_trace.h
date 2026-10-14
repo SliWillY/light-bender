@@ -2722,9 +2722,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                        (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);
-    if (num_stored < max_photons && store &&
-        (photon_shader_has_diffuse(&sd) || (sd.runtime_flag & SR_BSSRDF)))
-    {
+    if (num_stored < max_photons && store && photon_shader_has_diffuse(&sd)) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
