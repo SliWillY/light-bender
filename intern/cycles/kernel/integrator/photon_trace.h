@@ -159,13 +159,19 @@
  * shadow ray is blocked by a portal (shade_shadow.h) and a camera ray that comes out of one hits
  * a light with weight one (PATH_RAY_MIS_SKIP), so through a portal before its first scattering
  * vertex a photon carries only the light of BSDF-sampled rays, unweighted. Coming out at another
- * place, the photon doesn't hit the surface it comes out on. Limit: this is the reverse of a
- * camera path only for portals in matching pairs (A sends to B, B sends back along the opposite
- * direction with the same weight). A camera path reaches the light by the ray that leaves the
- * portal on the light's side, so through a portal before the first scattering vertex a Soft
- * Falloff light and a light shader that isn't constant are evaluated where the photon met that
- * portal (photon_light_connect() from there). Through a one-way portal photons carry light where
- * camera paths get none, and the other way round.
+ * place, the photon starts 1e-5 |P| away and can't hit the surface it comes out on there; a camera
+ * ray starts at distance 0 and can (integrate_surface_ray_portal()). So a pair whose exit lies on
+ * the twin's surface differs when the twin's back isn't transparent: camera rays meet that back,
+ * photons pass. Limit: this is the reverse of a camera path only for portals in matching pairs (A
+ * sends to B, B sends back along the opposite direction with the same weight) whose other sides
+ * don't let rays through where light going the other way is sent on (a Transparent back): a
+ * camera ray crossing that back has no photon path in reverse. A test pair with black backs and
+ * exits 1 mm past the twin matches path tracing (floor -0.02%, z -1.4); with Transparent backs and
+ * exits on the twin it reads 1.4% dark on the floor. A camera path reaches the light by the ray
+ * that leaves the portal on the light's side, so through a portal before the first scattering
+ * vertex a Soft Falloff light and a light shader that isn't constant are evaluated where the
+ * photon met that portal (photon_light_connect() from there). Through a one-way portal photons
+ * carry light where camera paths get none, and the other way round.
  *
  * Bounce limits (Light Paths and a light's Max Bounces).
  * A caustic path is a camera path read backwards. The camera path reaches the photon's surface xn,
@@ -2860,7 +2866,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       ray.D = pc->D;
       /* From another place the photon may hit the same polygon again, but not the surface it
        * comes out on: that is the portal at the other end, which the camera path hits as its
-       * portal bounce and which the weight above stands for. */
+       * portal bounce and which the weight above stands for. A camera ray leaving a portal can
+       * meet that surface at distance 0 (see the top). */
       ray.tmin = moved ? 1e-5f * max(1.0f, reduce_max(fabs(ray.P))) : 0.0f;
       ray.tmax = FLT_MAX;
       ray.self.object = moved ? OBJECT_NONE : sd.object;
