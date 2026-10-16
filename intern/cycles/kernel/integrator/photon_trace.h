@@ -441,6 +441,11 @@ enum PhotonRandomDimension {
   /* The photon's time and, with rolling shutter, the image row it stands for
    * (photon_time_sample()). Drawn only with motion blur on. */
   PHOTON_RNG_TIME = PHOTON_RNG_TRIANGLE + 1,
+
+  /* Per step, added to PHOTON_RNG_VOLUME_BASE + step, 4D: the scatter distance, the color channel
+   * it is sampled for and the phase function's direction (photon_volume_sample()). Drawn only on
+   * segments through a homogeneous scattering volume with Volume Caustics on. */
+  PHOTON_RNG_VOLUME_BASE = PHOTON_RNG_TIME + 1,
 };
 
 /* The entry of a CDF of num + 1 values from 0 to 1 that rand falls in: the first i with
@@ -2287,19 +2292,58 @@ ccl_device_inline bool photon_surface_is_caster(KernelGlobals kg, const ccl_priv
 }
 
 /* Whether a camera path with no bounces of its own at the receiver could use a photon with these
- * counts (photon_gather_bounces_allow()), its receiver's bounce being a diffuse reflection or a
- * transmission, whichever allows more. Transparent bounces are tested where they happen. */
+ * counts (photon_gather_bounces_allow()), its receiver's bounce being a diffuse reflection, a
+ * transmission or with Volume Caustics a volume scatter, whichever allows more. Transparent
+ * bounces are tested where they happen. */
 ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
                                                   const ccl_private PhotonLight *light,
                                                   const int diffuse,
                                                   const int glossy,
                                                   const int transmission,
+                                                  const int volume,
                                                   const uint flags)
 {
-  const int bounce = 1 + diffuse + glossy + transmission;
-  return (photon_path_bounces_allow(kg, bounce, diffuse + 1, glossy, transmission) ||
-          photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission + 1)) &&
+  const int bounce = 1 + diffuse + glossy + transmission + volume;
+  const bool volume_receiver = (kernel_data.integrator.use_photon_caustics &
+                                PHOTON_CAUSTICS_KERNEL_USE_VOLUME);
+  return (photon_path_bounces_allow(kg, bounce, diffuse + 1, glossy, transmission, volume) ||
+          photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission + 1, volume) ||
+          (volume_receiver &&
+           photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission, volume + 1))) &&
          photon_light_bounces_allow(kg, light->id, bounce, flags);
+}
+
+/* Russian roulette on the relative throughputs, after the minimum number of bounces. The kept one
+ * can be the larger (e.g. Principled's base under the cut), so both count. Returns false if the
+ * photon ends here. */
+ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
+                                               const ccl_private KernelPhotonEmit *emit,
+                                               const uint photon_index,
+                                               const int step,
+                                               const int bounce,
+                                               ccl_private Spectrum *throughput,
+                                               ccl_private Spectrum *throughput_kept,
+                                               ccl_private Spectrum *throughput_uncut)
+{
+  if (bounce <= kernel_data.integrator.min_bounce) {
+    return true;
+  }
+  const float continuation = fminf(
+      fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))), 1.0f);
+  if (continuation <= 0.0f) {
+    return false;
+  }
+  if (continuation < 1.0f) {
+    const float rand_terminate = photon_rng_1D(
+        emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_TERMINATE));
+    if (rand_terminate >= continuation) {
+      return false;
+    }
+    *throughput /= continuation;
+    *throughput_kept /= continuation;
+    *throughput_uncut /= continuation;
+  }
+  return true;
 }
 
 #ifdef __VOLUME__
@@ -2402,11 +2446,133 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
   integrate_transparent_volume_shadow(kg, shadow_state, 0, 0, 0, &transmittance);
   return transmittance;
 }
+
+/* What a photon's segment does in the volumes on its stack. */
+enum PhotonVolumeEvent {
+  /* Volume Caustics off, or no homogeneous scattering volume: the segment only dims the photon
+   * (photon_volume_transmittance()). */
+  PHOTON_VOLUME_DIM,
+  /* The photon crosses the segment. */
+  PHOTON_VOLUME_PASS,
+  /* The photon scatters in it. */
+  PHOTON_VOLUME_SCATTER,
+};
+
+/* A photon's scatter in a homogeneous volume: where along the ray, the new direction, and the
+ * phase functions' weight times the scattering coefficient. */
+struct PhotonVolumeScatter {
+  float t;
+  float3 D;
+  Spectrum weight;
+};
+
+/* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
+ * volume shader sees a bounce ray). */
+#  define PHOTON_VOLUME_VISIBILITY \
+    (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT | \
+     PATH_RAY_VISIBILITY_VOLUME_SCATTER)
+
+/* Volume Caustics: free-flight sampling of the photon's segment from ray->tmin to tmax through the
+ * volumes on its stack, as a camera path samples a homogeneous segment
+ * (volume_integrate_homogeneous(), without guiding): the coefficients of every volume on the
+ * stack at the segment's start, a color channel picked by the photon's throughput and the albedo,
+ * an exponential distance in that channel with scatter probability 1 - T(segment). *weight is the
+ * event's T(t) / pdf(t) for a scatter at t, the pdf summed over the channels, or T(segment) /
+ * P(pass). A scatter then samples a direction from the phase functions as
+ * integrate_volume_phase_scatter() does. Heterogeneous and absorbing volumes are left to
+ * photon_volume_transmittance(). */
+ccl_device PhotonVolumeEvent photon_volume_sample(KernelGlobals kg,
+                                                  IntegratorShadowState volume_state,
+                                                  const ccl_private KernelPhotonEmit *emit,
+                                                  const uint photon_index,
+                                                  const int step,
+                                                  const ccl_private Ray *ray,
+                                                  const float tmax,
+                                                  const Spectrum channel_weights,
+                                                  ccl_private Spectrum *weight,
+                                                  ccl_private PhotonVolumeScatter *scatter)
+{
+  if (!(kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) ||
+      integrator_state_shadow_volume_stack_is_empty(kg, volume_state) ||
+      !volume_is_homogeneous<true>(kg, volume_state))
+  {
+    return PHOTON_VOLUME_DIM;
+  }
+
+  /* The coefficients, as volume_shader_sample() takes them. */
+  ShaderData sd;
+  Ray segment = *ray;
+  segment.tmax = tmax;
+  shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
+  sd.lcg_state = lcg_state_init(
+      INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel), uint(step), emit->pass, 0x15b4f88d);
+  volume_shader_eval<true>(kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+  if (!(sd.runtime_flag & SR_SCATTER)) {
+    return PHOTON_VOLUME_DIM;
+  }
+  Spectrum sigma_s = zero_spectrum();
+  for (int i = 0; i < sd.num_closure; i++) {
+    if (CLOSURE_IS_VOLUME(sd.closure[i].type)) {
+      sigma_s += sd.closure[i].weight;
+    }
+  }
+  if (is_zero(sigma_s)) {
+    return PHOTON_VOLUME_DIM;
+  }
+  const Spectrum sigma_t = (sd.runtime_flag & SR_EXTINCTION) ? sd.closure_transparent_extinction :
+                                                               zero_spectrum();
+
+  const float ray_length = tmax - ray->tmin;
+  const Spectrum transmittance = volume_color_transmittance(sigma_t, ray_length);
+  const Spectrum albedo = safe_divide_color(sigma_s, sigma_t);
+  const float4 rand = sobol_burley_sample_4D(
+      photon_index, PHOTON_RNG_VOLUME_BASE + uint(step), emit->seed, 0xffffffff);
+  float rchannel = rand.y;
+  Spectrum channel_pdf;
+  const int channel = volume_sample_channel(albedo * (one_spectrum() - transmittance) +
+                                                transmittance,
+                                            channel_weights,
+                                            &rchannel,
+                                            &channel_pdf);
+  const Spectrum scatter_prob = one_spectrum() - transmittance;
+  const float scatter_pdf_channel = volume_channel_get(scatter_prob, channel);
+  if (!(rand.x < scatter_pdf_channel)) {
+    *weight = safe_divide(transmittance, dot(one_spectrum() - scatter_prob, channel_pdf));
+    return PHOTON_VOLUME_PASS;
+  }
+  const Interval<float> t_range = {0.0f, ray_length};
+  const float dt = sample_exponential_distribution(
+      rand.x / scatter_pdf_channel, volume_channel_get(sigma_t, channel), t_range);
+  const float pdf = dot(pdf_exponential_distribution(dt, sigma_t, t_range) * scatter_prob,
+                        channel_pdf);
+  *weight = safe_divide(volume_color_transmittance(sigma_t, dt), pdf);
+  scatter->t = ray->tmin + dt;
+
+  sd.P = ray->P + ray->D * scatter->t;
+  ShaderVolumePhases phases;
+  volume_shader_copy_phases(&phases, &sd);
+  float2 rand_phase = make_float2(rand.z, rand.w);
+  const ccl_private ShaderVolumeClosure *svc = volume_shader_phase_pick(&phases, &rand_phase);
+  BsdfEval phase_eval ccl_optional_struct_init;
+  float3 wo ccl_optional_struct_init;
+  float phase_pdf = 0.0f;
+  float sampled_roughness = 1.0f;
+  volume_shader_phase_sample(
+      &sd, &phases, svc, rand_phase, &phase_eval, &wo, &phase_pdf, &sampled_roughness);
+  scatter->D = ray->D;
+  scatter->weight = zero_spectrum();
+  if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
+    scatter->D = normalize(wo);
+    scatter->weight = sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
+  }
+  return PHOTON_VOLUME_SCATTER;
+}
 #endif
 
-/* Trace photon path `photon_index` of the pass described by `emit`. Stores at most `max_photons`
- * photons and returns how many it stored. A path that has light to store with the buffer full
- * ends there and sets `*r_capped`, so the caller knows its later light is missing; otherwise
+/* Trace photon path `photon_index` of the pass described by `emit`. Stores at most
+ * PHOTON_MAX_STORED_PER_PATH surface and PHOTON_MAX_VOLUME_STORED_PER_PATH volume photons,
+ * `max_photons` in all, and returns how many it stored. A path that has light to store beyond
+ * those ends there and sets `*r_capped`, so the caller knows its later light is missing; otherwise
  * `*r_capped` is left as it is. `state` is scratch space for shader evaluation. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
@@ -2600,6 +2766,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   bool spectral = false;
 
   int num_stored = 0;
+  int num_stored_volume = 0;
   int bounce = 0;
   int diffuse_bounce = 0;
   int glossy_bounce = 0;
@@ -2616,6 +2783,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   int record_glossy = 0;
   int record_transmission = 0;
   int record_transparent = 0;
+  int record_volume = 0;
   uint record_flags = light.is_mesh ? uint(PHOTON_FLAG_MESH_EMITTER) :
                                       (light.is_world ? uint(PHOTON_FLAG_WORLD) : 0u);
   /* The kinds of camera ray that can carry the light of the current segment (PhotonRayKind). */
@@ -2629,24 +2797,140 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
 
     Intersection isect ccl_optional_struct_init;
-    if (!scene_intersect(kg, &ray, PHOTON_TRACE_VISIBILITY, &isect)) {
-      break;
-    }
+    const bool hit = scene_intersect(kg, &ray, PHOTON_TRACE_VISIBILITY, &isect);
 
 #ifdef __VOLUME__
     if (use_volumes) {
-      /* The segment's transmittance, for the kept throughput as for the full one: the cut
-       * doesn't touch volumes. */
-      const Spectrum transmittance = photon_volume_transmittance(
-          kg, volume_state, &ray, isect.t, step);
-      if (is_zero(transmittance)) {
+      /* The segment's transmittance, or with Volume Caustics in a homogeneous scattering volume
+       * the weight of passing or of scattering in it, for the kept throughput as for the full one:
+       * the cut doesn't touch volumes. */
+      Spectrum volume_weight;
+      PhotonVolumeScatter scatter;
+      const PhotonVolumeEvent event = photon_volume_sample(
+          kg,
+          volume_state,
+          emit,
+          photon_index,
+          step,
+          &ray,
+          hit ? isect.t : FLT_MAX,
+          (fabs(throughput) + fabs(throughput_kept)) * fabs(power),
+          &volume_weight,
+          &scatter);
+      if (event == PHOTON_VOLUME_DIM) {
+        if (!hit) {
+          break;
+        }
+        volume_weight = photon_volume_transmittance(kg, volume_state, &ray, isect.t, step);
+      }
+      if (is_zero(volume_weight)) {
         break;
       }
-      throughput *= transmittance;
-      throughput_kept *= transmittance;
-      throughput_uncut *= transmittance;
+      throughput *= volume_weight;
+      throughput_kept *= volume_weight;
+      throughput_uncut *= volume_weight;
+
+      if (event == PHOTON_VOLUME_SCATTER) {
+        /* A volume photon: the light that the cut takes from camera paths, as at a surface,
+         * without the scattering coefficient, which the gather takes from the camera's segment
+         * (photon_volume_gather()). With Casters: Selected only light that has left a caster.
+         * Not stored if no camera path that scatters here could use it (Volume Bounces 0). */
+        const float3 P = ray.P + ray.D * scatter.t;
+        const Spectrum caustic = (throughput - throughput_kept) * power;
+        const float3 caustic_rgb = spectrum_to_rgb(caustic);
+        if ((!emit->casters_selected || via_caster) && !is_zero(caustic) &&
+            isfinite_safe(caustic_rgb) && isfinite_safe(P) &&
+            photon_path_bounces_allow(kg,
+                                      1 + record_diffuse + record_glossy + record_transmission +
+                                          record_volume,
+                                      record_diffuse,
+                                      record_glossy,
+                                      record_transmission,
+                                      record_volume + 1))
+        {
+          if (num_stored_volume == PHOTON_MAX_VOLUME_STORED_PER_PATH || num_stored == max_photons)
+          {
+            *r_capped = true;
+            break;
+          }
+          ccl_private KernelPhoton &photon = photons[num_stored++];
+          num_stored_volume++;
+          photon.P = P;
+          photon.N = zero_float3();
+          photon.wi = -ray.D;
+          photon.power = caustic_rgb;
+          photon.diffuse_bounce = photon_count_saturate(record_diffuse);
+          photon.glossy_bounce = photon_count_saturate(record_glossy);
+          photon.transmission_bounce = photon_count_saturate(record_transmission);
+          photon.transparent_bounce = photon_count_saturate(record_transparent);
+          photon.volume_bounce = photon_count_saturate(record_volume);
+          photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
+                                PHOTON_LIGHT_MASK) |
+                               ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
+        }
+        if (is_zero(scatter.weight)) {
+          break;
+        }
+        if (!scattered) {
+          /* The first scattering vertex: camera paths that scatter here reach the light by light
+           * sampling and by phase-sampled rays, neither of them if the light's Volume Scatter ray
+           * visibility is off; a Soft Falloff light and a shader that isn't constant are
+           * evaluated from here. */
+          if (light.shader_flags & SHADER_EXCLUDE_SCATTER) {
+            break;
+          }
+          if (!light.via_portal && (light.soft_falloff || light.shader_at_vertex)) {
+            Spectrum light_eval;
+            float light_t;
+            if (!photon_light_connect(kg, state, &light, P, &light_eval, &light_t)) {
+              break;
+            }
+            power *= light_eval;
+          }
+        }
+        else {
+          record_volume++;
+        }
+        /* A camera path leaves the scatter toward wi by a ray that the cut applies to: the uncut
+         * throughput continues from the kept one, as at a diffuse vertex. */
+        throughput_uncut = scatter.weight * throughput_kept;
+        throughput *= scatter.weight;
+        throughput_kept *= scatter.weight;
+        scattered = true;
+        /* Volume Scatter ray visibility is ignored: every bounce kind carries the next segment. */
+        kinds = PHOTON_KINDS_BOUNCE;
+        bounce++;
+        if (!photon_trace_bounces_allow(kg,
+                                        &light,
+                                        record_diffuse,
+                                        record_glossy,
+                                        record_transmission,
+                                        record_volume,
+                                        record_flags) ||
+            !photon_russian_roulette(kg,
+                                     emit,
+                                     photon_index,
+                                     step,
+                                     bounce,
+                                     &throughput,
+                                     &throughput_kept,
+                                     &throughput_uncut))
+        {
+          break;
+        }
+        ray.P = P;
+        ray.D = scatter.D;
+        ray.tmin = 0.0f;
+        ray.tmax = FLT_MAX;
+        ray.self.object = OBJECT_NONE;
+        ray.self.prim = PRIM_NONE;
+        continue;
+      }
     }
 #endif
+    if (!hit) {
+      break;
+    }
     /* Only the segment out of a ray portal starts off its origin. */
     ray.tmin = 0.0f;
 
@@ -2745,7 +3029,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
           isfinite_safe(sd.Ng))
       {
-        if (num_stored == max_photons) {
+        if (num_stored - num_stored_volume == PHOTON_MAX_STORED_PER_PATH ||
+            num_stored == max_photons)
+        {
           /* The caller's buffer is full and this light can't be stored: stop tracing. */
           *r_capped = true;
           break;
@@ -2759,6 +3045,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.glossy_bounce = photon_count_saturate(record_glossy);
         photon.transmission_bounce = photon_count_saturate(record_transmission);
         photon.transparent_bounce = photon_count_saturate(record_transparent);
+        photon.volume_bounce = photon_count_saturate(record_volume);
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
@@ -3214,30 +3501,23 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     /* Bounce limits: stop once even a camera path that sees the next surface directly couldn't use
      * the photons from there on (photon_gather_bounces_allow()). */
-    if (!photon_trace_bounces_allow(
-            kg, &light, record_diffuse, record_glossy, record_transmission, record_flags))
+    if (!photon_trace_bounces_allow(kg,
+                                    &light,
+                                    record_diffuse,
+                                    record_glossy,
+                                    record_transmission,
+                                    record_volume,
+                                    record_flags) ||
+        !photon_russian_roulette(kg,
+                                 emit,
+                                 photon_index,
+                                 step,
+                                 bounce,
+                                 &throughput,
+                                 &throughput_kept,
+                                 &throughput_uncut))
     {
       break;
-    }
-
-    /* Russian roulette on the relative throughputs, after the minimum number of bounces. The kept
-     * one can be the larger (e.g. Principled's base under the cut), so both count. */
-    if (bounce > kernel_data.integrator.min_bounce) {
-      const float continuation = fminf(
-          fmaxf(reduce_max(fabs(throughput)), reduce_max(fabs(throughput_kept))), 1.0f);
-      if (continuation <= 0.0f) {
-        break;
-      }
-      if (continuation < 1.0f) {
-        const float rand_terminate = photon_rng_1D(
-            emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_TERMINATE));
-        if (rand_terminate >= continuation) {
-          break;
-        }
-        throughput /= continuation;
-        throughput_kept /= continuation;
-        throughput_uncut /= continuation;
-      }
     }
 
     ray.P = next_P;

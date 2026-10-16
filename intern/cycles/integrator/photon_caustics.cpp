@@ -20,8 +20,8 @@
 
 CCL_NAMESPACE_BEGIN
 
-static_assert(sizeof(KernelPhoton) == 56,
-              "KernelPhoton: 48 bytes of position, normal, direction and power, 8 of bounce "
+static_assert(sizeof(KernelPhoton) == 60,
+              "KernelPhoton: 48 bytes of position, normal, direction and power, 12 of bounce "
               "counts, light index and flags");
 
 /* Probability that a photon aims at the casters with Casters: All. The rest samples its light as

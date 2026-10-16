@@ -50,30 +50,37 @@ enum PhotonFlag {
    * hold the background light, whose Max Bounces applies, or PHOTON_LIGHT_MASK if the world has
    * none (no light sampling: a plain colour, or Multiple Importance off and no portals). */
   PHOTON_FLAG_WORLD = (1 << 5),
+  /* A volume photon (Volume Caustics): stored where the photon scattered in a homogeneous volume,
+   * gathered along camera rays (photon_volume_gather()). Its N is zero. */
+  PHOTON_FLAG_VOLUME = (1 << 6),
 };
 
-/* A stored photon, 56 bytes. */
+/* A stored photon, 60 bytes. */
 struct KernelPhoton {
-  /* Position on the surface. */
+  /* Position on the surface, or in the volume. */
   packed_float3 P;
   /* Geometric normal, facing the side the photon arrived from. */
   packed_float3 N;
   /* Direction toward where the photon came from. */
   packed_float3 wi;
   /* Flux carried by the part of the photon path that the caustics cut removes from camera
-   * paths, already divided by the number of photon paths emitted in the pass. */
+   * paths, already divided by the number of photon paths emitted in the pass. A volume photon's
+   * is the flux arriving at its scatter over the density of having scattered there, without the
+   * scattering coefficient (photon_volume_sample()). */
   packed_float3 power;
   /* What a camera path that reaches the photon's surface adds to its bounce counts on its way back
    * to the photon's first scattering vertex, where it connects to the light: the photon's
    * scattering bounces after its first one, by kind as path_state_next() counts them (their sum is
-   * the total: photons don't scatter in volumes), and all its transparent bounces, those before
-   * its first scattering vertex included. Saturated at 255 (photon_count_saturate()). */
+   * the total), and all its transparent bounces, those before its first scattering vertex
+   * included. Saturated at 255 (photon_count_saturate()). */
   uint8_t diffuse_bounce;
   uint8_t glossy_bounce;
   uint8_t transmission_bounce;
   uint8_t transparent_bounce;
   /* Light index, or the object of a mesh emitter, and PhotonFlag bits (PHOTON_LIGHT_BITS). */
   uint light_flags;
+  /* Volume scatters, counted as the others (Volume Caustics). */
+  uint8_t volume_bounce;
 };
 
 ccl_device_inline uint8_t photon_count_saturate(const int count)
@@ -84,8 +91,11 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
 /* Most photons one photon path stores. A path that has more light to store ends there
  * (integrator_photon_trace()), so that light is missing; the render logs how many paths did. */
 #define PHOTON_MAX_STORED_PER_PATH 64
+/* And most volume photons, besides those. */
+#define PHOTON_MAX_VOLUME_STORED_PER_PATH 64
 
-/* Hash grid over the photons of one pass, read by the gather. */
+/* Hash grids over the photons of one pass, read by the gathers: one over the surface photons, one
+ * over the volume photons. */
 struct KernelPhotonMap {
   /* Photons sorted by grid slot. */
   const KernelPhoton *photons = nullptr;

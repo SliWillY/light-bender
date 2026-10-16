@@ -471,7 +471,8 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
   /* Fixed chunks, concatenated in chunk order: the result does not depend on the number of
    * threads or on scheduling. */
   constexpr int chunk_size = 1024;
-  constexpr int max_photons_per_path = PHOTON_MAX_STORED_PER_PATH;
+  constexpr int max_photons_per_path = PHOTON_MAX_STORED_PER_PATH +
+                                       PHOTON_MAX_VOLUME_STORED_PER_PATH;
   const int num_chunks = divide_up(num_paths, chunk_size);
   vector<vector<KernelPhoton>> chunk_photons(num_chunks);
   /* Paths that the kernel ended with a full buffer and light left to store. */

@@ -63,12 +63,14 @@ ccl_device_inline bool photon_path_bounces_allow(KernelGlobals kg,
                                                  const int bounce,
                                                  const int diffuse,
                                                  const int glossy,
-                                                 const int transmission)
+                                                 const int transmission,
+                                                 const int volume)
 {
   return bounce < kernel_data.integrator.max_bounce &&
          diffuse < kernel_data.integrator.max_diffuse_bounce &&
          glossy < kernel_data.integrator.max_glossy_bounce &&
-         transmission < kernel_data.integrator.max_transmission_bounce;
+         transmission < kernel_data.integrator.max_transmission_bounce &&
+         volume < kernel_data.integrator.max_volume_bounce;
 }
 
 /* The transparent count of a camera path on arrival at the light: T crossings in all, some of
@@ -107,31 +109,43 @@ struct PhotonGatherBounces {
   int glossy;
   int transmission;
   int transparent;
+  int volume;
 };
 
-/* Whether the camera path at the receiver, bouncing there by a transmission or not, can use the
- * photon's light under the bounce limits and object ray visibility. Integer tests only. */
+/* The camera path's bounce at the receiver. */
+enum PhotonReceiverBounce {
+  PHOTON_RECEIVER_REFLECT,
+  PHOTON_RECEIVER_TRANSMIT,
+  /* A scatter in a volume, at a volume photon. */
+  PHOTON_RECEIVER_VOLUME,
+};
+
+/* Whether the camera path at the receiver, bouncing there by a reflection, a transmission or a
+ * volume scatter, can use the photon's light under the bounce limits and object ray visibility.
+ * Integer tests only. */
 ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
                                                    const ccl_global KernelPhotonMap *map,
                                                    const ccl_private PhotonGatherBounces *camera,
                                                    const ccl_global KernelPhoton &photon,
-                                                   const bool receiver_transmits)
+                                                   const PhotonReceiverBounce receiver)
 {
   const uint flags = photon.light_flags >> PHOTON_LIGHT_BITS;
   /* Object ray visibility: the receiver's bounce must see the photon's previous vertex. */
-  if (flags &
-      (receiver_transmits ? PHOTON_FLAG_NO_TRANSMIT_RECEIVER : PHOTON_FLAG_NO_REFLECT_RECEIVER))
+  if ((receiver == PHOTON_RECEIVER_REFLECT && (flags & PHOTON_FLAG_NO_REFLECT_RECEIVER)) ||
+      (receiver == PHOTON_RECEIVER_TRANSMIT && (flags & PHOTON_FLAG_NO_TRANSMIT_RECEIVER)))
   {
     return false;
   }
   const int bounce = camera->bounce + 1 + int(photon.diffuse_bounce) + int(photon.glossy_bounce) +
-                     int(photon.transmission_bounce);
+                     int(photon.transmission_bounce) + int(photon.volume_bounce);
   if (!photon_path_bounces_allow(
           kg,
           bounce,
-          camera->diffuse + int(photon.diffuse_bounce) + (receiver_transmits ? 0 : 1),
+          camera->diffuse + int(photon.diffuse_bounce) + (receiver == PHOTON_RECEIVER_REFLECT),
           camera->glossy + int(photon.glossy_bounce),
-          camera->transmission + int(photon.transmission_bounce) + (receiver_transmits ? 1 : 0)) ||
+          camera->transmission + int(photon.transmission_bounce) +
+              (receiver == PHOTON_RECEIVER_TRANSMIT),
+          camera->volume + int(photon.volume_bounce) + (receiver == PHOTON_RECEIVER_VOLUME)) ||
       !photon_path_transparent_allows(
           kg, camera->transparent + int(photon.transparent_bounce), flags))
   {
@@ -299,7 +313,13 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       /* Bounce limits and object ray visibility. The receiver's bounce is a transmission if the
        * photon arrived on the other side from the camera path. */
       const bool receiver_transmits = (cos_NgO > 0.0f) != (dot(sd->Ng, sd->wi) > 0.0f);
-      if (!photon_gather_bounces_allow(kg, map, camera, photon, receiver_transmits)) {
+      if (!photon_gather_bounces_allow(kg,
+                                       map,
+                                       camera,
+                                       photon,
+                                       receiver_transmits ? PHOTON_RECEIVER_TRANSMIT :
+                                                            PHOTON_RECEIVER_REFLECT))
+      {
         continue;
       }
 
@@ -442,6 +462,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   camera.glossy = INTEGRATOR_STATE(state, path, glossy_bounce);
   camera.transmission = INTEGRATOR_STATE(state, path, transmission_bounce);
   camera.transparent = INTEGRATOR_STATE(state, path, transparent_bounce);
+  camera.volume = INTEGRATOR_STATE(state, path, volume_bounce);
 
   PhotonGatherPasses passes;
   Spectrum L;
