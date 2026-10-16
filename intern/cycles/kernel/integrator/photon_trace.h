@@ -118,6 +118,15 @@
  * 1.5 layer). Light that reaches the pane after a photon's first scattering vertex is right: the
  * photons store the (negative) difference. Principled's Sheen isn't cut and needs nothing.
  *
+ * Limit (stock behaviour under the cut, as with the caustics switches off): a camera ray that hits
+ * a coated emissive Principled surface after a diffuse bounce, or after a scatter in a homogeneous
+ * medium with Volume Caustics on, is shaded with the coat cut, so the surface emits without the
+ * coat's attenuation (principled_bsdf_emission()), while light sampling evaluates the emission
+ * without a ray type, coat included (light_sample_shader_eval_forward()). Multiple Importance then
+ * mixes two different integrands: what such an emitter lights reads brighter than its attenuated
+ * emission by up to the coat's albedo times the BSDF-sampled share. Photons emit as light sampling
+ * evaluates it, attenuated.
+ *
  * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
  * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
  * Backfacing mix into a smooth Glass) and Principled's coat and sheen albedos above a smooth lobe.
