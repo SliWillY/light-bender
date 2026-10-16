@@ -93,10 +93,18 @@
  * store. That holds without a cut layer above the pane other than the SVM Principled Coat, and
  * without a Light Path node.
  *
- * A camera path at a bounce limit is shaded without closures: stock's coat then has no albedo and
- * the pane, whose transparent closure still passes the path, has its full transmittance. The SVM
- * hunk does the same (without it the floor of a coated wall window read -0.25%, and -2.5% with
- * Diffuse Bounces 1).
+ * A camera path at a bounce limit is shaded without closures: stock's coat then has no albedo
+ * (unless the material emits, which keeps closure memory) and the pane, whose transparent closure
+ * still passes the path, has its full transmittance. The SVM hunk does the same (without it the
+ * floor of a coated wall window read -0.25%, and -2.5% with Diffuse Bounces 1).
+ *
+ * Stock difference (by reading, not measured yet): every shadow ray is shaded without closures
+ * too (surface_shader.h), so stock's light sampling crosses a coated thin pane at its full
+ * transmittance, while its BSDF-sampled ray gets the coat's attenuation; Sheen over a thin pane
+ * is the same (bsdf_sheen_setup()). Photons use the BSDF-sampled ray's factor, so at a rough or
+ * diffuse first scattering vertex behind such a pane stock reads brighter by about the
+ * light-sampled share times the coat's (or sheen's) albedo: some 4-9% for a sun through a coated
+ * window onto rough metal. A stock difference of D40's kind.
  *
  * Limit: photons cross a coated pane with the coat's attenuation also where the camera path that
  * gathers them reaches its limit at their first scattering vertex, which only the gather knows.
@@ -169,19 +177,19 @@
  * shadow ray is blocked by a portal (shade_shadow.h) and a camera ray that comes out of one hits
  * a light with weight one (PATH_RAY_MIS_SKIP), so through a portal before its first scattering
  * vertex a photon carries only the light of BSDF-sampled rays, unweighted. Coming out at another
- * place, the photon starts 1e-5 |P| away and can't hit the surface it comes out on there; a camera
- * ray starts at distance 0 and can (integrate_surface_ray_portal()). So a pair whose exit lies on
- * the twin's surface differs when the twin's back isn't transparent: camera rays meet that back,
- * photons pass. Limit: this is the reverse of a camera path only for portals in matching pairs (A
- * sends to B, B sends back along the opposite direction with the same weight) whose other sides
- * don't let rays through where light going the other way is sent on (a Transparent back): a
- * camera ray crossing that back has no photon path in reverse. A test pair with black backs and
- * exits 1 mm past the twin matches path tracing (floor -0.02%, z -1.4); with Transparent backs and
- * exits on the twin it reads 1.4% dark on the floor. A camera path reaches the light by the ray
- * that leaves the portal on the light's side, so through a portal before the first scattering
- * vertex a Soft Falloff light and a light shader that isn't constant are evaluated where the
- * photon met that portal (photon_light_connect() from there). Through a one-way portal photons
- * carry light where camera paths get none, and the other way round.
+ * place, the photon starts 1e-5 max(1, |P.x|, |P.y|, |P.z|) away and can't hit the surface it
+ * comes out on there; a camera ray starts at distance 0 and can (integrate_surface_ray_portal()).
+ * So a pair whose exit lies on the twin's surface differs when the twin's back isn't transparent:
+ * camera rays meet that back, photons pass. Limit: this is the reverse of a camera path only for
+ * portals in matching pairs (A sends to B, B sends back along the opposite direction with the same
+ * weight) whose other sides don't let rays through where light going the other way is sent on (a
+ * Transparent back): a camera ray crossing that back has no photon path in reverse. A test pair
+ * with black backs and exits 1 mm past the twin matches path tracing (floor -0.02%, z -1.4); with
+ * Transparent backs and exits on the twin it reads 1.4% dark on the floor. A camera path reaches
+ * the light by the ray that leaves the portal on the light's side, so through a portal before the
+ * first scattering vertex a Soft Falloff light and a light shader that isn't constant are
+ * evaluated where the photon met that portal (photon_light_connect() from there). Through a
+ * one-way portal photons carry light where camera paths get none, and the other way round.
  *
  * Bounce limits (Light Paths and a light's Max Bounces).
  * A caustic path is a camera path read backwards. The camera path reaches the photon's surface xn,
@@ -309,16 +317,58 @@
  * render border that mix is still the full frame's. Without motion blur every photon's time is
  * 0.5, as for camera rays.
  *
- * Photons are dimmed by volumes, never scattered. A volume scatter on a camera path clears the
- * Diffuse visibility bit (path_state_next()), so the cut doesn't apply after one, and the gather
- * stays at the first diffuse surface vertex (no diffuse bounce before it,
- * PATH_RAY_DIFFUSE_ANCESTOR): beams, caustics seen in fog and light that fog scatters onto glass
- * from a diffuse surface stay path-traced, and nothing is counted twice. Lost are the paths whose
- * caustic part needs a photon to scatter: the camera path is cut at a glossy or transmission
+ * Without Volume Caustics, photons are dimmed by volumes, never scattered. A volume scatter on a
+ * camera path clears the Diffuse visibility bit (path_state_next()), so the cut doesn't apply
+ * after one, and the gather stays at the first diffuse surface vertex (no diffuse bounce before
+ * it, PATH_RAY_DIFFUSE_ANCESTOR): beams, caustics seen in fog and light that fog scatters onto
+ * glass from a diffuse surface stay path-traced, and nothing is counted twice. Lost are the paths
+ * whose caustic part needs a photon to scatter: the camera path is cut at a glossy or transmission
  * vertex after a diffuse bounce and the light side beyond has a volume scatter (L ... V ... S D
  * ... E: the caustic of light that fog has scattered toward the glass), and caustic light that a
  * volume scatters between two diffuse vertices (L S D V D ... E, gathered at the second D). Under
  * fog, caustics have the brightness of the unscattered light.
+ *
+ * Volume Caustics (decision D46, a setting, off by default). A scatter in a homogeneous medium (H)
+ * becomes a vertex like a diffuse bounce, for photons and camera paths alike:
+ * - Photons scatter. On a segment whose volumes are all homogeneous and scatter, a photon samples
+ * a distance and a direction as a camera path does (photon_volume_sample(), one 4D random number
+ *   per step) and counts a volume bounce. It is stored there with full - kept as at a surface (a
+ *   volume photon, with Casters: Selected only after a caster), its flux taken without the
+ *   scattering coefficient. Absorbing and heterogeneous volumes only dim it, as above.
+ * - The cut. A camera ray that leaves a scatter in such a medium is cut as a diffuse ray is: the
+ *   scatter sets PATH_RAY_VOLUME_CAUSTICS (integrate_volume_phase_scatter()), a scatter in a
+ *   heterogeneous medium (X) clears it, and closure setup reads CAUSTICS_CUT_VISIBILITY(), which
+ *   adds the Diffuse bit while the flag is set and the ray has the Volume Scatter bit, i.e. up to
+ *   the next bounce. So every cut site (SVM, OSL, the coat, the thin-glass hunks) cuts there as
+ *   after a diffuse bounce, and the photon's kept shading is what such a camera path sees.
+ * - Gathers. While the path has no diffuse bounce and the flag isn't set, each camera segment
+ *   through a homogeneous scattering medium gets the beam estimate (photon_volume_gather()): every
+ *   volume photon within r of the segment adds T sigma_s phase power / (pi r^2), with the
+ *   segment's own coefficients and phase functions. A 2D kernel with the surface gather's radius,
+ *   so the radius schedule holds unchanged. The surface gather needs the flag unset too.
+ * So each path is counted once, at the camera's first H or diffuse vertex (or the first one after
+ * an X that follows an H): by photons if its light side has a cut closure, else by path tracing.
+ * The record counts volume bounces as the others (Max Volume Bounces), and the trace goes on while
+ * a camera path that scatters at the next vertex could use it. At a first scattering vertex in a
+ * volume, camera paths get the light by light sampling and by phase-sampled rays, none of it if
+ * the light's Volume Scatter visibility is off: photons take it whole otherwise.
+ *
+ * Limits of Volume Caustics:
+ * - Heterogeneous volumes (smoke, textured density) don't scatter photons (T2). Lost are caustic
+ *   paths with an X on the light side of the cut, before the caustic bounce or between it and the
+ *   diffuse or H vertex the camera gathers at: L ... X ... S H E, L X S D E and L S D X D E.
+ *   Light that an X scatters between a caustic bounce and the camera's ray to it is path-traced.
+ * - Volumes > Biased (ray marching): the setting does nothing.
+ * - Volume Scatter ray visibility is ignored: every bounce kind carries the segment after a
+ * photon's volume scatter. Light linking isn't tested at a first scattering vertex in a volume,
+ * and Receive (Casters: Selected) doesn't apply to volumes.
+ * - At a first scattering vertex in a volume photons take the light whole if any camera ray kind
+ *   can carry it; with a light only partly visible from there (Cast Shadow off, a hidden blocker)
+ *   camera paths get the share of one connection.
+ * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
+ *   other side of a surface along it are gathered (as the surface gather's edge leak).
+ * - Cost: a camera segment visits the grid cells within r of its part inside the volume photons'
+ *   bounds, cells of the photons' mean spacing there (2r to 16r), and every photon in them.
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
@@ -364,9 +414,10 @@
  *   a sun of angle 0 can't be hit either, but photons do give its caustics (the limit of a small
  *   light), so as the radius or angle goes to 0 such caustics appear suddenly for lights with
  *   Multiple Importance off.
- * - A photon path ends when it has stored PHOTON_MAX_STORED_PER_PATH (64) photons or after
- *   PHOTON_MAX_PATH_STEPS (1024) steps: the light it would store further on is lost. The render
- *   logs how many paths stopped at the first limit with light left to store.
+ * - A photon path ends at the first photon it can't store, having stored
+ *   PHOTON_MAX_STORED_PER_PATH (64) surface photons, or PHOTON_MAX_VOLUME_STORED_PER_PATH (64)
+ *   volume photons, and after PHOTON_MAX_PATH_STEPS (1024) steps: the light it would store further
+ *   on is lost. The render logs how many paths stopped at the first two limits.
  * - Clamp Direct / Indirect (decision D26) and Filter Glossy don't apply to photon light: stock's
  *   own caustic was 46% dimmer with Filter Glossy 1.0 in M2.T7's test, the photons' unchanged.
  *
