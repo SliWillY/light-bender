@@ -2543,17 +2543,19 @@ struct PhotonVolumeScatter {
  * event's T(t) / pdf(t) for a scatter at t, the pdf summed over the channels, or T(segment) /
  * P(pass). A scatter then samples a direction from the phase functions as
  * integrate_volume_phase_scatter() does. Heterogeneous and absorbing volumes are left to
- * photon_volume_transmittance(). */
-ccl_device PhotonVolumeEvent photon_volume_sample(KernelGlobals kg,
-                                                  IntegratorShadowState volume_state,
-                                                  const ccl_private KernelPhotonEmit *emit,
-                                                  const uint photon_index,
-                                                  const int step,
-                                                  const ccl_private Ray *ray,
-                                                  const float tmax,
-                                                  const Spectrum channel_weights,
-                                                  ccl_private Spectrum *weight,
-                                                  ccl_private PhotonVolumeScatter *scatter)
+ * photon_volume_transmittance(). Not inlined, so that its ShaderData doesn't sit on the stack next
+ * to the trace loop's. */
+ccl_device_noinline PhotonVolumeEvent
+photon_volume_sample(KernelGlobals kg,
+                     IntegratorShadowState volume_state,
+                     const ccl_private KernelPhotonEmit *emit,
+                     const uint photon_index,
+                     const int step,
+                     const ccl_private Ray *ray,
+                     const float tmax,
+                     const Spectrum channel_weights,
+                     ccl_private Spectrum *weight,
+                     ccl_private PhotonVolumeScatter *scatter)
 {
   if (!(kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) ||
       integrator_state_shadow_volume_stack_is_empty(kg, volume_state) ||
