@@ -569,7 +569,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? num_paths : 0)
               << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored, "
               << num_capped_pass << " paths ended with light left to store at the limit of "
-              << PHOTON_MAX_STORED_PER_PATH << " stored photons per path";
+              << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
+              << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
@@ -598,7 +599,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     /* What such a path would have stored further on is missing from the render. */
     LOG_INFO << "Caustic photons: " << num_capped
              << " photon paths ended with light left to store at the limit of "
-             << PHOTON_MAX_STORED_PER_PATH << " stored photons per path";
+             << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
+             << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
   }
 
   render_scheduler_.report_path_trace_occupancy(render_work, statistics.occupancy);
