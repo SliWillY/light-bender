@@ -236,7 +236,7 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_surface_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_volume_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
-/* Photon caustics (takes the place of a padding member). */
+/* Photon caustics, PhotonCausticsKernelFlag bits (takes the place of a padding member). */
 KERNEL_STRUCT_MEMBER(integrator, int, use_photon_caustics)
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)

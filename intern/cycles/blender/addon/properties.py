@@ -772,6 +772,17 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=1.0,
     )
 
+    photon_caustics_volume: BoolProperty(
+        name="Volume Caustics",
+        description="Photons also scatter in homogeneous volumes (fog, water) and are gathered along "
+        "camera rays, so light that glass or metal focuses and a volume then scatters toward the "
+        "camera (the beam after a lens, light shafts, caustics seen in fog) comes from photons, and "
+        "caustics under fog get the light that the fog scatters toward the glass. Without it that "
+        "light is path traced or missing. Heterogeneous volumes (smoke, textures) only dim photons, "
+        "and with Volumes > Biased this setting has no effect",
+        default=False,
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "

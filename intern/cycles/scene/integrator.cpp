@@ -131,6 +131,7 @@ NODE_DEFINE(Integrator)
               photon_caustics_casters_enum,
               PHOTON_CAUSTICS_CASTERS_ALL);
   SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
+  SOCKET_BOOLEAN(photon_caustics_volume, "Photon Caustics Volume", false);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
@@ -286,8 +287,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
   /* With the caustic photon pass, camera paths run with both caustics switches off and the
    * photons supply the light the switches remove. */
-  const bool use_photons = get_photon_caustics_params(device).use;
-  kintegrator->use_photon_caustics = use_photons;
+  const PhotonCausticsParams photon_params = get_photon_caustics_params(device);
+  const bool use_photons = photon_params.use;
+  kintegrator->use_photon_caustics =
+      use_photons ? (PHOTON_CAUSTICS_KERNEL_USE |
+                     (photon_params.use_volume ? PHOTON_CAUSTICS_KERNEL_USE_VOLUME : 0)) :
+                    0;
   kintegrator->caustics_reflective = caustics_reflective && !use_photons;
   kintegrator->caustics_refractive = caustics_refractive && !use_photons;
   kintegrator->filter_glossy = (filter_glossy == 0.0f) ? FLT_MAX : 1.0f / filter_glossy;
@@ -585,6 +590,9 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);
+  /* Volume Caustics need Cycles' unbiased volume sampling: with Volumes > Biased, volumes only dim
+   * photons, as without the setting. */
+  params.use_volume = photon_caustics_volume && !volume_ray_marching;
   return params;
 }
 

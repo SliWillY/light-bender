@@ -18,6 +18,14 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* KernelIntegrator::use_photon_caustics. */
+enum PhotonCausticsKernelFlag {
+  PHOTON_CAUSTICS_KERNEL_USE = (1 << 0),
+  /* Volume Caustics: photons scatter in homogeneous volumes and are stored there, and camera rays
+   * gather them (photon_trace.h). */
+  PHOTON_CAUSTICS_KERNEL_USE_VOLUME = (1 << 1),
+};
+
 /* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits, or for
  * a photon of a mesh emitter (PHOTON_FLAG_MESH_EMITTER) the emitter's object, or for a photon of
  * the world (PHOTON_FLAG_WORLD) its background light, PhotonFlag bits above. */

@@ -72,6 +72,8 @@ struct PhotonCausticsParams {
   bool casters_selected = false;
   /* Multiplier on photon light. 1 is physically correct. */
   float intensity = 1.0f;
+  /* Volume Caustics: photons scatter in homogeneous volumes and camera rays gather them there. */
+  bool use_volume = false;
   /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
   PhotonCausticsSceneData scene;
 };
