@@ -1775,6 +1775,14 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
     return;
   }
 
+#  ifdef __PHOTON_CAUSTICS__
+  if (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) {
+    /* Volume Caustics: the photon light that this segment scatters toward the camera. */
+    integrate_volume_photon_gather(
+        kg, state, ray, sd, coeff.sigma_s, coeff.sigma_t, render_buffer);
+  }
+#  endif
+
   float rchannel = path_state_rng_1D(kg, rng_state, PRNG_VOLUME_RESERVOIR);
   /* Single scattering albedo. */
   const Spectrum albedo = safe_divide_color(coeff.sigma_s, coeff.sigma_t);

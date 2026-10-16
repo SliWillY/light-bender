@@ -765,10 +765,14 @@ float PhotonCausticsPass::pass_radius(const PhotonCausticsParams &params, const 
   return params.radius * sqrtf(powf(float(max(pass, 1)), params.alpha - 1.0f));
 }
 
-void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius)
+/* Hash grid over photons: sorted by slot into `sorted`, slot i's photons from cell_start[i] to
+ * cell_start[i + 1]. Returns the table mask. */
+static uint photon_caustics_grid_build(const vector<KernelPhoton> &photons,
+                                       const float cell_size_inv,
+                                       vector<KernelPhoton> &sorted,
+                                       vector<uint> &cell_start)
 {
   const size_t num = photons.size();
-  const float cell_size = 2.0f * radius;
 
   /* Power-of-two table, at least twice the number of photons. */
   size_t table_size = 1024;
@@ -777,32 +781,75 @@ void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius
   }
   const uint table_mask = uint(table_size - 1);
 
-  kernel_map_.cell_size_inv = 1.0f / cell_size;
-  kernel_map_.table_mask = table_mask;
-
   /* Counting sort by slot. */
-  cell_start_.assign(table_size + 1, 0);
+  cell_start.assign(table_size + 1, 0);
   vector<uint> slots(num);
   for (size_t i = 0; i < num; i++) {
-    slots[i] = photon_grid_slot(photon_grid_cell(float3(photons[i].P), kernel_map_.cell_size_inv),
-                                table_mask);
-    cell_start_[slots[i] + 1]++;
+    slots[i] = photon_grid_slot(photon_grid_cell(float3(photons[i].P), cell_size_inv), table_mask);
+    cell_start[slots[i] + 1]++;
   }
   for (size_t i = 0; i < table_size; i++) {
-    cell_start_[i + 1] += cell_start_[i];
+    cell_start[i + 1] += cell_start[i];
   }
-  photons_.resize(num);
-  vector<uint> fill(cell_start_.begin(), cell_start_.end() - 1);
+  sorted.resize(num);
+  vector<uint> fill(cell_start.begin(), cell_start.end() - 1);
   for (size_t i = 0; i < num; i++) {
-    photons_[fill[slots[i]]++] = photons[i];
+    sorted[fill[slots[i]]++] = photons[i];
   }
+  return table_mask;
+}
 
+void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius)
+{
+  const float cell_size = 2.0f * radius;
+  kernel_map_.cell_size_inv = 1.0f / cell_size;
+
+  /* Volume photons (Volume Caustics) get a grid of their own, with the same cells. The order of
+   * each kind is kept, so the grids don't depend on the other kind. */
+  volume_input_.clear();
+  size_t num_surface = 0;
+  for (size_t i = 0; i < photons.size(); i++) {
+    if ((photons[i].light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME) {
+      volume_input_.push_back(photons[i]);
+    }
+    else {
+      photons[num_surface++] = photons[i];
+    }
+  }
+  photons.resize(num_surface);
+
+  kernel_map_.table_mask = photon_caustics_grid_build(
+      photons, kernel_map_.cell_size_inv, photons_, cell_start_);
   kernel_map_.photons = photons_.data();
   kernel_map_.cell_start = cell_start_.data();
-  kernel_map_.num_photons = uint(num);
+  kernel_map_.num_photons = uint(photons_.size());
   kernel_map_.radius_sq = radius * radius;
   kernel_map_.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
   kernel_map_.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
+  kernel_map_.radius = radius;
+
+  kernel_map_.num_volume_photons = uint(volume_input_.size());
+  if (volume_input_.empty()) {
+    kernel_map_.volume_photons = nullptr;
+    kernel_map_.volume_cell_start = nullptr;
+    return;
+  }
+  BoundBox bounds = BoundBox::empty;
+  for (const KernelPhoton &photon : volume_input_) {
+    bounds.grow(float3(photon.P));
+  }
+  kernel_map_.volume_bounds_min = bounds.min;
+  kernel_map_.volume_bounds_max = bounds.max;
+  /* A camera segment visits the cells along it (photon_volume_gather()), so their size is the
+   * photons' mean spacing in their bounds, between 2 r and 16 r: volume photons fill whole fog
+   * banks, where cells of the surface grid's size would mostly be empty. */
+  const float3 extent = max(bounds.size(), make_float3(cell_size));
+  const float spacing = cbrtf(extent.x * extent.y * extent.z / float(volume_input_.size()));
+  kernel_map_.volume_cell_size_inv = 1.0f / clamp(spacing, cell_size, 8.0f * cell_size);
+  kernel_map_.volume_table_mask = photon_caustics_grid_build(
+      volume_input_, kernel_map_.volume_cell_size_inv, volume_photons_, volume_cell_start_);
+  kernel_map_.volume_photons = volume_photons_.data();
+  kernel_map_.volume_cell_start = volume_cell_start_.data();
 }
 
 CCL_NAMESPACE_END

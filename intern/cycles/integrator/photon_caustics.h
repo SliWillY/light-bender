@@ -122,6 +122,10 @@ class PhotonCausticsPass {
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;
+  /* Volume photons, as they come and sorted (Volume Caustics). */
+  vector<KernelPhoton> volume_input_;
+  vector<KernelPhoton> volume_photons_;
+  vector<uint> volume_cell_start_;
   KernelPhotonMap kernel_map_;
 };
 

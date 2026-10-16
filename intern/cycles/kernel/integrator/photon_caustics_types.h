@@ -117,6 +117,15 @@ struct KernelPhotonMap {
   /* Lowest Max Bounces of the lights that emit photons: the gather reads a photon's light only
    * for a path with more bounces (photon_gather_bounces_allow()). */
   float light_max_bounces_min = FLT_MAX;
+  /* The volume photons as above, in cells of their own size, and their bounds. */
+  const KernelPhoton *volume_photons = nullptr;
+  const uint *volume_cell_start = nullptr;
+  uint num_volume_photons = 0;
+  uint volume_table_mask = 0;
+  float volume_cell_size_inv = 0.0f;
+  packed_float3 volume_bounds_min = make_float3(0.0f, 0.0f, 0.0f);
+  packed_float3 volume_bounds_max = make_float3(0.0f, 0.0f, 0.0f);
+  float radius = 0.0f;
 };
 
 /* KernelShader::photon_flags. */

@@ -16,9 +16,14 @@
 
 #include "kernel/integrator/photon_caustics_types.h"
 #include "kernel/integrator/surface_shader.h"
+#ifdef __VOLUME__
+#  include "kernel/integrator/volume_shader.h"
+#endif
 
 #include "kernel/film/light_passes.h"
 #include "kernel/film/write.h"
+
+#include "util/math_intersect.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -181,6 +186,8 @@ struct PhotonGatherPasses {
   ccl_global float *buffer;
   Spectrum throughput;
   float intensity;
+  /* Whether the light passes are written. */
+  bool light_passes;
 };
 
 /* Contribution to the pixel of light summed over photons: the path's throughput, the disk
@@ -423,39 +430,33 @@ ccl_device_inline void photon_gather_write_light_passes(KernelGlobals kg,
   }
 }
 
-/* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
- * combined and Caustics passes, and to the light passes and light groups if the scene has them.
- * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
-ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
-                                                         ConstIntegratorState state,
-                                                         ccl_private ShaderData *sd,
-                                                         ccl_global float *ccl_restrict
-                                                             render_buffer)
+/* Set up the light passes and light groups that gathered light goes to, as
+ * film_write_direct_light() puts the light of camera paths: not on a path that has hit a shadow
+ * catcher. Returns whether there are any. */
+ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
+                                                 const ccl_global KernelPhotonMap *map,
+                                                 const uint32_t path_flag,
+                                                 ccl_global float *buffer,
+                                                 const Spectrum throughput,
+                                                 ccl_private PhotonGatherPasses *passes)
 {
-  const ccl_global KernelPhotonMap *map = kg->photon_map;
-  if (map == nullptr || map->num_photons == 0 || !photon_shader_has_diffuse(sd)) {
-    return;
-  }
-
-  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  /* The copy of a camera path that renders the Shadow Catcher pass sees only shadow catcher
-   * objects (SHADOW_CATCHER_PATH_VISIBILITY), so in stock it gets no caustics of other objects.
-   * Photons were traced through the whole scene: no gather there. The caustic lands in Combined
-   * through the main path, as in stock. */
-  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
-    return;
-  }
-  /* Light passes and light groups get photon light where film_write_direct_light() puts the light
-   * of camera paths: not on a path that has hit a shadow catcher. */
   const bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
                         !(path_flag & PATH_RAY_SHADOW_CATCHER_HIT);
-  const bool write_light_passes = any_pass &&
-                                  (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES);
-  const bool write_lightgroups = any_pass && kernel_data.film.pass_lightgroup != PASS_UNUSED;
+  passes->light_passes = any_pass && (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES);
+  passes->lightgroups = any_pass && kernel_data.film.pass_lightgroup != PASS_UNUSED;
+  passes->split = passes->light_passes && !(path_flag & PATH_RAY_ANY_PASS);
+  passes->diffuse = zero_spectrum();
+  passes->glossy = zero_spectrum();
+  passes->num_lightgroups = 0;
+  passes->buffer = buffer;
+  passes->throughput = throughput;
+  passes->intensity = map->intensity;
+  return passes->light_passes || passes->lightgroups;
+}
 
-  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
-  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-
+/* The camera path's bounce counts, for photon_gather_bounces_allow(). */
+ccl_device_inline PhotonGatherBounces photon_gather_camera_bounces(ConstIntegratorState state)
+{
   PhotonGatherBounces camera;
   camera.bounce = INTEGRATOR_STATE(state, path, bounce);
   camera.diffuse = INTEGRATOR_STATE(state, path, diffuse_bounce);
@@ -463,23 +464,21 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   camera.transmission = INTEGRATOR_STATE(state, path, transmission_bounce);
   camera.transparent = INTEGRATOR_STATE(state, path, transparent_bounce);
   camera.volume = INTEGRATOR_STATE(state, path, volume_bounce);
+  return camera;
+}
 
-  PhotonGatherPasses passes;
-  Spectrum L;
-  if (write_light_passes || write_lightgroups) {
-    passes.split = write_light_passes && !(path_flag & PATH_RAY_ANY_PASS);
-    passes.diffuse = zero_spectrum();
-    passes.glossy = zero_spectrum();
-    passes.lightgroups = write_lightgroups;
-    passes.num_lightgroups = 0;
-    passes.buffer = buffer;
-    passes.throughput = throughput;
-    passes.intensity = map->intensity;
-    L = photon_gather<true>(kg, sd, map, &camera, &passes);
-  }
-  else {
-    L = photon_gather<false>(kg, sd, map, &camera, nullptr);
-  }
+/* Write gathered light L to the combined and Caustics passes, and to the light passes (as
+ * pass_flag files it) and light groups set up in passes. */
+ccl_device_inline void photon_gather_write(KernelGlobals kg,
+                                           ConstIntegratorState state,
+                                           const ccl_global KernelPhotonMap *map,
+                                           const uint32_t path_flag,
+                                           const uint32_t pass_flag,
+                                           const Spectrum throughput,
+                                           const Spectrum L,
+                                           const ccl_private PhotonGatherPasses *passes,
+                                           ccl_global float *ccl_restrict buffer)
+{
   if (is_zero(L)) {
     return;
   }
@@ -502,25 +501,223 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
 
-  if (write_light_passes) {
+  if (passes->light_passes) {
     Spectrum diffuse = zero_spectrum();
     Spectrum glossy = zero_spectrum();
-    if (passes.split) {
+    if (passes->split) {
       diffuse = photon_gather_contribution(
-          throughput, passes.diffuse, map->inv_kernel_area, map->intensity);
+          throughput, passes->diffuse, map->inv_kernel_area, map->intensity);
       glossy = photon_gather_contribution(
-          throughput, passes.glossy, map->inv_kernel_area, map->intensity);
+          throughput, passes->glossy, map->inv_kernel_area, map->intensity);
     }
-    photon_gather_write_light_passes(kg, state, path_flag, contribution, diffuse, glossy, buffer);
+    photon_gather_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
   }
-  if (write_lightgroups) {
-    for (int i = 0; i < passes.num_lightgroups; i++) {
+  if (passes->lightgroups) {
+    for (int i = 0; i < passes->num_lightgroups; i++) {
       film_write_pass_spectrum(
-          buffer + kernel_data.film.pass_lightgroup + 3 * passes.lightgroup[i],
+          buffer + kernel_data.film.pass_lightgroup + 3 * passes->lightgroup[i],
           photon_gather_contribution(
-              throughput, passes.lightgroup_light[i], map->inv_kernel_area, map->intensity));
+              throughput, passes->lightgroup_light[i], map->inv_kernel_area, map->intensity));
     }
   }
 }
+
+/* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
+ * combined and Caustics passes, and to the light passes and light groups if the scene has them.
+ * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
+ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
+                                                         ConstIntegratorState state,
+                                                         ccl_private ShaderData *sd,
+                                                         ccl_global float *ccl_restrict
+                                                             render_buffer)
+{
+  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  if (map == nullptr || map->num_photons == 0 || !photon_shader_has_diffuse(sd)) {
+    return;
+  }
+
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  /* The copy of a camera path that renders the Shadow Catcher pass sees only shadow catcher
+   * objects (SHADOW_CATCHER_PATH_VISIBILITY), so in stock it gets no caustics of other objects.
+   * Photons were traced through the whole scene: no gather there. The caustic lands in Combined
+   * through the main path, as in stock. */
+  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
+    return;
+  }
+
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+  const PhotonGatherBounces camera = photon_gather_camera_bounces(state);
+
+  PhotonGatherPasses passes;
+  const Spectrum L = photon_gather_passes_init(kg, map, path_flag, buffer, throughput, &passes) ?
+                         photon_gather<true>(kg, sd, map, &camera, &passes) :
+                         photon_gather<false>(kg, sd, map, &camera, nullptr);
+  photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
+}
+
+#ifdef __VOLUME__
+/* Swizzle a vector so that component `axis` comes first, and back for cell coordinates. */
+ccl_device_inline float3 photon_axis_first(const float3 v, const int axis)
+{
+  return (axis == 0) ? v : (axis == 1) ? make_float3(v.y, v.z, v.x) : make_float3(v.z, v.x, v.y);
+}
+
+ccl_device_inline int3 photon_axis_restore(const int3 c, const int axis)
+{
+  return (axis == 0) ? c : (axis == 1) ? make_int3(c.z, c.x, c.y) : make_int3(c.y, c.z, c.x);
+}
+
+/* The beam estimate (Volume Caustics): in-scattered photon light along the camera ray's segment
+ * from ray->tmin to ray->tmax through a homogeneous medium with coefficients sigma_s and sigma_t
+ * and the phase functions of sd. A 2D kernel across the ray: every volume photon within r of the
+ * segment adds T(tmin, t) sigma_s phase(-D, wi) power / (pi r^2) at its distance t along the ray
+ * (Jarosz et al. 2008). The cells are visited once each, slab by slab along the ray's major axis:
+ * a point within r of the ray lies within r along that axis of the ray point closest to it, so
+ * the slab's cells within r of the ray piece over the slab widened by r hold all its photons, and
+ * a photon counts only in its own cell, which shared slots can't fool. */
+template<bool use_passes>
+ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
+                                         const ccl_private Ray *ray,
+                                         const ccl_private ShaderData *sd,
+                                         const Spectrum sigma_s,
+                                         const Spectrum sigma_t,
+                                         const ccl_global KernelPhotonMap *map,
+                                         const ccl_private PhotonGatherBounces *camera,
+                                         ccl_private PhotonGatherPasses *passes)
+{
+  Spectrum L = zero_spectrum();
+  /* The part of the segment within r of the volume photons. */
+  const float r = map->radius;
+  const float3 r3 = make_float3(r, r, r);
+  Interval<float> t_range = {ray->tmin, ray->tmax};
+  if (!ray_aabb_intersect(float3(map->volume_bounds_min) - r3,
+                          float3(map->volume_bounds_max) + r3,
+                          ray->P,
+                          ray->D,
+                          &t_range))
+  {
+    return L;
+  }
+
+  ShaderVolumePhases phases;
+  volume_shader_copy_phases(&phases, sd);
+  if (phases.num_closure == 0) {
+    return L;
+  }
+
+  const float3 aD = fabs(ray->D);
+  const int axis = (aD.x >= aD.y && aD.x >= aD.z) ? 0 : (aD.y >= aD.z ? 1 : 2);
+  const float3 P = photon_axis_first(ray->P, axis);
+  const float3 D = photon_axis_first(ray->D, axis);
+  const float inv = map->volume_cell_size_inv;
+  const float3 A = P + D * t_range.min;
+  const float3 B = P + D * t_range.max;
+  const int k_begin = photon_grid_coord((fminf(A.x, B.x) - r) * inv);
+  const int k_end = photon_grid_coord((fmaxf(A.x, B.x) + r) * inv);
+  for (int k = k_begin; k <= k_end; k++) {
+    /* The ray piece over slab k widened by r. */
+    const float x0 = float(k) / inv - r;
+    const float x1 = float(k + 1) / inv + r;
+    const float ta = (x0 - P.x) / D.x;
+    const float tb = (x1 - P.x) / D.x;
+    const float t0 = fmaxf(fminf(ta, tb), t_range.min);
+    const float t1 = fminf(fmaxf(ta, tb), t_range.max);
+    if (!(t0 <= t1)) {
+      continue;
+    }
+    const float3 Q0 = P + D * t0;
+    const float3 Q1 = P + D * t1;
+    const int3 lo = photon_grid_cell(min(Q0, Q1) - r3, inv);
+    const int3 hi = photon_grid_cell(max(Q0, Q1) + r3, inv);
+    for (int z = lo.z; z <= hi.z; z++) {
+      for (int y = lo.y; y <= hi.y; y++) {
+        const int3 cell = photon_axis_restore(make_int3(k, y, z), axis);
+        const uint slot = photon_grid_slot(cell, map->volume_table_mask);
+        const uint begin = map->volume_cell_start[slot];
+        const uint end = map->volume_cell_start[slot + 1];
+        for (uint i = begin; i < end; i++) {
+          const ccl_global KernelPhoton &photon = map->volume_photons[i];
+          const float3 photon_P = float3(photon.P);
+          const int3 photon_cell = photon_grid_cell(photon_P, inv);
+          if (photon_cell.x != cell.x || photon_cell.y != cell.y || photon_cell.z != cell.z) {
+            continue;
+          }
+          const float3 d = photon_P - ray->P;
+          const float t = dot(d, ray->D);
+          if (t < ray->tmin || t > ray->tmax || len_squared(d - ray->D * t) > map->radius_sq) {
+            continue;
+          }
+          if (!photon_gather_bounces_allow(kg, map, camera, photon, PHOTON_RECEIVER_VOLUME)) {
+            continue;
+          }
+          /* The camera path's in-scattering toward the photon's previous vertex, with the phase
+           * functions mixed by their sample weights as the camera path samples them. */
+          BsdfEval phase_eval;
+          bsdf_eval_init(&phase_eval, zero_spectrum());
+          _volume_shader_phase_eval_mis(
+              sd, &phases, float3(photon.wi), nullptr, &phase_eval, 0.0f, 0.0f);
+          const Spectrum term = volume_color_transmittance(sigma_t, t - ray->tmin) * sigma_s *
+                                bsdf_eval_sum(&phase_eval) * rgb_to_spectrum(float3(photon.power));
+          L += term;
+          if (use_passes && passes->lightgroups) {
+            photon_gather_lightgroup_add(kg, passes, map, photon.light_flags, term);
+          }
+        }
+      }
+    }
+  }
+  return L * map->inv_kernel_area;
+}
+
+/* The beam estimate on a camera segment through a homogeneous medium that scatters (from
+ * volume_integrate_homogeneous(), before the segment is sampled), on paths with no diffuse bounce
+ * and no scatter in such a medium before it, written as integrate_surface_photon_gather() writes.
+ * The light goes to the light passes as stock files the light that a volume scatter on this path
+ * brings: Volume Indirect, or by the pass weights after a surface bounce. Out of line, so the
+ * volume kernel is unchanged when the photon pass is off. */
+ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
+                                                        ConstIntegratorState state,
+                                                        const ccl_private Ray *ray,
+                                                        const ccl_private ShaderData *sd,
+                                                        const Spectrum sigma_s,
+                                                        const Spectrum sigma_t,
+                                                        ccl_global float *ccl_restrict
+                                                            render_buffer)
+{
+  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  if (map == nullptr || map->num_volume_photons == 0) {
+    return;
+  }
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if (path_flag &
+      (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS | PATH_RAY_SHADOW_CATCHER_PASS))
+  {
+    return;
+  }
+  /* The path survived Russian roulette to get here; stock divides its throughput by that
+   * probability where it scatters next (volume_integrate_event()). */
+  const float continuation_probability = INTEGRATOR_STATE(state, path, continuation_probability);
+  if (!(continuation_probability > 0.0f)) {
+    return;
+  }
+
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput) / continuation_probability;
+  const PhotonGatherBounces camera = photon_gather_camera_bounces(state);
+
+  PhotonGatherPasses passes;
+  const bool use_passes = photon_gather_passes_init(
+      kg, map, path_flag, buffer, throughput, &passes);
+  passes.split = false;
+  const Spectrum L = use_passes ? photon_volume_gather<true>(
+                                      kg, ray, sd, sigma_s, sigma_t, map, &camera, &passes) :
+                                  photon_volume_gather<false>(
+                                      kg, ray, sd, sigma_s, sigma_t, map, &camera, nullptr);
+  const uint32_t pass_flag = (path_flag & PATH_RAY_ANY_PASS) ? path_flag :
+                                                               (path_flag | PATH_RAY_VOLUME_PASS);
+  photon_gather_write(kg, state, map, path_flag, pass_flag, throughput, L, &passes, buffer);
+}
+#endif
 
 CCL_NAMESPACE_END

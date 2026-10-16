@@ -539,6 +539,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   PathTraceWork::RenderStatistics statistics;
   double photon_time = 0.0;
   size_t num_stored = 0;
+  size_t num_stored_volume = 0;
   size_t num_capped = 0;
   int num_rendered = 0;
   for (int i = 0; i < num_samples; i++) {
@@ -572,6 +573,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
+    num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
     photon_time += time_dt() - photon_start_time;
 
     path_trace_work->render_samples(statistics, sample, 1, sample_offset);
@@ -587,6 +589,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
            << " photon paths, " << (num_rendered ? num_stored / num_rendered : 0)
            << " photons stored per pass, " << photon_time << " of " << work_time
            << " seconds spent on photons";
+  if (photon_caustics_params_.use_volume) {
+    LOG_INFO << "Caustic photons: of these, "
+             << (num_rendered ? num_stored_volume / num_rendered : 0)
+             << " volume photons stored per pass";
+  }
   if (num_capped != 0) {
     /* What such a path would have stored further on is missing from the render. */
     LOG_INFO << "Caustic photons: " << num_capped
