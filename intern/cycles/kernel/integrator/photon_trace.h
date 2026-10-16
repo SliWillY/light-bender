@@ -359,6 +359,9 @@
  *   diffuse or H vertex the camera gathers at: L ... X ... S H E, L X S D E and L S D X D E.
  *   Light that an X scatters between a caustic bounce and the camera's ray to it is path-traced.
  * - Volumes > Biased (ray marching): the setting does nothing.
+ * - The Light Path node's Is Diffuse Ray reads 0 on a camera ray that leaves such a scatter while
+ *   the cut applies to it, and 1 in the photon's kept shading (D21's limit, for shaders that use
+ *   it).
  * - Volume Scatter ray visibility is ignored: every bounce kind carries the segment after a
  * photon's volume scatter. Light linking isn't tested at a first scattering vertex in a volume,
  * and Receive (Casters: Selected) doesn't apply to volumes.
