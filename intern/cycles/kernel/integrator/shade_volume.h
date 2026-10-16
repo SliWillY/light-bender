@@ -25,6 +25,10 @@
 
 #include "kernel/sample/lcg.h"
 
+#ifdef __PHOTON_CAUSTICS__
+#  include "kernel/integrator/photon_caustics.h"
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* Events for probabilistic scattering. */
@@ -2714,6 +2718,18 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
 #  endif
 
   path_state_next(kg, state, label, sd->runtime_flag);
+#  ifdef __PHOTON_CAUSTICS__
+  if (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) {
+    /* Volume Caustics: after a scatter in a homogeneous medium the cut applies, as after a diffuse
+     * bounce (photon_trace.h). */
+    if (volume_is_homogeneous<false>(kg, state)) {
+      INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_VOLUME_CAUSTICS;
+    }
+    else {
+      INTEGRATOR_STATE_WRITE(state, path, flag) &= ~PATH_RAY_VOLUME_CAUSTICS;
+    }
+  }
+#  endif
   return true;
 }
 
