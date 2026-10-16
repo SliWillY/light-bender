@@ -309,12 +309,17 @@ enum PathRayFlag : uint32_t {
 };
 
 /* The visibility that closures read for the caustics cut: a ray that leaves a volume scatter in a
- * homogeneous medium with Volume Caustics on is cut as a diffuse ray is. Never set otherwise. */
-#define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) \
-  ((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
-    ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ? \
-       PathRayVisibility((visibility) | PATH_RAY_VISIBILITY_DIFFUSE) : \
-       (visibility))
+ * homogeneous medium with Volume Caustics on is cut as a diffuse ray is. Never set otherwise, and
+ * the raw visibility in kernels without the photon pass. */
+#ifdef __PHOTON_CAUSTICS__
+#  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) \
+    ((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
+      ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ? \
+         PathRayVisibility((visibility) | PATH_RAY_VISIBILITY_DIFFUSE) : \
+         (visibility))
+#else
+#  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) (visibility)
+#endif
 
 // 8bit enum, just in case we need to move more variables in it
 enum PathRayMNEE {
