@@ -760,7 +760,8 @@ void ShaderManager::device_update_common(Device * /*device*/,
     kshader->constant_emission[1] = shader->emission_estimate.y;
     kshader->constant_emission[2] = shader->emission_estimate.z;
     kshader->cryptomatte_id = util_hash_to_float(cryptomatte_id);
-    kshader->photon_flags = shader->get_photon_caustics_cast() ? PHOTON_SHADER_CASTER : 0;
+    kshader->photon_flags = (shader->get_photon_caustics_cast() ? PHOTON_SHADER_CASTER : 0) |
+                            (shader->has_volume_scatter ? PHOTON_SHADER_VOLUME_SCATTER : 0);
     kshader++;
 
     has_transparent_shadow |= (flag & SD_HAS_TRANSPARENT_SHADOW) != 0;

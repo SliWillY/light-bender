@@ -2767,6 +2767,24 @@ ccl_device_inline int photon_volume_stack_last_object(IntegratorShadowState volu
   }
 }
 
+/* Whether a volume on the photon's stack can scatter (PHOTON_SHADER_VOLUME_SCATTER, told from the
+ * shader graph on the host). */
+ccl_device_inline bool photon_volume_stack_can_scatter(KernelGlobals kg,
+                                                       IntegratorShadowState volume_state)
+{
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      return false;
+    }
+    if (kernel_data_fetch(shaders, entry.shader & SHADER_MASK).photon_flags &
+        PHOTON_SHADER_VOLUME_SCATTER)
+    {
+      return true;
+    }
+  }
+}
+
 /* Casters: Selected: whether the volumes on the photon's stack receive caustics (none has Receive
  * off). */
 ccl_device_inline bool photon_volume_stack_receives(KernelGlobals kg,
@@ -2816,9 +2834,10 @@ ccl_device_inline bool photon_volume_stack_shadow_alike(KernelGlobals kg,
  * event's T(t) / pdf(t) for a scatter at t, the pdf summed over the channels, or T(segment) /
  * P(pass). A scatter then samples a direction from the phase functions as
  * integrate_volume_phase_scatter() does. A stack with a heterogeneous volume goes to
- * photon_volume_sample_heterogeneous(); homogeneous volumes that don't scatter are left to
- * photon_volume_transmittance(). Not inlined, so that its ShaderData doesn't sit on the stack next
- * to the trace loop's. */
+ * photon_volume_sample_heterogeneous() if one of its volumes can scatter, else it is left to
+ * photon_volume_transmittance() as without the setting; so are homogeneous volumes that don't
+ * scatter where the shadow ray sees them alike. Not inlined, so that its ShaderData doesn't sit on
+ * the stack next to the trace loop's. */
 ccl_device_noinline PhotonVolumeEvent
 photon_volume_sample(KernelGlobals kg,
                      IntegratorShadowState volume_state,
@@ -2837,6 +2856,10 @@ photon_volume_sample(KernelGlobals kg,
     return PHOTON_VOLUME_DIM;
   }
   if (!volume_is_homogeneous<true>(kg, volume_state)) {
+    if (!photon_volume_stack_can_scatter(kg, volume_state)) {
+      /* Heterogeneous absorption alone: only dimmed, as without the setting. */
+      return PHOTON_VOLUME_DIM;
+    }
     return photon_volume_sample_heterogeneous(
         kg, volume_state, emit, photon_index, step, ray, tmax, channel_weights, weight, scatter);
   }
@@ -3383,8 +3406,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 #ifdef __VOLUME__
     if (use_volumes) {
       /* The segment's transmittance, or with Volume Caustics in volumes that scatter (or a stack
-       * with a heterogeneous one) the weight of passing or of scattering in it, for the kept
-       * throughput as for the full one: the cut doesn't touch volumes. */
+       * with a heterogeneous one, where one can scatter) the weight of passing or of scattering in
+       * it, for the kept throughput as for the full one: the cut doesn't touch volumes. */
       Spectrum volume_weight;
       PhotonVolumeScatter scatter;
       const PhotonVolumeEvent event = photon_volume_sample(

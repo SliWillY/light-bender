@@ -132,6 +132,8 @@ struct KernelPhotonMap {
 enum PhotonShaderFlag {
   /* Surfaces with this shader are photon casters (material Cast Photon Caustics). */
   PHOTON_SHADER_CASTER = (1 << 0),
+  /* The shader's volume can scatter (Shader::has_volume_scatter). */
+  PHOTON_SHADER_VOLUME_SCATTER = (1 << 1),
 };
 
 /* Half thickness of the gather kernel as a fraction of its radius. Photons farther than this from
