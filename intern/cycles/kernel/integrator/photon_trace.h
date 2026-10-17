@@ -389,6 +389,9 @@
  * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
  *   other side of a surface along it are gathered (as the surface gather's edge leak); near the
  *   boundary of an X, photons of one side are gathered with the other side's coefficients.
+ * - Through X the beam's ratio-tracking walk stops after VOLUME_MAX_STEPS tentative collisions, as
+ *   stock's null scattering stops its own walk: photons beyond the last collision keep the
+ *   transmittance there, too bright on a very long or dense segment.
  * - A volume shader with a Light Path node: majorants as stock's, estimated for non-camera rays.
  * - Cost: a camera segment visits the grid cells within r of its part inside the volume photons'
  *   bounds, cells of the photons' mean spacing there (2r to 16r, and at least 1/256 of the bounds'

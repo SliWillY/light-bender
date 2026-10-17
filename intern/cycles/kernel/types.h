@@ -302,15 +302,15 @@ enum PathRayFlag : uint32_t {
   /* Path has associated wavelength. */
   PATH_RAY_SPECTRAL = (1U << 27U),
 
-  /* Caustic photon pass with Volume Caustics: the path's last volume scatter was in a homogeneous
-   * medium, so the caustics cut applies to the ray that leaves it (CAUSTICS_CUT_VISIBILITY()) and
-   * the path gathers no more photons. */
+  /* Caustic photon pass with Volume Caustics: the path has had a volume scatter (in any volume),
+   * so the caustics cut applies to the ray that leaves it (CAUSTICS_CUT_VISIBILITY()) and the path
+   * gathers no more photons. */
   PATH_RAY_VOLUME_CAUSTICS = (1U << 28U),
 };
 
-/* The visibility that closures read for the caustics cut: a ray that leaves a volume scatter in a
- * homogeneous medium with Volume Caustics on is cut as a diffuse ray is. Never set otherwise, and
- * the raw visibility in kernels without the photon pass. */
+/* The visibility that closures read for the caustics cut: a ray that leaves any volume scatter
+ * with Volume Caustics on is cut as a diffuse ray is. Never set otherwise, and the raw visibility
+ * in kernels without the photon pass. */
 #ifdef __PHOTON_CAUSTICS__
 #  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) \
     ((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
