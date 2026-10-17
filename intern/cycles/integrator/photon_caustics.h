@@ -99,6 +99,21 @@ class PhotonCausticsPass {
   /* Radius of pass `pass`. */
   static float pass_radius(const PhotonCausticsParams &params, int pass);
 
+  /* Volume Caustics: hold the volume photons of pass `pass` to a budget of
+   * PHOTON_VOLUME_BUDGET_PER_PATH per photon path, by the probability with which the kernel stores
+   * each (KernelPhotonEmit::volume_store_probability), set from what the previous pass would have
+   * stored without it (`previous_num_volume` photons stored), or on the first pass from the most
+   * a path can store (one per volume bounce). Call before emit_params(). */
+  void update_volume_budget(int pass,
+                            int num_paths,
+                            int max_volume_bounces,
+                            size_t previous_num_volume);
+
+  float volume_store_probability() const
+  {
+    return volume_store_probability_;
+  }
+
   /* Take the photons of this pass and build the grid for gather radius `radius`. */
   void build(vector<KernelPhoton> &photons, float radius);
 
@@ -123,6 +138,7 @@ class PhotonCausticsPass {
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;
   /* Volume photons, as they come and sorted (Volume Caustics). */
+  float volume_store_probability_ = 1.0f;
   vector<KernelPhoton> volume_input_;
   vector<KernelPhoton> volume_photons_;
   vector<uint> volume_cell_start_;

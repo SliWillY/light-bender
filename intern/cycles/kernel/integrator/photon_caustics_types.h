@@ -208,6 +208,10 @@ struct KernelPhotonEmit {
    * Open Shading Language): only then does a photon need the throughput of camera paths that
    * arrive by a glossy or transmission ray, throughput_uncut in integrator_photon_trace(). */
   int cut_keeps_glossy = 0;
+  /* Volume Caustics: the probability with which a volume photon is stored, its power divided by
+   * it, so that the volume photons of a pass stay within a budget
+   * (PhotonCausticsPass::update_volume_budget()). One draws no random number. */
+  float volume_store_probability = 1.0f;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
 

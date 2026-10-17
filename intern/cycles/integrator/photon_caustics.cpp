@@ -757,8 +757,28 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   }
   emit.casters_selected = casters_selected_;
   emit.cut_keeps_glossy = scene_.cut_keeps_glossy;
+  emit.volume_store_probability = volume_store_probability_;
   return emit;
 }
+
+/* Volume photons a pass may store per photon path, on average (update_volume_budget()). */
+#define PHOTON_VOLUME_BUDGET_PER_PATH 2
+
+void PhotonCausticsPass::update_volume_budget(const int pass,
+                                              const int num_paths,
+                                              const int max_volume_bounces,
+                                              const size_t previous_num_volume)
+{
+  const double budget = double(PHOTON_VOLUME_BUDGET_PER_PATH) * double(num_paths);
+  const double expected = (pass == 1) ?
+                              double(num_paths) * double(max(max_volume_bounces, 1)) :
+                              double(previous_num_volume) / double(volume_store_probability_);
+  volume_store_probability_ = (expected > budget) ? float(budget / expected) : 1.0f;
+}
+
+/* Most cells of the volume photon grid along the longest side of its bounds
+ * (PhotonCausticsPass::build()). */
+#define PHOTON_VOLUME_GRID_MAX_CELLS 256
 
 float PhotonCausticsPass::pass_radius(const PhotonCausticsParams &params, const int pass)
 {
@@ -842,10 +862,17 @@ void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius
   kernel_map_.volume_bounds_max = bounds.max;
   /* A camera segment visits the cells along it (photon_volume_gather()), so their size is the
    * photons' mean spacing in their bounds, between 2 r and 16 r: volume photons fill whole fog
-   * banks, where cells of the surface grid's size would mostly be empty. */
+   * banks, where cells of the surface grid's size would mostly be empty. And at least
+   * 1 / PHOTON_VOLUME_GRID_MAX_CELLS of the bounds' longest side, so that a segment visits a
+   * bounded number of slabs where photons spread far (thin world fog). */
   const float3 extent = max(bounds.size(), make_float3(cell_size));
   const float spacing = cbrtf(extent.x * extent.y * extent.z / float(volume_input_.size()));
-  kernel_map_.volume_cell_size_inv = 1.0f / clamp(spacing, cell_size, 8.0f * cell_size);
+  const float cell = clamp(spacing, cell_size, 8.0f * cell_size);
+  const float capped_cell = max(cell, reduce_max(extent) / float(PHOTON_VOLUME_GRID_MAX_CELLS));
+  kernel_map_.volume_cell_size_inv = 1.0f / capped_cell;
+  LOG_DEBUG << "Caustic photons: " << volume_input_.size() << " volume photons in bounds "
+            << bounds.min << " to " << bounds.max << ", cells of " << capped_cell << " (uncapped "
+            << cell << ")";
   kernel_map_.volume_table_mask = photon_caustics_grid_build(
       volume_input_, kernel_map_.volume_cell_size_inv, volume_photons_, volume_cell_start_);
   kernel_map_.volume_photons = volume_photons_.data();

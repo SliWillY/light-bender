@@ -2721,6 +2721,29 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
   return PHOTON_VOLUME_PASS;
 }
 
+/* Whether the volumes on the photon's stack give a shadow ray (photon_volume_transmittance()) the
+ * same coefficients as the photon's own evaluation with PHOTON_VOLUME_VISIBILITY: their objects
+ * are seen by both or by neither, and no shader has a Light Path node. */
+ccl_device_inline bool photon_volume_stack_shadow_alike(KernelGlobals kg,
+                                                        IntegratorShadowState volume_state)
+{
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      return true;
+    }
+    if (kernel_data_fetch(shaders, entry.shader & SHADER_MASK).flags & SD_HAS_LIGHT_PATH_NODE) {
+      return false;
+    }
+    if (entry.object != OBJECT_NONE) {
+      const uint visibility = kernel_data_fetch(objects, entry.object).visibility;
+      if (!(visibility & PATH_RAY_VISIBILITY_SHADOW) != !(visibility & PHOTON_VOLUME_VISIBILITY)) {
+        return false;
+      }
+    }
+  }
+}
+
 /* Volume Caustics: free-flight sampling of the photon's segment from ray->tmin to tmax through the
  * volumes on its stack, as a camera path samples a homogeneous segment
  * (volume_integrate_homogeneous(), without guiding): the coefficients of every volume on the
@@ -2762,22 +2785,27 @@ photon_volume_sample(KernelGlobals kg,
   sd.lcg_state = lcg_state_init(
       INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel), uint(step), emit->pass, 0x15b4f88d);
   volume_shader_eval<true>(kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
-  if (!(sd.runtime_flag & SR_SCATTER)) {
-    return PHOTON_VOLUME_DIM;
-  }
   Spectrum sigma_s = zero_spectrum();
-  for (int i = 0; i < sd.num_closure; i++) {
-    if (CLOSURE_IS_VOLUME(sd.closure[i].type)) {
-      sigma_s += sd.closure[i].weight;
+  if (sd.runtime_flag & SR_SCATTER) {
+    for (int i = 0; i < sd.num_closure; i++) {
+      if (CLOSURE_IS_VOLUME(sd.closure[i].type)) {
+        sigma_s += sd.closure[i].weight;
+      }
     }
-  }
-  if (is_zero(sigma_s)) {
-    return PHOTON_VOLUME_DIM;
   }
   const Spectrum sigma_t = (sd.runtime_flag & SR_EXTINCTION) ? sd.closure_transparent_extinction :
                                                                zero_spectrum();
-
   const float ray_length = tmax - ray->tmin;
+  if (is_zero(sigma_s)) {
+    /* Absorption only: the segment's transmittance from these coefficients, the same as the
+     * shadow ray's (photon_volume_transmittance()) when the volumes look the same to it. */
+    if (!photon_volume_stack_shadow_alike(kg, volume_state)) {
+      return PHOTON_VOLUME_DIM;
+    }
+    *weight = is_zero(sigma_t) ? one_spectrum() : volume_color_transmittance(sigma_t, ray_length);
+    return PHOTON_VOLUME_PASS;
+  }
+
   const Spectrum transmittance = volume_color_transmittance(sigma_t, ray_length);
   const Spectrum albedo = safe_divide_color(sigma_s, sigma_t);
   const float4 rand = sobol_burley_sample_4D(
@@ -3324,7 +3352,16 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * (photon_volume_gather()). With Casters: Selected only light that has left a caster.
          * Not stored if no camera path that scatters here could use it (Volume Bounces 0). */
         const float3 P = ray.P + ray.D * scatter.t;
-        const Spectrum caustic = (throughput - throughput_kept) * power;
+        Spectrum caustic = (throughput - throughput_kept) * power;
+        /* Within the pass's budget: stored with probability volume_store_probability, its power
+         * divided by it. */
+        const float store_probability = emit->volume_store_probability;
+        if (store_probability < 1.0f) {
+          caustic = (hash_uint3_to_float(photon_index, uint(step), emit->seed ^ 0x2545f491) <
+                     store_probability) ?
+                        caustic / store_probability :
+                        zero_spectrum();
+        }
         const float3 caustic_rgb = spectrum_to_rgb(caustic);
         if ((!emit->casters_selected || via_caster) && !is_zero(caustic) &&
             isfinite_safe(caustic_rgb) && isfinite_safe(P) &&

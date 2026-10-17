@@ -541,6 +541,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   size_t num_stored = 0;
   size_t num_stored_volume = 0;
   size_t num_capped = 0;
+  float min_volume_store_probability = 1.0f;
   int num_rendered = 0;
   for (int i = 0; i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
@@ -552,6 +553,13 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     const int pass = sample - sample_offset + 1;
 
     const double photon_start_time = time_dt();
+    photon_caustics_pass_.update_volume_budget(
+        pass,
+        num_paths,
+        device_scene_->data.integrator.max_volume_bounce - 1,
+        photon_caustics_pass_.kernel_map()->num_volume_photons);
+    min_volume_store_probability = min(min_volume_store_probability,
+                                       photon_caustics_pass_.volume_store_probability());
     const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
     photon_caustics_buffer_.clear();
@@ -593,7 +601,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   if (photon_caustics_params_.use_volume) {
     LOG_INFO << "Caustic photons: of these, "
              << (num_rendered ? num_stored_volume / num_rendered : 0)
-             << " volume photons stored per pass";
+             << " volume photons stored per pass, with probability down to "
+             << min_volume_store_probability;
   }
   if (num_capped != 0) {
     /* What such a path would have stored further on is missing from the render. */
