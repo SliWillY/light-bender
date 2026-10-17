@@ -2005,6 +2005,12 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
         kg, state, ray, sd, rng_state, render_buffer, vstate, equiangular_coeffs.t_range, result);
   }
   else {
+#  ifdef __PHOTON_CAUSTICS__
+    if (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) {
+      /* Volume Caustics: the photon light that this segment scatters toward the camera. */
+      integrate_volume_photon_gather_heterogeneous(kg, state, ray, rng_state, render_buffer);
+    }
+#  endif
     volume_integrate_heterogeneous(kg, state, ray, sd, *rng_state, render_buffer, vstate, result);
   }
 
@@ -2728,14 +2734,9 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
   path_state_next(kg, state, label, sd->runtime_flag);
 #  ifdef __PHOTON_CAUSTICS__
   if (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) {
-    /* Volume Caustics: after a scatter in a homogeneous medium the cut applies, as after a diffuse
-     * bounce (photon_trace.h). */
-    if (volume_is_homogeneous<false>(kg, state)) {
-      INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_VOLUME_CAUSTICS;
-    }
-    else {
-      INTEGRATOR_STATE_WRITE(state, path, flag) &= ~PATH_RAY_VOLUME_CAUSTICS;
-    }
+    /* Volume Caustics: after a scatter in a volume the cut applies, as after a diffuse bounce
+     * (photon_trace.h). */
+    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_VOLUME_CAUSTICS;
   }
 #  endif
   return true;

@@ -723,6 +723,16 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
                                                                (path_flag | PATH_RAY_VOLUME_PASS);
   photon_gather_write(kg, state, map, path_flag, pass_flag, throughput, L, &passes, buffer);
 }
+
+/* The beam estimate on a camera segment through a stack with a heterogeneous volume (from
+ * volume_integrate_null_scattering()). Defined in photon_trace.h, after stock's volume
+ * integration, whose octree walk it takes. */
+ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
+    KernelGlobals kg,
+    IntegratorState state,
+    const ccl_private Ray *ray,
+    const ccl_private RNGState *rng_state,
+    ccl_global float *ccl_restrict render_buffer);
 #endif
 
 CCL_NAMESPACE_END

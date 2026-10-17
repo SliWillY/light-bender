@@ -2822,6 +2822,239 @@ photon_volume_sample(KernelGlobals kg,
   }
   return PHOTON_VOLUME_SCATTER;
 }
+
+/* Collisions of the beam estimate's transmittance walk held at once, and the transmittance below
+ * which the walk goes on by Russian roulette (integrate_volume_photon_gather_heterogeneous()). */
+#  define PHOTON_BEAM_WALK_SIZE 32
+#  define PHOTON_BEAM_WALK_ROULETTE 0.05f
+
+/* The beam estimate on a camera segment through a stack with a heterogeneous volume (X), declared
+ * in photon_caustics.h, on the paths integrate_volume_photon_gather() gathers on for a homogeneous
+ * one: every volume photon within r of the segment adds T(tmin, t) sigma_s phase power / (pi r^2)
+ * at its distance t along the ray. sigma_s and the phase functions are the camera's stack's at
+ * that point (the photon's projection), evaluated per photon as the camera's own scatter there
+ * would see them. T comes from one ratio-tracking walk along the segment against stock's octree
+ * majorants: the running product of 1 - sigma_t / majorant over the tentative collisions before t
+ * is an unbiased estimate for every t at once (and for any majorant); below
+ * PHOTON_BEAM_WALK_ROULETTE it goes on by Russian roulette. The walk is held in chunks of
+ * PHOTON_BEAM_WALK_SIZE collisions, each gathering the photons whose t lies in its interval. */
+ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
+    KernelGlobals kg,
+    IntegratorState state,
+    const ccl_private Ray *ray,
+    const ccl_private RNGState *rng_state,
+    ccl_global float *ccl_restrict render_buffer)
+{
+  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  if (map == nullptr || map->num_volume_photons == 0) {
+    return;
+  }
+  /* A path that can't scatter here (PATH_RAY_TERMINATE) gets no light scattered in from path
+   * tracing either, as a homogeneous segment's attenuation-only case. */
+  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  if (path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS |
+                   PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE))
+  {
+    return;
+  }
+  const float continuation_probability = INTEGRATOR_STATE(state, path, continuation_probability);
+  if (!(continuation_probability > 0.0f)) {
+    return;
+  }
+  /* The part of the segment within r of the volume photons. */
+  const float r = map->radius;
+  const float3 r3 = make_float3(r, r, r);
+  Interval<float> t_range = {ray->tmin, ray->tmax};
+  if (!ray_aabb_intersect(float3(map->volume_bounds_min) - r3,
+                          float3(map->volume_bounds_max) + r3,
+                          ray->P,
+                          ray->D,
+                          &t_range))
+  {
+    return;
+  }
+
+  ShaderData sd;
+  Ray segment = *ray;
+  segment.tmax = t_range.max;
+  shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
+  sd.lcg_state = lcg_state_init(
+      rng_state->rng_pixel, rng_state->rng_offset, rng_state->sample, 0x3a1f6c55);
+  uint lcg = lcg_state_init(
+      rng_state->rng_pixel, rng_state->rng_offset, rng_state->sample, 0x71c9e2d3);
+  RNGState walk_rng_state = *rng_state;
+  path_state_rng_scramble(&walk_rng_state, 0x5b8e3f17);
+  const PathRayVisibility visibility = INTEGRATOR_STATE(state, path, visibility);
+  OctreeTracing octree(segment.tmin);
+  if (!volume_octree_setup<false>(
+          kg, &segment, &sd, state, &walk_rng_state, visibility, path_flag, octree))
+  {
+    return;
+  }
+
+  ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
+  const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput) / continuation_probability;
+  const PhotonGatherBounces camera = photon_gather_camera_bounces(state);
+  PhotonGatherPasses passes;
+  const bool use_passes = photon_gather_passes_init(
+      kg, map, path_flag, buffer, throughput, &passes);
+  passes.split = false;
+
+  /* The grid's slabs along the ray's major axis, as photon_volume_gather() visits them. */
+  const float3 aD = fabs(ray->D);
+  const int axis = (aD.x >= aD.y && aD.x >= aD.z) ? 0 : (aD.y >= aD.z ? 1 : 2);
+  const float3 P = photon_axis_first(ray->P, axis);
+  const float3 D = photon_axis_first(ray->D, axis);
+  const float inv = map->volume_cell_size_inv;
+
+  Spectrum L = zero_spectrum();
+  float walk_t[PHOTON_BEAM_WALK_SIZE];
+  Spectrum walk_T[PHOTON_BEAM_WALK_SIZE];
+  /* The transmittance from the segment's start to lo, where the chunk starts. */
+  Spectrum T_lo = one_spectrum();
+  float lo = t_range.min;
+  /* Where the walk ends: the segment's end, or where roulette ends it. */
+  float t_end = t_range.max;
+  float t = segment.tmin;
+  int steps = 0;
+  bool walk_end = false;
+  while (!walk_end) {
+    /* The chunk's collisions. */
+    int n = 0;
+    Spectrum T = T_lo;
+    while (n < PHOTON_BEAM_WALK_SIZE) {
+      float dt;
+      float sigma_max;
+      if (steps++ >= VOLUME_MAX_STEPS ||
+          !photon_volume_walk_advance<false>(kg,
+                                             &segment,
+                                             &sd,
+                                             state,
+                                             &walk_rng_state,
+                                             visibility,
+                                             path_flag,
+                                             octree,
+                                             photon_volume_walk_rand(&lcg),
+                                             &t,
+                                             &dt,
+                                             &sigma_max))
+      {
+        walk_end = true;
+        break;
+      }
+      sd.P = segment.P + segment.D * t;
+      T *= one_spectrum() -
+           volume_shader_eval_extinction<false>(kg, state, &sd, visibility, path_flag) / sigma_max;
+      const float T_max = reduce_max(fabs(T));
+      if (T_max < PHOTON_BEAM_WALK_ROULETTE) {
+        const float survive = T_max / PHOTON_BEAM_WALK_ROULETTE;
+        T = (photon_volume_walk_rand(&lcg) < survive) ? T / survive : zero_spectrum();
+      }
+      if (t < lo) {
+        T_lo = T;
+      }
+      else {
+        walk_t[n] = t;
+        walk_T[n++] = T;
+      }
+      if (is_zero(T)) {
+        t_end = t;
+        walk_end = true;
+        break;
+      }
+    }
+    if (is_zero(T_lo) && n == 0) {
+      break;
+    }
+    /* The photons with t in [lo, hi), or to the walk's end in the last chunk. */
+    const float hi = walk_end ? t_end : walk_t[n - 1];
+    const float3 A = P + D * lo;
+    const float3 B = P + D * hi;
+    const int k_begin = photon_grid_coord((fminf(A.x, B.x) - r) * inv);
+    const int k_end = photon_grid_coord((fmaxf(A.x, B.x) + r) * inv);
+    for (int k = k_begin; k <= k_end; k++) {
+      const float x0 = float(k) / inv - r;
+      const float x1 = float(k + 1) / inv + r;
+      const float ta = (x0 - P.x) / D.x;
+      const float tb = (x1 - P.x) / D.x;
+      const float t0 = fmaxf(fminf(ta, tb), lo);
+      const float t1 = fminf(fmaxf(ta, tb), hi);
+      if (!(t0 <= t1)) {
+        continue;
+      }
+      const float3 Q0 = P + D * t0;
+      const float3 Q1 = P + D * t1;
+      const int3 cell_lo = photon_grid_cell(min(Q0, Q1) - r3, inv);
+      const int3 cell_hi = photon_grid_cell(max(Q0, Q1) + r3, inv);
+      for (int z = cell_lo.z; z <= cell_hi.z; z++) {
+        for (int y = cell_lo.y; y <= cell_hi.y; y++) {
+          const int3 cell = photon_axis_restore(make_int3(k, y, z), axis);
+          const uint slot = photon_grid_slot(cell, map->volume_table_mask);
+          const uint begin = map->volume_cell_start[slot];
+          const uint end = map->volume_cell_start[slot + 1];
+          for (uint i = begin; i < end; i++) {
+            const ccl_global KernelPhoton &photon = map->volume_photons[i];
+            const float3 photon_P = float3(photon.P);
+            const int3 photon_cell = photon_grid_cell(photon_P, inv);
+            if (photon_cell.x != cell.x || photon_cell.y != cell.y || photon_cell.z != cell.z) {
+              continue;
+            }
+            const float3 d = photon_P - ray->P;
+            const float t_photon = dot(d, ray->D);
+            if (t_photon < lo || (walk_end ? t_photon > hi : t_photon >= hi) ||
+                len_squared(d - ray->D * t_photon) > map->radius_sq)
+            {
+              continue;
+            }
+            if (!photon_gather_bounces_allow(kg, map, &camera, photon, PHOTON_RECEIVER_VOLUME)) {
+              continue;
+            }
+            Spectrum T_photon = T_lo;
+            for (int j = 0; j < n && walk_t[j] < t_photon; j++) {
+              T_photon = walk_T[j];
+            }
+            if (is_zero(T_photon)) {
+              continue;
+            }
+            /* sigma_s and the phase functions at the photon's projection. */
+            sd.P = ray->P + ray->D * t_photon;
+            volume_shader_eval<false>(kg, state, &sd, visibility, path_flag);
+            if (!(sd.runtime_flag & SR_SCATTER)) {
+              continue;
+            }
+            Spectrum sigma_s = zero_spectrum();
+            for (int j = 0; j < sd.num_closure; j++) {
+              if (CLOSURE_IS_VOLUME(sd.closure[j].type)) {
+                sigma_s += sd.closure[j].weight;
+              }
+            }
+            ShaderVolumePhases phases;
+            volume_shader_copy_phases(&phases, &sd);
+            BsdfEval phase_eval;
+            bsdf_eval_init(&phase_eval, zero_spectrum());
+            _volume_shader_phase_eval_mis(
+                &sd, &phases, float3(photon.wi), nullptr, &phase_eval, 0.0f, 0.0f);
+            const Spectrum term = T_photon * sigma_s * bsdf_eval_sum(&phase_eval) *
+                                  rgb_to_spectrum(float3(photon.power));
+            L += term;
+            if (use_passes && passes.lightgroups) {
+              photon_gather_lightgroup_add(kg, &passes, map, photon.light_flags, term);
+            }
+          }
+        }
+      }
+    }
+    lo = hi;
+    if (n > 0) {
+      T_lo = walk_T[n - 1];
+    }
+  }
+
+  const uint32_t pass_flag = (path_flag & PATH_RAY_ANY_PASS) ? path_flag :
+                                                               (path_flag | PATH_RAY_VOLUME_PASS);
+  photon_gather_write(
+      kg, state, map, path_flag, pass_flag, throughput, L * map->inv_kernel_area, &passes, buffer);
+}
 #endif
 
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most
