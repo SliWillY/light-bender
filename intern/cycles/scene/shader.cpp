@@ -109,6 +109,7 @@ Shader::Shader() : Node(get_node_type())
   has_aov_output_node = false;
   has_time_dependency = false;
   has_dispersion = false;
+  has_volume_scatter = false;
 
   emission_estimate = zero_float3();
   emission_sampling = EMISSION_SAMPLING_NONE;
@@ -521,6 +522,38 @@ int ShaderManager::get_shader_id(const Shader *shader, bool smooth)
   return id;
 }
 
+/* Caustic photon pass: whether the closures reaching the graph's Volume output can scatter: those
+ * of Volume Scatter, Volume Coefficients and Principled Volume nodes, and those of OSL script nodes,
+ * which can't be told before they run. Volume Absorption and Emission alone can't. Call after
+ * finalize(), which drops what constant folding removes. */
+static bool shader_graph_volume_can_scatter(ShaderGraph *graph)
+{
+  vector<ShaderNode *> todo;
+  ShaderNodeSet done;
+  const ShaderInput *volume = graph->output()->input("Volume");
+  if (volume->link) {
+    todo.push_back(volume->link->parent);
+  }
+  while (!todo.empty()) {
+    ShaderNode *node = todo.back();
+    todo.pop_back();
+    if (!done.insert(node).second) {
+      continue;
+    }
+    if (node->special_type == SHADER_SPECIAL_TYPE_OSL ||
+        CLOSURE_IS_VOLUME_SCATTER(node->get_closure_type()))
+    {
+      return true;
+    }
+    for (const ShaderInput *input : node->inputs) {
+      if (input->link && input->type() == SocketType::CLOSURE) {
+        todo.push_back(input->link->parent);
+      }
+    }
+  }
+  return false;
+}
+
 void ShaderManager::device_update_pre(Device * /*device*/,
                                       DeviceScene *dscene,
                                       Scene *scene,
@@ -547,6 +580,7 @@ void ShaderManager::device_update_pre(Device * /*device*/,
 
   /* Preprocess shader graph. */
   bool has_volumes = false;
+  bool has_volume_scatter = false;
 
   for (Shader *shader : scene->shaders) {
     if (shader->is_modified()) {
@@ -588,10 +622,12 @@ void ShaderManager::device_update_pre(Device * /*device*/,
           shader->has_time_dependency = true;
         }
       }
+      shader->has_volume_scatter = shader_graph_volume_can_scatter(shader->graph.get());
     }
 
     if (shader->reference_count()) {
       has_volumes |= shader->has_volume;
+      has_volume_scatter |= shader->has_volume_scatter;
     }
   }
 
@@ -600,6 +636,15 @@ void ShaderManager::device_update_pre(Device * /*device*/,
   if (bool(kintegrator->use_volumes) != has_volumes) {
     scene->tag_has_volume_modified();
     kintegrator->use_volumes = has_volumes;
+  }
+
+  /* Caustic photon pass: Volume Caustics act only in a scene with a volume that can scatter. */
+  Integrator *integrator = scene->integrator;
+  if (integrator->scene_has_volume_scatter_ != has_volume_scatter) {
+    integrator->scene_has_volume_scatter_ = has_volume_scatter;
+    if (integrator->get_use_photon_caustics() && integrator->get_photon_caustics_volume()) {
+      integrator->tag_modified();
+    }
   }
 }
 

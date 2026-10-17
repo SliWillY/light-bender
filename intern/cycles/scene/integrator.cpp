@@ -591,8 +591,9 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);
   /* Volume Caustics need Cycles' unbiased volume sampling: with Volumes > Biased, volumes only dim
-   * photons, as without the setting. */
-  params.use_volume = photon_caustics_volume && !volume_ray_marching;
+   * photons, as without the setting. So they do in a scene where no volume can scatter: there is
+   * then no volume light to add, and photons and camera paths stay as without the setting. */
+  params.use_volume = photon_caustics_volume && !volume_ray_marching && scene_has_volume_scatter_;
   return params;
 }
 

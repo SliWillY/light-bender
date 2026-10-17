@@ -130,6 +130,9 @@ class Shader : public Node {
   bool has_aov_output_node;
   bool has_time_dependency;
   bool has_dispersion;
+  /* Caustic photon pass: the closures reaching the Volume output can scatter
+   * (shader_graph_volume_can_scatter()). */
+  bool has_volume_scatter;
 
   float3 emission_estimate;
   EmissionSampling emission_sampling;
