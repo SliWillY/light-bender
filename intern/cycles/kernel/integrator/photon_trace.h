@@ -371,7 +371,7 @@
  * by a Volume Scatter ray (PHOTON_KIND_VOLUME), which the photon's segment must carry. At a first
  * scattering vertex in a volume, camera paths get the light by light sampling and by phase-sampled
  * rays, none of it if the light's Volume Scatter visibility is off or the light isn't linked to
- * the stack's first volume: photons take it whole otherwise.
+ * the stack's last volume (stock's receiver there): photons take it whole otherwise.
  * Volume photons per pass are held to a budget of two per photon path on average: beyond it each
  * is stored with a probability set from the previous pass's count (on the first pass from one per
  * volume bounce), its power divided by it (PhotonCausticsPass::update_volume_budget()).
@@ -384,7 +384,8 @@
  * - At a first scattering vertex in a volume photons take the light whole if any camera ray kind
  *   can carry it; with a light only partly visible from there (Cast Shadow off, a hidden blocker)
  *   camera paths get the share of one connection. With several volumes on the stack, light linking
- *   and Receive go by the stack's first volume and by all of them.
+ *   goes by the last one, as stock's does, and Receive by all of them (one with it off stores
+ *   nothing).
  * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
  *   other side of a surface along it are gathered (as the surface gather's edge leak); near the
  *   boundary of an X, photons of one side are gathered with the other side's coefficients.
@@ -2749,6 +2750,20 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
   return PHOTON_VOLUME_PASS;
 }
 
+/* The object of the last volume on the photon's stack: stock's light-linking receiver at a volume
+ * scatter is sd->object, which volume_shader_eval() leaves at the stack's last entry. */
+ccl_device_inline int photon_volume_stack_last_object(IntegratorShadowState volume_state)
+{
+  int object = OBJECT_NONE;
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      return object;
+    }
+    object = entry.object;
+  }
+}
+
 /* Casters: Selected: whether the volumes on the photon's stack receive caustics (none has Receive
  * off). */
 ccl_device_inline bool photon_volume_stack_receives(KernelGlobals kg,
@@ -3459,9 +3474,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           if (light.shader_flags & SHADER_EXCLUDE_SCATTER) {
             break;
           }
-          /* Light linking, with the stack's first volume as the receiver, as stock takes it at a
+          /* Light linking, with the stack's last volume as the receiver, as stock takes it at a
            * volume scatter. */
-          const int receiver = integrator_state_read_shadow_volume_stack(volume_state, 0).object;
+          const int receiver = photon_volume_stack_last_object(volume_state);
           if (!light.is_world && receiver != OBJECT_NONE &&
               !light_link_object_match(kg, receiver, light.object))
           {
