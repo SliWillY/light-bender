@@ -2512,8 +2512,8 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
 
 /* What a photon's segment does in the volumes on its stack. */
 enum PhotonVolumeEvent {
-  /* Volume Caustics off, or no homogeneous scattering volume: the segment only dims the photon
-   * (photon_volume_transmittance()). */
+  /* Volume Caustics off, or homogeneous volumes that don't scatter: the segment only dims the
+   * photon (photon_volume_transmittance()). */
   PHOTON_VOLUME_DIM,
   /* The photon crosses the segment. */
   PHOTON_VOLUME_PASS,
@@ -2535,6 +2535,192 @@ struct PhotonVolumeScatter {
     (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT | \
      PATH_RAY_VISIBILITY_VOLUME_SCATTER)
 
+/* A random number of a null-scattering walk after its first collision, below 1 so that an
+ * exponential step stays finite. */
+ccl_device_inline float photon_volume_walk_rand(ccl_private uint *lcg)
+{
+  return fminf(lcg_step_float(lcg), 0.99999994f);
+}
+
+/* The next tentative collision of a null-scattering walk along `ray` from *t, against the
+ * majorants of stock's volume octrees (`octree`, set up by volume_octree_setup()), as a camera
+ * path steps through a heterogeneous segment (volume_integrate_advance(), without guiding and
+ * equiangular sampling): an exponential step at the majorant of the current leaf, carried into the
+ * next leaf with `rand` rescaled. *dt is the step from the previous collision or leaf entry and
+ * *sigma_max the majorant it was taken at. Returns false at the end of the segment. */
+template<const bool shadow, typename IntegratorGenericState>
+ccl_device_inline bool photon_volume_walk_advance(KernelGlobals kg,
+                                                  const ccl_private Ray *ccl_restrict ray,
+                                                  ccl_private ShaderData *ccl_restrict sd,
+                                                  const IntegratorGenericState state,
+                                                  const ccl_private RNGState *rng_state,
+                                                  const PathRayVisibility visibility,
+                                                  const uint32_t path_flag,
+                                                  ccl_private OctreeTracing &octree,
+                                                  float rand,
+                                                  ccl_private float *t,
+                                                  ccl_private float *dt,
+                                                  ccl_private float *sigma_max)
+{
+  for (;;) {
+    const float sigma = octree.sigma.max;
+    const float residual_optical_depth = (octree.t.max - *t) * sigma;
+    if (sigma != 0.0f) {
+      *dt = sample_exponential_distribution(rand, sigma);
+      if (*t + *dt <= octree.t.max) {
+        *t += *dt;
+        *sigma_max = sigma;
+        return true;
+      }
+    }
+    if (!volume_octree_advance<shadow>(
+            kg, ray, sd, state, rng_state, visibility, path_flag, octree))
+    {
+      return false;
+    }
+    *t = octree.t.min;
+    rand = saturatef(1.0f - (1.0f - rand) * expf(residual_optical_depth));
+  }
+}
+
+/* Volume Caustics: free flight of the photon's segment from ray->tmin to tmax through a stack that
+ * holds a heterogeneous volume, by stock's null scattering (volume_integrate_heterogeneous() and
+ * volume_integrate_step_scattering(), without guiding, direct light and emission): delta tracking
+ * against the octrees' majorants, and at each tentative collision the coefficients of the whole
+ * stack decide between a scatter and a null event with stock's probability, picked by the photon's
+ * throughput and the albedo. *weight is the product of the null events' weights sigma_n /
+ * (majorant P(null)), times 1 / (majorant P(scatter)) for a scatter: the event's T(t) / pdf(t) as
+ * in photon_volume_sample(). Where nothing scatters the walk only dims the photon (ratio
+ * tracking). The first collision takes the step's 4D random number (distance, event, and the
+ * phase's two), the later ones the photon's own LCG for the step. */
+ccl_device_noinline PhotonVolumeEvent
+photon_volume_sample_heterogeneous(KernelGlobals kg,
+                                   IntegratorShadowState volume_state,
+                                   const ccl_private KernelPhotonEmit *emit,
+                                   const uint photon_index,
+                                   const int step,
+                                   const ccl_private Ray *ray,
+                                   const float tmax,
+                                   const Spectrum channel_weights,
+                                   ccl_private Spectrum *weight,
+                                   ccl_private PhotonVolumeScatter *scatter)
+{
+  ShaderData sd;
+  Ray segment = *ray;
+  segment.tmax = tmax;
+  shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
+  const uint rng_pixel = INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel);
+  sd.lcg_state = lcg_state_init(rng_pixel, uint(step), emit->pass, 0x15b4f88d);
+  uint lcg = lcg_state_init(rng_pixel, uint(step), emit->pass, 0x6d2b79f5);
+  /* Random numbers for stock's majorant estimate of a volume with a Light Path node. */
+  RNGState rng_state;
+  rng_state.rng_pixel = rng_pixel;
+  rng_state.rng_offset = PRNG_BOUNCE_NUM * (step + 1);
+  rng_state.sample = emit->pass;
+  path_state_rng_scramble(&rng_state, 0x2c3b1a4e);
+
+  *weight = one_spectrum();
+  OctreeTracing octree(segment.tmin);
+  if (!volume_octree_setup<true>(kg,
+                                 &segment,
+                                 &sd,
+                                 volume_state,
+                                 &rng_state,
+                                 PHOTON_VOLUME_VISIBILITY,
+                                 PATH_RAY_FLAG_NONE,
+                                 octree))
+  {
+    return PHOTON_VOLUME_PASS;
+  }
+
+  const float4 rand = sobol_burley_sample_4D(
+      photon_index, PHOTON_RNG_VOLUME_BASE + uint(step), emit->seed, 0xffffffff);
+  float rand_distance = rand.x;
+  float rand_event = rand.y;
+  Spectrum throughput = one_spectrum();
+  float t = segment.tmin;
+  for (int i = 0; i < VOLUME_MAX_STEPS; i++) {
+    float dt;
+    float sigma_max;
+    if (!photon_volume_walk_advance<true>(kg,
+                                          &segment,
+                                          &sd,
+                                          volume_state,
+                                          &rng_state,
+                                          PHOTON_VOLUME_VISIBILITY,
+                                          PATH_RAY_FLAG_NONE,
+                                          octree,
+                                          rand_distance,
+                                          &t,
+                                          &dt,
+                                          &sigma_max))
+    {
+      break;
+    }
+
+    /* The coefficients at the collision, as volume_shader_sample() takes them. */
+    sd.P = segment.P + segment.D * t;
+    volume_shader_eval<true>(kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+    VolumeShaderCoefficients coeff ccl_optional_struct_init;
+    coeff.sigma_t = (sd.runtime_flag & SR_EXTINCTION) ? sd.closure_transparent_extinction :
+                                                        zero_spectrum();
+    coeff.sigma_s = zero_spectrum();
+    coeff.emission = zero_spectrum();
+    if (sd.runtime_flag & SR_SCATTER) {
+      for (int j = 0; j < sd.num_closure; j++) {
+        if (CLOSURE_IS_VOLUME(sd.closure[j].type)) {
+          coeff.sigma_s += sd.closure[j].weight;
+        }
+      }
+    }
+
+    /* Null-scattering weights as volume_integrate_step_scattering() takes them. */
+    float majorant;
+    const Spectrum sigma_n = volume_null_event_coefficients(coeff.sigma_t, sigma_max, majorant);
+    throughput *= (majorant != sigma_max) ? expf((sigma_max - majorant) * dt) / sigma_max :
+                                            1.0f / majorant;
+    if (reduce_add(coeff.sigma_s) == 0.0f) {
+      throughput *= sigma_n;
+    }
+    else {
+      const float prob_s = volume_scatter_probability(
+          coeff, sigma_n, channel_weights * fabs(throughput));
+      if (rand_event < prob_s) {
+        *weight = throughput / prob_s;
+        scatter->t = t;
+        /* The phase functions at the collision, sampled as integrate_volume_phase_scatter()
+         * does. */
+        ShaderVolumePhases phases;
+        volume_shader_copy_phases(&phases, &sd);
+        float2 rand_phase = make_float2(rand.z, rand.w);
+        const ccl_private ShaderVolumeClosure *svc = volume_shader_phase_pick(&phases,
+                                                                              &rand_phase);
+        BsdfEval phase_eval ccl_optional_struct_init;
+        float3 wo ccl_optional_struct_init;
+        float phase_pdf = 0.0f;
+        float sampled_roughness = 1.0f;
+        volume_shader_phase_sample(
+            &sd, &phases, svc, rand_phase, &phase_eval, &wo, &phase_pdf, &sampled_roughness);
+        scatter->D = ray->D;
+        scatter->weight = zero_spectrum();
+        if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
+          scatter->D = normalize(wo);
+          scatter->weight = coeff.sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
+        }
+        return PHOTON_VOLUME_SCATTER;
+      }
+      throughput *= safe_divide(sigma_n, 1.0f - prob_s);
+    }
+    if (is_zero(throughput)) {
+      break;
+    }
+    rand_distance = photon_volume_walk_rand(&lcg);
+    rand_event = photon_volume_walk_rand(&lcg);
+  }
+  *weight = throughput;
+  return PHOTON_VOLUME_PASS;
+}
+
 /* Volume Caustics: free-flight sampling of the photon's segment from ray->tmin to tmax through the
  * volumes on its stack, as a camera path samples a homogeneous segment
  * (volume_integrate_homogeneous(), without guiding): the coefficients of every volume on the
@@ -2542,7 +2728,8 @@ struct PhotonVolumeScatter {
  * an exponential distance in that channel with scatter probability 1 - T(segment). *weight is the
  * event's T(t) / pdf(t) for a scatter at t, the pdf summed over the channels, or T(segment) /
  * P(pass). A scatter then samples a direction from the phase functions as
- * integrate_volume_phase_scatter() does. Heterogeneous and absorbing volumes are left to
+ * integrate_volume_phase_scatter() does. A stack with a heterogeneous volume goes to
+ * photon_volume_sample_heterogeneous(); homogeneous volumes that don't scatter are left to
  * photon_volume_transmittance(). Not inlined, so that its ShaderData doesn't sit on the stack next
  * to the trace loop's. */
 ccl_device_noinline PhotonVolumeEvent
@@ -2558,10 +2745,13 @@ photon_volume_sample(KernelGlobals kg,
                      ccl_private PhotonVolumeScatter *scatter)
 {
   if (!(kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) ||
-      integrator_state_shadow_volume_stack_is_empty(kg, volume_state) ||
-      !volume_is_homogeneous<true>(kg, volume_state))
+      integrator_state_shadow_volume_stack_is_empty(kg, volume_state))
   {
     return PHOTON_VOLUME_DIM;
+  }
+  if (!volume_is_homogeneous<true>(kg, volume_state)) {
+    return photon_volume_sample_heterogeneous(
+        kg, volume_state, emit, photon_index, step, ray, tmax, channel_weights, weight, scatter);
   }
 
   /* The coefficients, as volume_shader_sample() takes them. */
@@ -2866,9 +3056,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
 #ifdef __VOLUME__
     if (use_volumes) {
-      /* The segment's transmittance, or with Volume Caustics in a homogeneous scattering volume
-       * the weight of passing or of scattering in it, for the kept throughput as for the full one:
-       * the cut doesn't touch volumes. */
+      /* The segment's transmittance, or with Volume Caustics in volumes that scatter (or a stack
+       * with a heterogeneous one) the weight of passing or of scattering in it, for the kept
+       * throughput as for the full one: the cut doesn't touch volumes. */
       Spectrum volume_weight;
       PhotonVolumeScatter scatter;
       const PhotonVolumeEvent event = photon_volume_sample(
