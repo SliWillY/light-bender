@@ -273,7 +273,7 @@
  * object visible only to the camera gets caustics, an object with Shadow off still blocks what
  * bounces see, and a shadow-only blocker (a hidden light blocker) blocks only light sampling:
  * through smooth glass, which camera paths reach the light through by a transmission ray, it
- * blocks nothing. Volume Scatter visibility is ignored.
+ * blocks nothing. Volume Scatter visibility counts only with Volume Caustics (below).
  *
  * Volumes. A photon carries a volume stack as camera paths do. It starts with the world's volume
  * and, for an emitter that may lie inside a volume object (bounds, decided on the host), the
@@ -337,50 +337,62 @@
  * volume scatters between two diffuse vertices (L S D V D ... E, gathered at the second D). Under
  * fog, caustics have the brightness of the unscattered light.
  *
- * Volume Caustics (decision D46, a setting, off by default). A scatter in a homogeneous medium (H)
- * becomes a vertex like a diffuse bounce, for photons and camera paths alike:
- * - Photons scatter. On a segment whose volumes are all homogeneous and scatter, a photon samples
- * a distance and a direction as a camera path does (photon_volume_sample(), one 4D random number
- *   per step) and counts a volume bounce. It is stored there with full - kept as at a surface (a
- *   volume photon, with Casters: Selected only after a caster), its flux taken without the
- *   scattering coefficient. Absorbing and heterogeneous volumes only dim it, as above.
- * - The cut. A camera ray that leaves a scatter in such a medium is cut as a diffuse ray is: the
- *   scatter sets PATH_RAY_VOLUME_CAUSTICS (integrate_volume_phase_scatter()), a scatter in a
- *   heterogeneous medium (X) clears it, and closure setup reads CAUSTICS_CUT_VISIBILITY(), which
- *   adds the Diffuse bit while the flag is set and the ray has the Volume Scatter bit, i.e. up to
- *   the next bounce. So every cut site (SVM, OSL, the coat, the thin-glass hunks) cuts there as
- *   after a diffuse bounce, and the photon's kept shading is what such a camera path sees.
+ * Volume Caustics (decision D46, a setting, off by default). A scatter in a volume becomes a
+ * vertex like a diffuse bounce, for photons and camera paths alike:
+ * - Photons scatter. On a segment whose volumes are all homogeneous (H) and scatter, a photon
+ *   samples a distance and a direction as a camera path does (photon_volume_sample(), one 4D
+ * random number per step). On a segment whose stack holds a heterogeneous volume (X: smoke,
+ * textured density), mixed stacks included, it flies by stock's null scattering: delta tracking
+ * against the volume octrees' majorants, with stock's scatter probability and weights at each
+ * tentative collision (photon_volume_sample_heterogeneous()). Either way it counts a volume bounce
+ * and is stored there with full - kept as at a surface (a volume photon, with Casters: Selected
+ * only after a caster and in volumes that receive), its flux taken without the scattering
+ *   coefficient. Volumes that only absorb dim it: homogeneous ones by their transmittance, in a
+ *   stack with an X by the walk's ratio tracking.
+ * - The cut. A camera ray that leaves a scatter in a volume is cut as a diffuse ray is: the
+ * scatter sets PATH_RAY_VOLUME_CAUSTICS (integrate_volume_phase_scatter()), and closure setup
+ * reads CAUSTICS_CUT_VISIBILITY(), which adds the Diffuse bit while the flag is set and the ray
+ * has the Volume Scatter bit, i.e. up to the next bounce. So every cut site (SVM, OSL, the coat,
+ * the thin-glass hunks) cuts there as after a diffuse bounce, and the photon's kept shading is
+ * what such a camera path sees.
  * - Gathers. While the path has no diffuse bounce and the flag isn't set, each camera segment
- *   through a homogeneous scattering medium gets the beam estimate (photon_volume_gather()): every
- *   volume photon within r of the segment adds T sigma_s phase power / (pi r^2), with the
- *   segment's own coefficients and phase functions. A 2D kernel with the surface gather's radius,
- *   so the radius schedule holds unchanged. The surface gather needs the flag unset too.
- * So each path is counted once, at the camera's first H or diffuse vertex (or the first one after
- * an X that follows an H): by photons if its light side has a cut closure, else by path tracing.
- * The record counts volume bounces as the others (Max Volume Bounces), and the trace goes on while
- * a camera path that scatters at the next vertex could use it. At a first scattering vertex in a
- * volume, camera paths get the light by light sampling and by phase-sampled rays, none of it if
- * the light's Volume Scatter visibility is off: photons take it whole otherwise.
+ *   through a volume that it could scatter in gets the beam estimate: every volume photon within r
+ *   of the segment adds T sigma_s phase power / (pi r^2) at its projection on the ray. Through H
+ *   with the segment's own coefficients and phase functions (photon_volume_gather()); through X
+ *   with sigma_s and the phase functions of the camera's stack evaluated at the projection, and T
+ *   from one ratio-tracking walk along the segment, whose running product is an unbiased estimate
+ *   at every t at once (integrate_volume_photon_gather_heterogeneous()). A 2D kernel with the
+ *   surface gather's radius, so the radius schedule holds unchanged. The surface gather needs the
+ *   flag unset too.
+ * So each path is counted once, at the camera's first volume scatter or diffuse vertex: by photons
+ * if its light side has a cut closure, else by path tracing. The record counts volume bounces as
+ * the others (Max Volume Bounces), and the trace goes on while a camera path that scatters at the
+ * next vertex could use it. A camera path reaches a photon's previous vertex from a volume scatter
+ * by a Volume Scatter ray (PHOTON_KIND_VOLUME), which the photon's segment must carry. At a first
+ * scattering vertex in a volume, camera paths get the light by light sampling and by phase-sampled
+ * rays, none of it if the light's Volume Scatter visibility is off or the light isn't linked to
+ * the stack's first volume: photons take it whole otherwise.
+ * Volume photons per pass are held to a budget of two per photon path on average: beyond it each
+ * is stored with a probability set from the previous pass's count (on the first pass from one per
+ * volume bounce), its power divided by it (PhotonCausticsPass::update_volume_budget()).
  *
  * Limits of Volume Caustics:
- * - Heterogeneous volumes (smoke, textured density) don't scatter photons (T2). Lost are caustic
- *   paths with an X on the light side of the cut, before the caustic bounce or between it and the
- *   diffuse or H vertex the camera gathers at: L ... X ... S H E, L X S D E and L S D X D E.
- *   Light that an X scatters between a caustic bounce and the camera's ray to it is path-traced.
  * - Volumes > Biased (ray marching): the setting does nothing.
  * - The Light Path node's Is Diffuse Ray reads 0 on a camera ray that leaves such a scatter while
  *   the cut applies to it, and 1 in the photon's kept shading (D21's limit, for shaders that use
  *   it).
- * - Volume Scatter ray visibility is ignored: every bounce kind carries the segment after a
- * photon's volume scatter. Light linking isn't tested at a first scattering vertex in a volume,
- * and Receive (Casters: Selected) doesn't apply to volumes.
  * - At a first scattering vertex in a volume photons take the light whole if any camera ray kind
  *   can carry it; with a light only partly visible from there (Cast Shadow off, a hidden blocker)
- *   camera paths get the share of one connection.
+ *   camera paths get the share of one connection. With several volumes on the stack, light linking
+ *   and Receive go by the stack's first volume and by all of them.
  * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
- *   other side of a surface along it are gathered (as the surface gather's edge leak).
+ *   other side of a surface along it are gathered (as the surface gather's edge leak); near the
+ *   boundary of an X, photons of one side are gathered with the other side's coefficients.
+ * - A volume shader with a Light Path node: majorants as stock's, estimated for non-camera rays.
  * - Cost: a camera segment visits the grid cells within r of its part inside the volume photons'
- *   bounds, cells of the photons' mean spacing there (2r to 16r), and every photon in them.
+ *   bounds, cells of the photons' mean spacing there (2r to 16r, and at least 1/256 of the bounds'
+ *   longest side), and every photon in them. Through X it also walks the segment (one shader
+ *   evaluation per tentative collision) and evaluates the volume shader once per photon within r.
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
