@@ -1911,6 +1911,16 @@ enum PhotonRayKind {
   PHOTON_KINDS_ALL = (PHOTON_KINDS_BOUNCE | PHOTON_KIND_SHADOW),
 };
 
+/* PHOTON_KIND_VOLUME with Volume Caustics, else no kind: without it photons never scatter in a
+ * volume and no camera path gathers after a volume scatter, so Volume Scatter visibility must
+ * change nothing that photons do. */
+ccl_device_inline uint photon_kind_volume(KernelGlobals kg)
+{
+  return (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) ?
+             uint(PHOTON_KIND_VOLUME) :
+             0u;
+}
+
 /* The visibility bits that photons trace with: every bit a kind tests, and the camera's, so that
  * receivers visible only to the camera are found. Without the opaque shadow bit, which makes
  * BVH2 and OptiX traversal stop at the first hit; objects set it together with the transparent
@@ -1950,7 +1960,7 @@ ccl_device_inline uint photon_bounce_kinds_seeing(KernelGlobals kg, const int ob
     kinds |= PHOTON_KIND_TRANSMIT;
   }
   if (visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
-    kinds |= PHOTON_KIND_VOLUME;
+    kinds |= photon_kind_volume(kg);
   }
   return kinds;
 }
@@ -1995,7 +2005,7 @@ ccl_device_inline uint photon_light_segment_kinds_seeing(KernelGlobals kg,
     const int shader_flags = kernel_data_fetch(shaders, (shader & SHADER_MASK)).flags;
     const bool ends_search = !(shader_flags & (SD_HAS_ONLY_VOLUME | SD_HAS_TRANSPARENT_SHADOW)) &&
                              kernel_data_fetch(objects, object).blocker_shadow_set == 0;
-    kinds = shadow_sees ? uint(PHOTON_KINDS_BOUNCE | PHOTON_KIND_VOLUME) :
+    kinds = shadow_sees ? (uint(PHOTON_KINDS_BOUNCE) | photon_kind_volume(kg)) :
                           (ends_search ? kinds : 0u);
   }
 #else
@@ -3176,7 +3186,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.via_portal = false;
   light.time = photon_time_sample(kg, emit, photon_index);
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
-  uint light_kinds = PHOTON_KINDS_ALL | PHOTON_KIND_VOLUME;
+  const uint kind_volume = photon_kind_volume(kg);
+  uint light_kinds = PHOTON_KINDS_ALL | kind_volume;
 
   Ray ray ccl_optional_struct_init;
   Spectrum power;
@@ -3191,7 +3202,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     light.shader_flags = kernel_data.background.surface_shader & SHADER_EXCLUDE_ANY;
     light.object = OBJECT_NONE;
     light.shadow_linked = false;
-    light_kinds = PHOTON_KINDS_BOUNCE | PHOTON_KIND_VOLUME;
+    light_kinds = PHOTON_KINDS_BOUNCE | kind_volume;
     if (kernel_data.background.use_mis && light.id != LAMP_NONE) {
       const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light.id);
       light.shader_flags |= SHADER_USE_MIS | (klight->shader_id & SHADER_CAST_SHADOW);
@@ -3475,7 +3486,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         throughput_kept *= scatter.weight;
         scattered = true;
         /* Every kind carries the next segment, from a point that every ray sees. */
-        kinds = PHOTON_KINDS_BOUNCE | PHOTON_KIND_VOLUME;
+        kinds = PHOTON_KINDS_BOUNCE | kind_volume;
         bounce++;
         if (!photon_trace_bounces_allow(kg,
                                         &light,
