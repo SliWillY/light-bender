@@ -4188,7 +4188,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     Spectrum weight_kept;
     float glossy_share = 0.0f;
     float glossy_share_kept = 0.0f;
-    /* The camera side's sums toward wi (photon_camera_side_sums()). */
+    /* The ray along which a camera path arrives here from the sampled direction, and the camera
+     * side's sums toward wi (photon_camera_side_sums()). */
+    const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
     PhotonClosureSums full_sums;
     full_sums.num_types = 0;
     if (delta_weight) {
@@ -4208,43 +4210,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         weight /= sqr(eta);
       }
       glossy_share = 1.0f;
-      const ShaderClosure picked = *sc;
-      /* With a Light Path node or OSL the kept shading can keep some of the picked lobe (below):
-       * the full side of it, before sd is shaded again. */
-      const bool kept_can_keep = (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
-                                 (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING);
-      uint64_t full_types = 0;
-      float full_sample_weight = 0.0f;
-      Spectrum full_weight = zero_spectrum();
-      if (kept_can_keep) {
-        full_types = photon_closure_types(&sd);
-        full_weight = photon_closure_delta_weight(&sd, &picked, &full_sample_weight);
-      }
-      if (sharp && light_side) {
-        /* A sharp lobe at the first scattering vertex, where the light's ray visibility or the
-         * kinds on the light segment leave camera paths only part of the light: they reach it by
-         * light sampling and by BSDF sampling, as at any rough vertex. The share is the camera
-         * side's light evaluation of the lobe's closure type over its plain sum, in which D
-         * cancels (up to the multiple importance weight). */
-        const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
-        photon_shade(
-            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
-        photon_camera_side_sums(kg,
-                                &sd,
-                                wi,
-                                false,
-                                light.shader_flags,
-                                light.is_mesh,
-                                vertex_kinds,
-                                PHOTON_SHARP_ONLY,
-                                picked.type,
-                                &full_sums);
-        const float sum = average(photon_closure_sums_eval(&full_sums));
-        weight *= (sum > 0.0f) ? average(photon_closure_sums_light_eval(
-                                     kg, state, &sd, &full_sums, &light, wi, light_t)) /
-                                     sum :
-                                 0.0f;
-      }
+      const ClosureType picked_type = sc->type;
       /* SVM's cut removes every singular closure for diffuse rays, so nothing is kept, unless the
        * ray type swaps closures, which takes a Light Path node; it removes sharp lobes as every
        * microfacet closure. OSL's cut never touches singular closures (osl_closure_skip() tests
@@ -4254,8 +4220,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * share is that of the picked closure's own weight (photon_closure_delta_weight()): each
        * light path through the vertex is counted once, by path tracing or by photons. */
       weight_kept = zero_spectrum();
-      if (kept_can_keep) {
+      if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
+          (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
+      {
+        const uint64_t full_types = photon_closure_types(&sd);
+        const ShaderClosure picked = *sc;
+        float full_sample_weight;
         float kept_sample_weight;
+        const Spectrum full_weight = photon_closure_delta_weight(
+            &sd, &picked, &full_sample_weight);
         photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
         const Spectrum kept_weight = photon_closure_delta_weight(
             &sd, &picked, &kept_sample_weight);
@@ -4270,6 +4243,32 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                             weight * safe_divide_color(kept_weight, full_weight);
           glossy_share_kept = 1.0f;
         }
+      }
+      if (sharp && light_side) {
+        /* A sharp lobe at the first scattering vertex, where the light's ray visibility or the
+         * kinds on the light segment leave camera paths only part of the light: they reach it by
+         * light sampling and by BSDF sampling, as at any rough vertex. The share is the camera
+         * side's light evaluation of the lobe's closure type over its plain sum, in which D
+         * cancels (up to the multiple importance weight), for the kept weight alike. */
+        photon_shade(
+            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
+        photon_camera_side_sums(kg,
+                                &sd,
+                                wi,
+                                false,
+                                light.shader_flags,
+                                light.is_mesh,
+                                vertex_kinds,
+                                PHOTON_SHARP_ONLY,
+                                picked_type,
+                                &full_sums);
+        const float sum = average(photon_closure_sums_eval(&full_sums));
+        const float share = (sum > 0.0f) ? average(photon_closure_sums_light_eval(
+                                               kg, state, &sd, &full_sums, &light, wi, light_t)) /
+                                               sum :
+                                           0.0f;
+        weight *= share;
+        weight_kept *= share;
       }
     }
     else {
@@ -4288,7 +4287,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         factor = (cos_wi > 1e-8f) ? fabsf(dot(D, sd.Ng)) / (cos_wi * pdf) : 0.0f;
       }
 
-      const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
       photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
       /* Sums per closure type: with a Light Path node, so the kept weights can be capped, on the
        * light side, for the light's ray visibility, and where kinds are missing. */
