@@ -162,10 +162,8 @@ class PhotonCausticsGPU {
   size_t map_photons_used_ = 0;
   size_t map_cells_used_ = 0;
   int num_maps_ = 0;
-  /* A render call with room for one map only was logged, and the memory the first photon trace
-   * took. */
+  /* A render call with room for one map only was logged. */
   bool logged_one_map_ = false;
-  bool first_trace_logged_ = false;
 
   /* Scratch of scan() per recursion level, and the sort's digit histograms. */
   vector<unique_ptr<device_only_memory<uint>>> scan_block_sums_;

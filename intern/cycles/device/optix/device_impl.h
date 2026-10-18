@@ -89,7 +89,9 @@ static const int CALLABLE_PROGRAM_GROUPS_BASE = PG_CALL_SVM_AO;
 static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 
 /* List of OptiX pipelines. */
-enum { PIP_SHADE, PIP_INTERSECT, PIP_PHOTON, NUM_PIPELINES };
+/* PIP_PHOTON_TRACE: the caustic photon pass's photon trace, in a pipeline of its own so that its
+ * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes. */
+enum { PIP_SHADE, PIP_INTERSECT, PIP_PHOTON_TRACE, PIP_PHOTON_SHADE, NUM_PIPELINES };
 
 /* A single shader binding table entry. */
 struct SbtRecord {
@@ -103,8 +105,10 @@ class OptiXDevice : public CUDADevice {
   OptixModule optix_module = nullptr;
   OptixModule mnee_module = nullptr;
   OptixModule shader_raytrace_module = nullptr;
-  /* Caustic photon pass: its module, and whether surface shading runs there (load_kernels()). */
+  /* Caustic photon pass: its modules, the photon trace with the lean shader data in its own
+   * (kernel_photon_lean.cu), and whether surface shading runs there (load_kernels()). */
   OptixModule photon_module = nullptr;
+  OptixModule photon_lean_module = nullptr;
   bool use_photon_shading = false;
   OptixModule builtin_modules[4] = {};
   OptixPipeline pipelines[NUM_PIPELINES] = {};

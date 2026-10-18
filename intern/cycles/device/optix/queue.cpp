@@ -137,7 +137,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
       if (photon_shading) {
-        pipeline = optix_device->pipelines[PIP_PHOTON];
+        pipeline = optix_device->pipelines[PIP_PHOTON_SHADE];
         sbt_params.raygenRecord = sbt_data_ptr +
                                   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON * sizeof(SbtRecord);
         break;
@@ -146,7 +146,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE_RAYTRACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
-      pipeline = optix_device->pipelines[PIP_PHOTON];
+      pipeline = optix_device->pipelines[PIP_PHOTON_TRACE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
@@ -248,16 +248,6 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
                                   work_size,
                                   1,
                                   1));
-
-  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE && !photon_trace_logged_) {
-    /* The caustic photon pass: the per-thread stack OptiX set for the photon trace (the device
-     * keeps that much local memory for every thread it can run). */
-    size_t stack_size = 0;
-    cuda_device_assert(cuda_device_, cuCtxGetLimit(&stack_size, CU_LIMIT_STACK_SIZE));
-    LOG_INFO << "OptiX: photon trace launched with a stack of " << stack_size
-             << " bytes per thread";
-    photon_trace_logged_ = true;
-  }
 
   debug_enqueue_end();
 

@@ -88,6 +88,13 @@ CCL_NAMESPACE_BEGIN
 /* Caustic photon pass on the GPU (OptiX): loads the photon module and routes surface shading to
  * it. Never set on the CPU, which has the pass in its kernels. */
 #define KERNEL_FEATURE_PHOTON_CAUSTICS (1ULL << 33ULL)
+/* With the photon pass on the GPU: a scene's shaders have more closures than the lean photon
+ * trace's shader data holds (PHOTON_GPU_LEAN_MAX_CLOSURE), so the trace with the full shader data
+ * runs, which needs a larger stack. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES (1ULL << 34ULL)
+/* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
+ */
+#define PHOTON_GPU_LEAN_MAX_CLOSURE 16
 
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 

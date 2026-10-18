@@ -125,6 +125,9 @@ OptiXDevice::~OptiXDevice()
   if (photon_module != nullptr) {
     optixModuleDestroy(photon_module);
   }
+  if (photon_lean_module != nullptr) {
+    optixModuleDestroy(photon_lean_module);
+  }
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
   }
@@ -287,6 +290,13 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   /* The caustic photon pass: never with OSL shading, for which the photon pass is off on the GPU
    * (Integrator::get_photon_caustics_params()). */
   const bool use_photons = (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS) && !use_osl_shading;
+  /* Its photon trace with the lean shader data, unless the scene's shaders have more closures
+   * than it holds (kernel_photon_lean.cu); the photon module for the trace with the full shader
+   * data and for shading with shader ray-tracing nodes. */
+  const bool use_photon_full = use_photons &&
+                               (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
+  const bool use_photon_module = use_photons && (use_photon_full || use_shader_raytrace);
+  const bool use_photon_lean_module = use_photons && !use_photon_full;
 
   /* Skip creating OptiX module if only doing denoising. */
   const bool need_optix_kernels = (kernel_features &
@@ -341,6 +351,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   if (photon_module != nullptr) {
     optixModuleDestroy(photon_module);
     photon_module = nullptr;
+  }
+  if (photon_lean_module != nullptr) {
+    optixModuleDestroy(photon_lean_module);
+    photon_lean_module = nullptr;
   }
   use_photon_shading = false;
   if (shader_raytrace_module != nullptr) {
@@ -490,7 +504,13 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
       return false;
     }
     string photon_ptx_data;
-    if (use_photons && !load_optional_module("kernel_optix_photon", photon_ptx_data)) {
+    if (use_photon_module && !load_optional_module("kernel_optix_photon", photon_ptx_data)) {
+      return false;
+    }
+    string photon_lean_ptx_data;
+    if (use_photon_lean_module &&
+        !load_optional_module("kernel_optix_photon_lean", photon_lean_ptx_data))
+    {
       return false;
     }
     string shader_raytrace_ptx_data;
@@ -527,6 +547,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     OptixResult mnee_result = OPTIX_SUCCESS;
     OptixResult shader_raytrace_result = OPTIX_SUCCESS;
     OptixResult photon_result = OPTIX_SUCCESS;
+    OptixResult photon_lean_result = OPTIX_SUCCESS;
 #  ifdef WITH_OSL
     OptixResult osl_camera_result = OPTIX_SUCCESS;
     OptixResult osl_shadow_result = OPTIX_SUCCESS;
@@ -540,8 +561,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (use_mnee) {
       create_optix_module(pool, module_options, mnee_ptx_data, mnee_module, mnee_result);
     }
-    if (use_photons) {
+    if (use_photon_module) {
       create_optix_module(pool, module_options, photon_ptx_data, photon_module, photon_result);
+    }
+    if (use_photon_lean_module) {
+      create_optix_module(
+          pool, module_options, photon_lean_ptx_data, photon_lean_module, photon_lean_result);
     }
     if (use_shader_raytrace) {
       create_optix_module(pool,
@@ -583,9 +608,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
           string_printf("Failed to load OptiX MNEE kernel (%s)", optixGetErrorName(mnee_result)));
       return false;
     }
-    if (photon_result != OPTIX_SUCCESS) {
-      set_error(string_printf("Failed to load OptiX photon kernel (%s)",
-                              optixGetErrorName(photon_result)));
+    if (photon_result != OPTIX_SUCCESS || photon_lean_result != OPTIX_SUCCESS) {
+      set_error(
+          string_printf("Failed to load OptiX photon kernel (%s)",
+                        optixGetErrorName((photon_result != OPTIX_SUCCESS) ? photon_result :
+                                                                             photon_lean_result)));
       return false;
     }
     if (shader_raytrace_result != OPTIX_SUCCESS) {
@@ -778,7 +805,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 
   if (use_photons) {
     group_descs[PG_RGEN_PHOTON_TRACE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    group_descs[PG_RGEN_PHOTON_TRACE].raygen.module = photon_module;
+    group_descs[PG_RGEN_PHOTON_TRACE].raygen.module = use_photon_full ? photon_module :
+                                                                        photon_lean_module;
     group_descs[PG_RGEN_PHOTON_TRACE].raygen.entryFunctionName =
         "__raygen__kernel_optix_integrator_photon_trace";
     if (use_shader_raytrace) {
@@ -940,44 +968,57 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   }
 
   if (use_photons) {
-    /* Caustic photon pass: the photon trace, and surface shading with the gather for camera paths
-     * with shader ray-tracing nodes (OptiXDeviceQueue::enqueue() runs it instead of the shader
-     * ray-tracing module's), which call that module's direct callables. Other surface shading with
-     * the gather is a CUDA kernel of the photon binary. */
-    vector<OptixProgramGroup> pipeline_groups;
-    pipeline_groups.reserve(NUM_PROGRAM_GROUPS);
-    pipeline_groups.push_back(groups[PG_RGEN_PHOTON_TRACE]);
-    if (use_shader_raytrace) {
-      pipeline_groups.push_back(groups[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON]);
-      pipeline_groups.push_back(groups[PG_CALL_SVM_AO]);
-      pipeline_groups.push_back(groups[PG_CALL_SVM_BEVEL]);
+    /* Caustic photon pass: the photon trace in a pipeline of its own, so its stack (which the
+     * shader data sets, kernel_photon_lean.cu) applies to it alone, and surface shading with the
+     * gather for camera paths at shaders with shader ray-tracing nodes in another
+     * (OptiXDeviceQueue::enqueue() runs it instead of the shader ray-tracing module's). Both call
+     * that module's direct callables for those nodes; other surface shading with the gather is a
+     * CUDA kernel of the photon binary. */
+    for (const int pipeline : {int(PIP_PHOTON_TRACE), int(PIP_PHOTON_SHADE)}) {
+      const int raygen = (pipeline == PIP_PHOTON_TRACE) ? PG_RGEN_PHOTON_TRACE :
+                                                          PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON;
+      if (pipeline == PIP_PHOTON_SHADE && !use_shader_raytrace) {
+        continue;
+      }
+      vector<OptixProgramGroup> pipeline_groups;
+      pipeline_groups.reserve(NUM_PROGRAM_GROUPS);
+      pipeline_groups.push_back(groups[raygen]);
+      if (use_shader_raytrace) {
+        pipeline_groups.push_back(groups[PG_CALL_SVM_AO]);
+        pipeline_groups.push_back(groups[PG_CALL_SVM_BEVEL]);
+      }
+      add_hit_miss_program_groups(groups, pipeline_groups);
+
+      optix_assert(optixPipelineCreate(context,
+                                       &pipeline_options,
+                                       &link_options,
+                                       pipeline_groups.data(),
+                                       pipeline_groups.size(),
+                                       nullptr,
+                                       nullptr,
+                                       &pipelines[pipeline]));
+
+      unsigned int trace_css;
+      vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
+          pipelines[pipeline], pipeline_groups, trace_css);
+      const unsigned int css = stack_size[raygen].cssRG + link_options.maxTraceDepth * trace_css;
+      const unsigned int dss = use_shader_raytrace ?
+                                   std::max(stack_size[PG_CALL_SVM_AO].dssDC,
+                                            stack_size[PG_CALL_SVM_BEVEL].dssDC) :
+                                   0;
+      if (pipeline == PIP_PHOTON_TRACE) {
+        LOG_INFO << "OptiX: photon trace pipeline with the "
+                 << (use_photon_full ? "full shader data (the scene's shaders have more than " :
+                                       "lean shader data (the scene's shaders have at most ")
+                 << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures), continuation stack " << css
+                 << " bytes";
+      }
+      else {
+        LOG_INFO << "OptiX: photon shading pipeline, continuation stack " << css << " bytes";
+      }
+      optix_assert(optixPipelineSetStackSize(
+          pipelines[pipeline], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
     }
-    add_hit_miss_program_groups(groups, pipeline_groups);
-
-    optix_assert(optixPipelineCreate(context,
-                                     &pipeline_options,
-                                     &link_options,
-                                     pipeline_groups.data(),
-                                     pipeline_groups.size(),
-                                     nullptr,
-                                     nullptr,
-                                     &pipelines[PIP_PHOTON]));
-
-    unsigned int trace_css;
-    vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
-        pipelines[PIP_PHOTON], pipeline_groups, trace_css);
-    const unsigned int css = std::max(stack_size[PG_RGEN_PHOTON_TRACE].cssRG,
-                                      stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG) +
-                             link_options.maxTraceDepth * trace_css;
-    const unsigned int dss = use_shader_raytrace ? std::max(stack_size[PG_CALL_SVM_AO].dssDC,
-                                                            stack_size[PG_CALL_SVM_BEVEL].dssDC) :
-                                                   0;
-    LOG_INFO << "OptiX: photon pipeline, ray generation stacks "
-             << stack_size[PG_RGEN_PHOTON_TRACE].cssRG << " (trace), "
-             << stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG
-             << " (shading with ray tracing) bytes, continuation stack " << css << " bytes";
-    optix_assert(optixPipelineSetStackSize(
-        pipelines[PIP_PHOTON], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
 
     /* The CUDA kernels that order the photon trace's output, build the grid and shade. */
     if (!load_photon_kernels()) {

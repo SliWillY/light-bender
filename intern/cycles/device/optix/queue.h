@@ -22,10 +22,6 @@ class OptiXDeviceQueue : public CUDADeviceQueue {
   bool enqueue(DeviceKernel kernel,
                const int work_size,
                const DeviceKernelArguments &args) override;
-
- private:
-  /* The caustic photon pass's first trace launch was logged (enqueue()). */
-  bool photon_trace_logged_ = false;
 };
 
 CCL_NAMESPACE_END

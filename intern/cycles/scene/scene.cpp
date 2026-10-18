@@ -616,6 +616,11 @@ void Scene::update_kernel_features()
   const bool use_photon_caustics = integrator->get_photon_caustics_params(device).use;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
+    /* The lean photon trace only if it holds every closure the scene's shaders can make, so that
+     * photons never lose closures that camera paths keep (kernel_photon_lean.cu). */
+    if (get_max_closure_count() > PHOTON_GPU_LEAN_MAX_CLOSURE) {
+      kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES;
+    }
   }
 
   dscene.data.integrator.use_caustics = false;
@@ -719,6 +724,8 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
   LOG_INFO << "Use Photon Caustics (GPU) "
            << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS);
+  LOG_INFO << "Use Photon Caustics (GPU) with all closures "
+           << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
 }
 
 bool Scene::load_kernels(Progress &progress)

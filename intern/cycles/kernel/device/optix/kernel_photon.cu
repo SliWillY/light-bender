@@ -37,6 +37,11 @@
 #include "kernel/integrator/photon_trace.h"
 #include "kernel/integrator/shade_surface.h"
 
+#ifdef __KERNEL_OPTIX_PHOTON_LEAN__
+static_assert(MAX_CLOSURE == PHOTON_GPU_LEAN_MAX_CLOSURE,
+              "the lean photon trace holds the closures the host expects");
+#endif
+
 /* Photon tracing: one thread per photon path of the batch (KernelPhotonBatch). Thread i uses
  * integrator state i and shadow state i as the scratch space of shader evaluation and its volume
  * stack: photons are traced between samples, when no camera path is active. */
@@ -65,10 +70,11 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
   }
 }
 
+#ifndef __KERNEL_OPTIX_PHOTON_LEAN__
 /* Surface shading of camera paths with the photon gather at shaders with ray-tracing nodes
  * (Ambient Occlusion, Bevel): integrator_shade_surface_raytrace(), which
  * OptiXDeviceQueue::enqueue() runs instead of the shader ray-tracing module's while the photon
- * pass is on. */
+ * pass is on. Camera paths keep the full shader data: not in the lean module. */
 extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_raytrace_photon()
 {
   const int global_index = optixGetLaunchIndex().x;
@@ -77,3 +83,4 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_raytr
                              global_index;
   integrator_shade_surface_raytrace(nullptr, path_index, kernel_params.render_buffer);
 }
+#endif

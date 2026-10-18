@@ -514,6 +514,10 @@ ccl_device_inline void volume_shader_eval(KernelGlobals kg,
   else {
     max_closures = kernel_data.max_closures;
   }
+#  ifdef __KERNEL_OPTIX_PHOTON_LEAN__
+  /* The lean photon trace's shader data holds MAX_CLOSURE closures (surface_shader_eval()). */
+  max_closures = min(max_closures, MAX_CLOSURE);
+#  endif
 
   /* reset closures once at the start, we will be accumulating the closures
    * for all volumes in the stack into a single array of closures */

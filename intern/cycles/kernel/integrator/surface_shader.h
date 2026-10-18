@@ -1274,6 +1274,12 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
   else {
     max_closures = use_caustics_storage ? CAUSTICS_MAX_CLOSURE : kernel_data.max_closures;
   }
+#ifdef __KERNEL_OPTIX_PHOTON_LEAN__
+  /* The lean photon trace's shader data holds MAX_CLOSURE closures: in the viewport
+   * kernel_data.max_closures is the most any build holds, while the scene's shaders have no more
+   * than MAX_CLOSURE, or the full trace runs (KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES). */
+  max_closures = min(max_closures, MAX_CLOSURE);
+#endif
 
   sd->num_closure = 0;
   sd->num_closure_left = max_closures;

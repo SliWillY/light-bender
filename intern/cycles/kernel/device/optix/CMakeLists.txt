@@ -14,6 +14,7 @@ set(SRC_KERNEL_DEVICE_OPTIX
   kernel.cu
   kernel_mnee.cu
   kernel_photon.cu
+  kernel_photon_lean.cu
   kernel_shader_raytrace.cu
 )
 
@@ -81,6 +82,7 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
         ${output}
       DEPENDS
         ${input}
+        ${ARGN}
         ${SRC_KERNEL_DEVICE_OPTIX_HEADERS}
         $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
       COMMAND
@@ -119,6 +121,13 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "${cuda_nvcc_executable}" "${cuda_version}"
     "kernel_photon.cu"
     "")
+  # The photon trace with a lean shader data (kernel_photon_lean.cu includes kernel_photon.cu).
+  cycles_optix_kernel_add(
+    kernel_optix_photon_lean
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_lean.cu"
+    ""
+    "kernel_photon.cu")
   cycles_optix_kernel_add(
     kernel_optix_shader_raytrace
     "${cuda_nvcc_executable}" "${cuda_version}"
