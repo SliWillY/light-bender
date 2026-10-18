@@ -245,20 +245,26 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
  * with many photons per pass, and a plain float sum of that many terms drifts: by 1e-4 to 2e-3 of
  * the result at 15,000 to 150,000 photons per gather, by 3% at 1.5 million (measured against a
  * double sum, checkpoint0/results/M4core/T1/q2_bias_v1.csv). On the GPU the sum is compensated
- * (Kahan), which stays within 1e-9 of the double sum there. The CPU keeps its plain sum, so its
- * renders are unchanged. */
+ * (Kahan), which stays within 1e-9 of the double sum there. The CPU sums in double: as exact, as
+ * fast there, and safe under MSVC's /fp:fast, which may simplify Kahan's correction away. */
 struct PhotonGatherSum {
-  Spectrum sum;
 #ifdef __KERNEL_GPU__
+  Spectrum sum;
   Spectrum compensation;
+#else
+  double sum[SPECTRUM_CHANNELS];
 #endif
 };
 
 ccl_device_inline void photon_gather_sum_init(ccl_private PhotonGatherSum *s)
 {
-  s->sum = zero_spectrum();
 #ifdef __KERNEL_GPU__
+  s->sum = zero_spectrum();
   s->compensation = zero_spectrum();
+#else
+  for (int i = 0; i < SPECTRUM_CHANNELS; i++) {
+    s->sum[i] = 0.0;
+  }
 #endif
 }
 
@@ -270,7 +276,22 @@ ccl_device_inline void photon_gather_sum_add(ccl_private PhotonGatherSum *s, con
   s->compensation = (t - s->sum) - y;
   s->sum = t;
 #else
-  s->sum += x;
+  FOREACH_SPECTRUM_CHANNEL (i) {
+    s->sum[i] += double(GET_SPECTRUM_CHANNEL(x, i));
+  }
+#endif
+}
+
+ccl_device_inline Spectrum photon_gather_sum_get(const ccl_private PhotonGatherSum *s)
+{
+#ifdef __KERNEL_GPU__
+  return s->sum;
+#else
+  Spectrum result;
+  FOREACH_SPECTRUM_CHANNEL (i) {
+    GET_SPECTRUM_CHANNEL(result, i) = float(s->sum[i]);
+  }
+  return result;
 #endif
 }
 
@@ -417,7 +438,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
-  return L.sum * map->inv_kernel_area;
+  return photon_gather_sum_get(&L) * map->inv_kernel_area;
 }
 
 /* Write gathered light to the light passes, always the Indirect ones (the camera path connects to
@@ -624,7 +645,8 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
                                          const ccl_private PhotonGatherBounces *camera,
                                          ccl_private PhotonGatherPasses *passes)
 {
-  Spectrum L = zero_spectrum();
+  PhotonGatherSum L;
+  photon_gather_sum_init(&L);
   /* The part of the segment within r of the volume photons. */
   const float r = map->radius;
   const float3 r3 = make_float3(r, r, r);
@@ -635,13 +657,13 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
                           ray->D,
                           &t_range))
   {
-    return L;
+    return zero_spectrum();
   }
 
   ShaderVolumePhases phases;
   volume_shader_copy_phases(&phases, sd);
   if (phases.num_closure == 0) {
-    return L;
+    return zero_spectrum();
   }
 
   const float3 aD = fabs(ray->D);
@@ -699,7 +721,7 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
               sd, &phases, float3(photon.wi), nullptr, &phase_eval, 0.0f, 0.0f);
           const Spectrum term = volume_color_transmittance(sigma_t, t - ray->tmin) * sigma_s *
                                 bsdf_eval_sum(&phase_eval) * rgb_to_spectrum(float3(photon.power));
-          L += term;
+          photon_gather_sum_add(&L, term);
           if (use_passes && passes->lightgroups) {
             photon_gather_lightgroup_add(kg, passes, map, photon.light_flags, term);
           }
@@ -707,7 +729,7 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
       }
     }
   }
-  return L * map->inv_kernel_area;
+  return photon_gather_sum_get(&L) * map->inv_kernel_area;
 }
 
 /* The beam estimate on a camera segment through a homogeneous medium that scatters (from

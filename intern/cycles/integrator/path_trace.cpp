@@ -546,7 +546,6 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* On the GPU the photon map is built on the device (PhotonCausticsGPU). */
   const bool map_on_device = path_trace_work->photon_map_on_device();
   PhotonPassGPUStats device_totals;
-  bool device_dropped_logged = false;
 
   /* One photon pass per sample, each with its own grid and radius, as in the validated
    * estimator: pass k gathers with r_k^2 = r_1^2 * k^(alpha - 1). */
@@ -602,7 +601,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                 << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
                 << " paths at the per-path limit, at most " << stats.path_max
                 << " photons per path";
-      if (stats.num_dropped != 0 && !device_dropped_logged) {
+      if (stats.num_dropped != 0 && !photon_caustics_dropped_logged_) {
         /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
          * their light scaled to the whole pass (PhotonCausticsGPU::trace_pass()). */
         LOG_WARNING
@@ -611,7 +610,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             << " photons, more than the GPU's memory for photons holds: the photons of its "
             << "first " << stats.paths_kept << " of " << num_paths
             << " paths are kept, scaled to the pass";
-        device_dropped_logged = true;
+        photon_caustics_dropped_logged_ = true;
       }
       photon_time += time_dt() - photon_start_time;
       path_trace_work->render_samples(statistics, sample, 1, sample_offset);

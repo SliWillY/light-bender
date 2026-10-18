@@ -387,8 +387,8 @@
  * - At a first scattering vertex in a volume photons take the light whole if any camera ray kind
  *   can carry it; with a light only partly visible from there (Cast Shadow off, a hidden blocker)
  *   camera paths get the share of one connection. With several volumes on the stack, light linking
- *   goes by the last one, as stock's phase-sampled rays do, and Receive by all of them (one with it off stores
- *   nothing).
+ *   goes by the last one, as stock's phase-sampled rays do, and Receive by all of them (one with
+ *   it off stores nothing).
  * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
  *   other side of a surface along it are gathered (as the surface gather's edge leak); near the
  *   boundary of an X, photons of one side are gathered with the other side's coefficients.
@@ -3124,7 +3124,8 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   const float3 D = photon_axis_first(ray->D, axis);
   const float inv = map->volume_cell_size_inv;
 
-  Spectrum L = zero_spectrum();
+  PhotonGatherSum L;
+  photon_gather_sum_init(&L);
   float walk_t[PHOTON_BEAM_WALK_SIZE];
   Spectrum walk_T[PHOTON_BEAM_WALK_SIZE];
   /* The transmittance from the segment's start to lo, where the chunk starts. */
@@ -3255,7 +3256,7 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
                 &sd, &phases, float3(photon.wi), nullptr, &phase_eval, 0.0f, 0.0f);
             const Spectrum term = T_photon * sigma_s * bsdf_eval_sum(&phase_eval) *
                                   rgb_to_spectrum(float3(photon.power));
-            L += term;
+            photon_gather_sum_add(&L, term);
             if (use_passes && passes.lightgroups) {
               photon_gather_lightgroup_add(kg, &passes, map, photon.light_flags, term);
             }
@@ -3271,8 +3272,15 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
 
   const uint32_t pass_flag = (path_flag & PATH_RAY_ANY_PASS) ? path_flag :
                                                                (path_flag | PATH_RAY_VOLUME_PASS);
-  photon_gather_write(
-      kg, state, map, path_flag, pass_flag, throughput, L * map->inv_kernel_area, &passes, buffer);
+  photon_gather_write(kg,
+                      state,
+                      map,
+                      path_flag,
+                      pass_flag,
+                      throughput,
+                      photon_gather_sum_get(&L) * map->inv_kernel_area,
+                      &passes,
+                      buffer);
 }
 #endif
 
