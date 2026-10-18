@@ -112,6 +112,8 @@ class OptiXDevice : public CUDADevice {
   OptixModule photon_module = nullptr;
   OptixModule photon_lean_module = nullptr;
   bool use_photon_shading = false;
+  /* The photon pass's launch parameters have their first values (load_kernels()). */
+  bool photon_launch_params_set = false;
   OptixModule builtin_modules[4] = {};
   OptixPipeline pipelines[NUM_PIPELINES] = {};
   OptixProgramGroup groups[NUM_PROGRAM_GROUPS] = {};

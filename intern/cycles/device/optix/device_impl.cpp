@@ -1039,11 +1039,17 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (!load_photon_kernels(kernel_features)) {
       return false;
     }
-    /* No photon map until a pass is traced (PhotonCausticsGPU). */
-    void *null_pointer = nullptr;
-    update_launch_params(offsetof(KernelParamsOptiX, photon_map), &null_pointer, sizeof(void *));
-    update_launch_params(offsetof(KernelParamsOptiX, photon_emit), &null_pointer, sizeof(void *));
-    update_launch_params(offsetof(KernelParamsOptiX, photon_batch), &null_pointer, sizeof(void *));
+    /* No photon map, emission or batch until PhotonCausticsGPU sets them, once: they keep their
+     * values when the kernels load again (in the viewport). */
+    if (!photon_launch_params_set) {
+      void *null_pointer = nullptr;
+      update_launch_params(offsetof(KernelParamsOptiX, photon_map), &null_pointer, sizeof(void *));
+      update_launch_params(
+          offsetof(KernelParamsOptiX, photon_emit), &null_pointer, sizeof(void *));
+      update_launch_params(
+          offsetof(KernelParamsOptiX, photon_batch), &null_pointer, sizeof(void *));
+      photon_launch_params_set = true;
+    }
     use_photon_shading = true;
   }
 

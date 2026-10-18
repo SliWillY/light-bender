@@ -162,10 +162,10 @@ class PathTraceWorkGPU : public PathTraceWork {
   device_vector<int> integrator_next_main_path_index_;
   device_vector<int> integrator_next_shadow_path_index_;
 
-  /* Temporary buffer to get an array of queued path for a particular kernel. */
   /* Caustic photon pass, created by photon_reserve(). */
   unique_ptr<PhotonCausticsGPU> photon_caustics_;
 
+  /* Temporary buffer to get an array of queued path for a particular kernel. */
   device_vector<int> queued_paths_;
   device_vector<int> num_queued_paths_;
 

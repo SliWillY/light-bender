@@ -1402,7 +1402,8 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
   if (!photon_caustics_) {
     photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
   }
-  photon_caustics_->reserve(num_paths);
+  photon_caustics_->reserve(
+      num_paths, (device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0);
 }
 
 bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
@@ -1411,12 +1412,15 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
                                           const KernelPhotonMap &map,
                                           PhotonPassGPUStats &stats)
 {
+  /* Normally reserved before the integrator states (photon_reserve()). */
+  if (!photon_caustics_) {
+    photon_reserve(num_paths);
+    if (!photon_caustics_) {
+      return false;
+    }
+  }
   /* The trace uses the integrator states as scratch. */
   alloc_work_memory();
-  if (!photon_caustics_) {
-    photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
-    photon_caustics_->reserve(num_paths);
-  }
   return photon_caustics_->trace_pass(
       emit, emitters_changed, num_paths, max_num_paths_, map, stats);
 }

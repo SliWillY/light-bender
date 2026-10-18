@@ -28,35 +28,41 @@ class DeviceQueue;
  * use_maps()), as many as it holds, so the camera samples of the call run together as in a render
  * without photons. The estimator is the same as with one pass per call.
  *
- * Memory: the batch's output, the pass's photon arrays and the map memory are allocated by
- * reserve() before the integrator states, which then take what is left (decision D50); all are
- * sized by the photons stored, not by the paths. A batch or pass that stores more photons than its
- * arrays hold grows them if the device has the memory, and is traced again; otherwise a batch
- * traces fewer paths, and a pass keeps the photons of its first paths, scaled to the whole pass
- * (PhotonPassGPUStats). The map memory holds at least one pass's map: with less room for more,
- * every call renders one sample (logged).
+ * Memory: the stack and local memory of the photon kernels, the batch's output, the pass's photon
+ * arrays and the map memory are claimed by reserve() before the integrator states, which then take
+ * what is left (decision D50); the arrays are sized by the photons stored, not by the paths. A
+ * batch or pass that stores more photons than its arrays hold grows them if the device has the
+ * memory, and is traced again; otherwise a batch traces fewer paths, and a pass keeps the photons
+ * of its first paths, scaled to the whole pass (PhotonPassGPUStats). The map memory holds the maps
+ * of one render call that its share of the budget allows, at least one pass's map: with room for
+ * one only, every call renders one sample (logged). Nothing fails for want of memory (decision
+ * D52): a pass whose map can't get the memory keeps fewer photons.
  */
 class PhotonCausticsGPU {
  public:
   PhotonCausticsGPU(Device *device, DeviceQueue *queue);
   ~PhotonCausticsGPU();
 
-  /* Allocate the memory of passes of `num_paths` photon paths: the batch slots, the photon arrays
-   * for a first estimate of the stored photons and the map memory. Call before the integrator
-   * states are allocated; later calls only grow the batch slots for more paths. */
-  void reserve(int num_paths);
+  /* Claim the memory of passes of `num_paths` photon paths: the photon kernels' stack and local
+   * memory (with `shade_raytrace`, also that of shading with shader ray-tracing nodes), the batch
+   * output, the photon arrays for a first estimate of the stored photons, and the map memory. Call
+   * before the integrator states are allocated; later calls do nothing (the arrays grow by need
+   * while passes are traced). */
+  void reserve(int num_paths, bool shade_raytrace);
 
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
    * the gather parameters of `map` (PhotonCausticsPass::map_params()). With `emitters_changed` the
-   * emitter arrays that `emit` points to are uploaded first. Returns false if the device has an
-   * error. */
+   * emitter arrays that `emit` points to are uploaded first. With `max_stored`, the pass keeps at
+   * most that many photons (those of its first paths) and the photon arrays don't grow. Returns
+   * false if the device has an error. */
   bool trace_pass(const KernelPhotonEmit &emit,
                   bool emitters_changed,
                   int num_paths,
                   int max_batch_paths,
                   const KernelPhotonMap &map,
-                  PhotonPassGPUStats &stats);
+                  PhotonPassGPUStats &stats,
+                  size_t max_stored = 0);
 
   /* The maps of one render call. begin_maps() drops the last call's. build_map() builds the grid
    * of the pass traced last as the call's next map, if the map memory has room for it beside the
@@ -76,7 +82,7 @@ class PhotonCausticsGPU {
   /* No photon map for the next samples. */
   void clear_map();
 
-  /* Device memory in use, in bytes. */
+  /* Device memory in use, in bytes, with what the photon kernels' stack and local memory took. */
   size_t memory_size();
 
  private:
@@ -98,6 +104,17 @@ class PhotonCausticsGPU {
   /* Grow the map memory to hold `num_photons` photons and `num_cells` slot entries. Only while it
    * holds no map. */
   bool alloc_map_memory(size_t num_photons, size_t num_cells);
+  /* Grow the map memory for maps of passes of `capacity` photons: as many as its share of the
+   * budget holds (reserve()), at most max_maps(), fewer where the device lacks the memory, and one
+   * without asking if `first_map_checked` (the caller checked the memory for one). Only while it
+   * holds no map. False if not even one map fits, or on a device error. */
+  bool alloc_map_memory_for(size_t capacity, bool first_map_checked);
+  /* The most photons whose map the map memory holds (alone). */
+  size_t map_photons_fitting() const;
+  /* Launch the photon kernels once with no work, so that their stack and local memory are
+   * committed now, before the integrator states are sized (reserve()); with `shade_raytrace` also
+   * the shading with shader ray-tracing nodes. Records what they took in launch_memory_. */
+  void reserve_launch_memory(bool shade_raytrace);
 
   /* Exclusive scan of n uints from `in` to `out` (in place allowed). */
   void scan(device_ptr in, device_ptr out, int n, int level = 0);
@@ -140,8 +157,20 @@ class PhotonCausticsGPU {
   device_only_memory<uint> batch_order_;
   device_only_memory<uint> batch_order_b_;
   size_t batch_capacity_ = 0;
-  /* Debug budget for the photon memory (CYCLES_PHOTON_GPU_MEMORY, MB), 0 for none. */
+  /* Most paths per batch, 0 for the most a batch can have: halved while a batch's output can't
+   * grow, kept for the next passes (trace_pass()), back to 0 when the output grows. */
+  int batch_paths_limit_ = 0;
+  /* The launch parameters that point to emit_ and batch_, and to maps_table_, are set (once:
+   * those device pointers don't change). */
+  bool trace_pointers_set_ = false;
+  bool map_pointer_set_ = false;
+  /* Debug budget for the photon memory (CYCLES_PHOTON_GPU_MEMORY, MB), 0 for none. It includes
+   * launch_memory_. */
   size_t memory_budget_ = 0;
+  /* The memory the photon kernels' stack and local memory took (reserve_launch_memory()). */
+  size_t launch_memory_ = 0;
+  /* The map memory's share of the budget (reserve()). */
+  size_t map_budget_ = 0;
 
   /* The pass's photons in path order, and the grid sort's keys and values. */
   device_only_memory<KernelPhotonGPU> pass_photons_;
@@ -150,10 +179,15 @@ class PhotonCausticsGPU {
   device_only_memory<uint> values_;
   device_only_memory<uint> values_b_;
   size_t capacity_ = 0;
-  /* The pass traced last, until build_map(): its photons and its map's gather parameters. */
+  /* The pass traced last, until build_map(): its photons and its map's gather parameters, and
+   * what traced it, to trace it again with fewer photons if its map can't get the memory. */
   size_t pending_photons_ = 0;
   KernelPhotonMap pending_map_;
   bool has_pending_ = false;
+  KernelPhotonEmit pending_emit_;
+  int pending_num_paths_ = 0;
+  int pending_max_batch_paths_ = 0;
+  KernelPhotonMap pending_map_params_;
 
   /* Map memory: the maps of the render call side by side, each its photons sorted by slot and
    * its slot starts. */
@@ -173,6 +207,11 @@ class PhotonCausticsGPU {
    * reads. */
   device_vector<KernelPhotonMap> maps_;
   device_vector<KernelPhotonMapsGPU> maps_table_;
+
+  /* Holds the memory that OptiX's launches of the photon kernels take beyond the CUDA kernels'
+   * local memory, from reserve() until the first trace, so that the integrator states leave it
+   * free (reserve_launch_memory()). */
+  device_only_memory<uchar> launch_room_;
 };
 
 CCL_NAMESPACE_END

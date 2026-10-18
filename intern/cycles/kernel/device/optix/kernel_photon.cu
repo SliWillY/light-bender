@@ -51,6 +51,11 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
   const ccl_global KernelPhotonEmit *emit = (const ccl_global KernelPhotonEmit *)
                                                 kernel_params.photon_emit;
   ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  if (batch == nullptr) {
+    /* The launch without work that commits this pipeline's stack before the integrator states
+     * are allocated (PhotonCausticsGPU::reserve_launch_memory()). */
+    return;
+  }
   bool capped = false;
   /* At most as many photons per path as the CPU's per-path buffer holds
    * (PathTraceWorkCPU::trace_photons()). */
@@ -77,6 +82,11 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
  * pass is on. Camera paths keep the full shader data: not in the lean module. */
 extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_raytrace_photon()
 {
+  if (kernel_params.render_buffer == nullptr) {
+    /* The launch without work that commits this pipeline's stack before the integrator states
+     * are allocated (PhotonCausticsGPU::reserve_launch_memory()). */
+    return;
+  }
   const int global_index = optixGetLaunchIndex().x;
   const int path_index = (kernel_params.path_index_array) ?
                              kernel_params.path_index_array[global_index] :
