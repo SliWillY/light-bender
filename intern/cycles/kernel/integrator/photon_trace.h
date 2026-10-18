@@ -59,11 +59,28 @@
  * photon's own weight, with the shading-normal correction and, at refraction, 1 / eta^2 (sampling
  * from the other side changes the solid-angle measure by eta^2).
  *
+ * Sharp lobes are weighted the same way: microfacet closures that aren't deltas but have
+ * alpha_x * alpha_y below PHOTON_SHARP_ALPHA_SQUARED (roughness below about 0.14). Near the peak
+ * of so narrow a lobe float can't resolve the distribution term D from the cosine to the half
+ * vector, since 1 - cos^2 moves in steps of about 1e-7 (alpha^2 is 1.6e-7 at roughness 0.02). The
+ * camera side's evaluation and the photon's pdf compute D from two different half vectors, so the
+ * error of their ratio, of order 1e-7 / alpha^2, doesn't cancel: at roughness 0.02 the caustic
+ * read +157% on the CPU and -7% on the GPU, at 0.1 still a few tenths of a percent. The photon's
+ * own sample has its value and pdf from one D, so their ratio is exact, and for a microfacet lobe
+ * the adjoint is exactly the delta's: the shading-normal correction and 1 / eta^2 at refraction.
+ * Where sharp lobes are among the closures, each closure's light is estimated once
+ * (photon_bsdf_sample_closure()): a sharp lobe or a delta by its own samples only, with its pick
+ * probability, the other closures by theirs with multiple importance among themselves, and their
+ * camera-side evaluation leaves the sharp lobes out. At the first scattering vertex a sharp lobe
+ * keeps the share of the light that light sampling and BSDF sampling give a camera path there for
+ * its closure type: the camera side's light evaluation over its plain sum, in which D cancels.
+ *
  * A light's ray visibility (Diffuse, Glossy, Transmission off) and Multiple Importance act where
  * camera paths connect to the light, which for photons is their first scattering vertex: there the
  * camera-side weight is what a camera path gets from that light, light sampling and BSDF sampling
- * weighted as the camera path weights them (photon_closure_sums_light_eval()), and a delta is kept
- * only if a BSDF-sampled ray of its type hits the light (photon_light_reached_by_delta()).
+ * weighted as the camera path weights them (photon_closure_sums_light_eval()), a sharp lobe keeps
+ * that share for its closure type, and a delta is kept only if a BSDF-sampled ray of its type hits
+ * the light (photon_light_reached_by_delta()).
  *
  * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
  * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray
@@ -127,9 +144,11 @@
  * emission by up to the coat's albedo times the BSDF-sampled share. Photons emit as light sampling
  * evaluates it, attenuated.
  *
- * Limit: deltas use the photon's side of the shading. That is exact for their Fresnel terms, but
- * what depends on the side scales them at the photon's angle instead of the camera's: a node (a
- * Backfacing mix into a smooth Glass) and Principled's coat and sheen albedos above a smooth lobe.
+ * Limit: deltas and sharp lobes use the photon's side of the shading. That is exact for their
+ * Fresnel terms, but what depends on the side scales them at the photon's angle instead of the
+ * camera's: a node (a Backfacing mix into a smooth Glass), Principled's coat and sheen albedos
+ * above a smooth or sharp lobe, and for sharp lobes the multi-GGX energy scale (below 0.02% for
+ * glass up to roughness 0.14).
  *
  * Limit (decision D29): Bump Map Correction, a material setting that is on by default and needs no
  * bump map, only smooth shading on a coarse mesh, bends a closure's normal by the arriving
@@ -1777,14 +1796,131 @@ ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
   return camera_ray;
 }
 
+/* Microfacet closures narrower than this (alpha_x * alpha_y) are sharp lobes unless they are
+ * deltas (roughness_is_almost_specular()): weighted as deltas are (see the top). The camera side's
+ * evaluation over the photon's sampled pdf has an error of order 1e-7 / alpha^2 (0.1% at roughness
+ * 0.1 in a float model of it, -0.36% on the GPU); the delta weight leaves out what the camera
+ * side's shading scales by its own angle (below 0.05% for glass at this roughness, Principled's
+ * coat albedo more). */
+#define PHOTON_SHARP_ALPHA_SQUARED 4e-4f
+
+/* Whether sc is a GGX or Beckmann closure (reflection, refraction, glass, thin-glass
+ * transmission), whose evaluation computes the distribution term D from the half vector of its
+ * two directions. */
+ccl_device_inline bool photon_closure_is_microfacet(const ccl_private ShaderClosure *sc)
+{
+  switch (sc->type) {
+    case CLOSURE_BSDF_MICROFACET_GGX_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
+    case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
+    case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
+    case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
+    case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Whether sc is a sharp lobe: a microfacet closure whose distribution term float can't resolve
+ * near its peak, but no delta. */
+ccl_device_inline bool photon_closure_is_sharp(const ccl_private ShaderClosure *sc)
+{
+  if (!photon_closure_is_microfacet(sc)) {
+    return false;
+  }
+  const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+  return (bsdf->alpha_x * bsdf->alpha_y < PHOTON_SHARP_ALPHA_SQUARED) &&
+         !roughness_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
+}
+
+ccl_device_inline bool photon_shader_has_sharp(const ccl_private ShaderData *sd)
+{
+  for (int i = 0; i < sd->num_closure; i++) {
+    if (photon_closure_is_sharp(&sd->closure[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Sample the picked closure sc as surface_shader_bsdf_sample_closure() does: its direction wo, and
+ * the value and pdf of all closures with multiple importance (Veach's one-sample model). With
+ * sharp lobes among the closures (split_sharp, see the top), each closure's light is estimated
+ * once: a delta or a sharp lobe by its own sample, its value alone over its pick probability times
+ * its pdf, the other closures with multiple importance among the closures that aren't sharp lobes
+ * (their value then comes from the camera side, which leaves the sharp lobes out too). Every pdf
+ * here is from the photon's side. */
+ccl_device int photon_bsdf_sample_closure(KernelGlobals kg,
+                                          ccl_private ShaderData *sd,
+                                          const ccl_private ShaderClosure *sc,
+                                          const float3 rand_bsdf,
+                                          const bool split_sharp,
+                                          ccl_private BsdfEval *r_eval,
+                                          ccl_private float3 *wo,
+                                          ccl_private float *pdf,
+                                          ccl_private float2 *sampled_roughness,
+                                          ccl_private float *eta)
+{
+  Spectrum eval = zero_spectrum();
+  *pdf = 0.0f;
+  const int label = bsdf_sample(kg, sd, sc, rand_bsdf, &eval, wo, pdf, sampled_roughness, eta);
+  if (*pdf == 0.0f) {
+    bsdf_eval_init(r_eval, zero_spectrum());
+    return label;
+  }
+  bsdf_eval_init(r_eval, sc, *wo, eval * sc->weight);
+
+  if (!split_sharp) {
+    /* As surface_shader_bsdf_sample_closure(). */
+    if (sd->num_closure > 1) {
+      const float weight = *pdf * sc->sample_weight;
+      float avg_roughness_squared = 0.0f;
+      *pdf = _surface_shader_bsdf_eval_mis(kg,
+                                           sd,
+                                           *wo,
+                                           sc,
+                                           r_eval,
+                                           weight,
+                                           sc->sample_weight,
+                                           0,
+                                           weight * bsdf_get_specular_roughness_squared(sc),
+                                           avg_roughness_squared);
+    }
+    return label;
+  }
+
+  const bool own = (label & LABEL_SINGULAR) || photon_closure_is_sharp(sc);
+  float sum_pdf = *pdf * sc->sample_weight;
+  float sum_sample_weight = sc->sample_weight;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *other = &sd->closure[i];
+    if (other == sc || !CLOSURE_IS_BSDF_OR_BSSRDF(other->type)) {
+      continue;
+    }
+    sum_sample_weight += other->sample_weight;
+    if (own || !CLOSURE_IS_BSDF(other->type) || photon_closure_is_sharp(other)) {
+      continue;
+    }
+    float other_pdf = 0.0f;
+    bsdf_eval(kg, sd, other, *wo, &other_pdf);
+    sum_pdf += other_pdf * other->sample_weight;
+  }
+  *pdf = (sum_sample_weight > 0.0f) ? sum_pdf / sum_sample_weight : 0.0f;
+  return label;
+}
+
 /* What a camera path arriving at sd (shaded from its side) takes toward the light side wi. For a
  * transparent sample, the sum of the transparent closures: their delta goes straight through. For
  * other samples, the BSDF closures evaluated toward wi, each with the cosine to its own normal, as
- * _surface_shader_bsdf_eval_mis() accumulates them. Singular closures evaluate to zero here. */
+ * _surface_shader_bsdf_eval_mis() accumulates them, without the sharp lobes if skip_sharp (their
+ * light comes from the photon's sharp samples). Singular closures evaluate to zero here. */
 ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
                                                    ccl_private ShaderData *sd,
                                                    const float3 wi,
-                                                   const bool transparent)
+                                                   const bool transparent,
+                                                   const bool skip_sharp)
 {
   Spectrum eval = zero_spectrum();
   for (int i = 0; i < sd->num_closure; i++) {
@@ -1795,7 +1931,7 @@ ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
       }
       continue;
     }
-    if (!CLOSURE_IS_BSDF(sc->type)) {
+    if (!CLOSURE_IS_BSDF(sc->type) || (skip_sharp && photon_closure_is_sharp(sc))) {
       continue;
     }
     float pdf = 0.0f;
@@ -2134,12 +2270,22 @@ ccl_device_inline bool photon_label_sees_light(const int light_shader_flags, con
   return is_light_shader_visible_to_path(light_shader_flags, visibility, path_flag);
 }
 
+/* Which BSDF closures photon_camera_side_sums() evaluates. Sample weights count for all of them,
+ * as the camera path's pdf has them. */
+enum PhotonSharpFilter {
+  PHOTON_SHARP_ALL = 0,
+  /* Leave the sharp lobes out: their light comes from the photon's sharp samples. */
+  PHOTON_SHARP_SKIP,
+  /* Only the sharp lobes of one closure type. */
+  PHOTON_SHARP_ONLY,
+};
+
 /* Sums for the camera side of sd toward wi. With light ray visibility flags, also the parts that
  * light sampling and BSDF sampling see of that light (photon_closure_sums_light_eval()). With
  * fewer kinds than PHOTON_KINDS_BOUNCE, pdf_visible counts only the samples of those kinds. A
  * BSDF-sampled ray hits a mesh emitter if its kind sees the emitter's object, which the kinds of
  * the light segment already say, so the light's own test (photon_label_sees_light()) is left out
- * for it. */
+ * for it. `filter` and `filter_type` select the closures evaluated (PhotonSharpFilter). */
 ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         ccl_private ShaderData *sd,
                                         const float3 wi,
@@ -2147,6 +2293,8 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         const int light_shader_flags,
                                         const bool light_is_mesh,
                                         const uint kinds,
+                                        const PhotonSharpFilter filter,
+                                        const ClosureType filter_type,
                                         ccl_private PhotonClosureSums *sums)
 {
   const bool light_excludes = (light_shader_flags & PHOTON_LIGHT_EXCLUDE);
@@ -2168,6 +2316,12 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
     }
     if (!CLOSURE_IS_BSDF(sc->type)) {
       continue;
+    }
+    if (filter != PHOTON_SHARP_ALL) {
+      const bool sharp = photon_closure_is_sharp(sc);
+      if ((filter == PHOTON_SHARP_SKIP) ? sharp : (!sharp || sc->type != filter_type)) {
+        continue;
+      }
     }
     float pdf = 0.0f;
     const Spectrum eval_i = bsdf_eval(kg, sd, sc, wi, &pdf);
@@ -3932,22 +4086,20 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     float pdf = 0.0f;
     float2 sampled_roughness = make_float2(1.0f, 1.0f);
     float eta = 1.0f;
-    float avg_roughness_squared = 0.0f;
-    const int label = surface_shader_bsdf_sample_closure(kg,
-                                                         &sd,
-                                                         sc,
-                                                         rand_bsdf,
-                                                         &sample_eval,
-                                                         &wo,
-                                                         &pdf,
-                                                         &sampled_roughness,
-                                                         &eta,
-                                                         avg_roughness_squared);
+    /* With sharp lobes among the closures each closure's light is estimated once (see the top). */
+    const bool split_sharp = photon_shader_has_sharp(&sd);
+    const int label = photon_bsdf_sample_closure(
+        kg, &sd, sc, rand_bsdf, split_sharp, &sample_eval, &wo, &pdf, &sampled_roughness, &eta);
     if (pdf == 0.0f || bsdf_eval_is_zero(&sample_eval)) {
       break;
     }
-    if ((label & LABEL_SINGULAR) && !(photon_label_kind(label) & kinds)) {
-      /* The camera path's ray of this delta doesn't see the previous vertex. */
+    /* Weighted as a delta: a mirror or smooth refraction, or a sharp lobe. */
+    const bool sharp = split_sharp && !(label & LABEL_SINGULAR) && photon_closure_is_sharp(sc);
+    const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
+    if (delta_weight && !(photon_label_kind(label) & kinds) && !(sharp && !scattered)) {
+      /* The camera path's ray of this delta or sharp lobe doesn't see the previous vertex. At the
+       * first scattering vertex light sampling can still reach the light through a sharp lobe:
+       * that is decided below. */
       break;
     }
 
@@ -4018,38 +4170,74 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     Spectrum weight_kept;
     float glossy_share = 0.0f;
     float glossy_share_kept = 0.0f;
-    if (label & LABEL_SINGULAR) {
-      if (first_vertex && !photon_light_reached_by_delta(&light, label)) {
+    /* The camera side's sums toward wi (photon_camera_side_sums()). */
+    PhotonClosureSums full_sums;
+    full_sums.num_types = 0;
+    if (delta_weight) {
+      if (first_vertex && !sharp && !photon_light_reached_by_delta(&light, label)) {
         /* No camera path gets this light through the delta. */
         break;
       }
       /* A mirror or smooth refraction: a delta, which evaluation toward wi from the camera side
-       * can't see. The photon's own weight, all of it the picked closure's (the others' MIS share
-       * is about 1e-6), with that closure's shading-normal correction and, if it refracts,
-       * 1 / eta^2. */
+       * can't see; or a sharp lobe, whose evaluation float can't resolve (see the top). The
+       * photon's own weight, with that closure's shading-normal correction and, if it refracts,
+       * 1 / eta^2. All of it the picked closure's: a sharp lobe's, and with sharp lobes around a
+       * delta's, has no multiple importance (photon_bsdf_sample_closure()); elsewhere the others'
+       * share at a delta is about 1e-6. */
       const float correction = photon_shading_normal_correction(sc->N, sd.Ng, wi, D);
       weight = bsdf_eval_sum(&sample_eval) * (correction / pdf);
       if ((label & LABEL_TRANSMIT) && eta != 1.0f) {
         weight /= sqr(eta);
       }
       glossy_share = 1.0f;
+      const ShaderClosure picked = *sc;
+      /* With a Light Path node or OSL the kept shading can keep some of the picked lobe (below):
+       * the full side of it, before sd is shaded again. */
+      const bool kept_can_keep = (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
+                                 (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING);
+      uint64_t full_types = 0;
+      float full_sample_weight = 0.0f;
+      Spectrum full_weight = zero_spectrum();
+      if (kept_can_keep) {
+        full_types = photon_closure_types(&sd);
+        full_weight = photon_closure_delta_weight(&sd, &picked, &full_sample_weight);
+      }
+      if (sharp && light_side) {
+        /* A sharp lobe at the first scattering vertex, where the light's ray visibility or the
+         * kinds on the light segment leave camera paths only part of the light: they reach it by
+         * light sampling and by BSDF sampling, as at any rough vertex. The share is the camera
+         * side's light evaluation of the lobe's closure type over its plain sum, in which D
+         * cancels (up to the multiple importance weight). */
+        const Ray camera_ray = photon_camera_side_ray(&ray, &isect, P, D);
+        photon_shade(
+            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
+        photon_camera_side_sums(kg,
+                                &sd,
+                                wi,
+                                false,
+                                light.shader_flags,
+                                light.is_mesh,
+                                vertex_kinds,
+                                PHOTON_SHARP_ONLY,
+                                picked.type,
+                                &full_sums);
+        const float sum = average(photon_closure_sums_eval(&full_sums));
+        weight *= (sum > 0.0f) ? average(photon_closure_sums_light_eval(
+                                     kg, state, &sd, &full_sums, &light, wi, light_t)) /
+                                     sum :
+                                 0.0f;
+      }
       /* SVM's cut removes every singular closure for diffuse rays, so nothing is kept, unless the
-       * ray type swaps closures, which takes a Light Path node. OSL's cut never touches singular
-       * closures (osl_closure_skip() tests the glossy label only): reflection(), refraction() and
-       * a smooth thin glass without transmission stay, while the smooth microfacet closures are
-       * cut as glossy. reflection() is GGX with alpha 0, the type of those and of rough GGX, so
-       * the kept share is that of the picked delta's own weight (photon_closure_delta_weight()):
-       * each light path through the vertex is counted once, by path tracing or by photons. */
+       * ray type swaps closures, which takes a Light Path node; it removes sharp lobes as every
+       * microfacet closure. OSL's cut never touches singular closures (osl_closure_skip() tests
+       * the glossy label only): reflection(), refraction() and a smooth thin glass without
+       * transmission stay, while the smooth microfacet closures and sharp lobes are cut as
+       * glossy. reflection() is GGX with alpha 0, the type of those and of rough GGX, so the kept
+       * share is that of the picked closure's own weight (photon_closure_delta_weight()): each
+       * light path through the vertex is counted once, by path tracing or by photons. */
       weight_kept = zero_spectrum();
-      if ((sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) ||
-          (kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
-      {
-        const uint64_t full_types = photon_closure_types(&sd);
-        const ShaderClosure picked = *sc;
-        float full_sample_weight;
+      if (kept_can_keep) {
         float kept_sample_weight;
-        const Spectrum full_weight = photon_closure_delta_weight(
-            &sd, &picked, &full_sample_weight);
         photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
         const Spectrum kept_weight = photon_closure_delta_weight(
             &sd, &picked, &kept_sample_weight);
@@ -4090,8 +4278,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                             (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE);
       const int light_shader_flags = light_side ? light.shader_flags : 0;
       const ccl_private PhotonLight *side_light = light_side ? &light : nullptr;
-      PhotonClosureSums full_sums;
-      full_sums.num_types = 0;
+      const PhotonSharpFilter filter = split_sharp ? PHOTON_SHARP_SKIP : PHOTON_SHARP_ALL;
       if (per_type) {
         photon_camera_side_sums(kg,
                                 &sd,
@@ -4100,12 +4287,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 light_shader_flags,
                                 light_side && light.is_mesh,
                                 vertex_kinds,
+                                filter,
+                                CLOSURE_NONE_ID,
                                 &full_sums);
         weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
                  factor;
       }
       else {
-        weight = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+        weight = photon_camera_side_eval(kg, &sd, wi, transparent, split_sharp) * factor;
       }
       if (!transparent && emit->cut_keeps_glossy) {
         glossy_share = photon_camera_side_glossy_share(kg, &sd, wi);
@@ -4140,6 +4329,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                   light_shader_flags,
                                   light_side && light.is_mesh,
                                   vertex_kinds,
+                                  filter,
+                                  CLOSURE_NONE_ID,
                                   &kept_sums);
           if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
             photon_closure_sums_cap(&kept_sums, &full_sums);
@@ -4149,7 +4340,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                         factor;
         }
         else {
-          weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent) * factor;
+          weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent, split_sharp) * factor;
         }
         if (!transparent && emit->cut_keeps_glossy &&
             !photon_kept_has_other_closures(full_types, photon_closure_types(&sd)))
