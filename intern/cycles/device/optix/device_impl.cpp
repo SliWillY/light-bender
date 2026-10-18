@@ -561,12 +561,27 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (use_mnee) {
       create_optix_module(pool, module_options, mnee_ptx_data, mnee_module, mnee_result);
     }
+    /* The photon modules with up to 168 registers per thread, as Cycles' CUDA kernels have
+     * (GPU_KERNEL_MAX_REGISTERS): OptiX's own choice is 128, at which the photon trace spills and
+     * runs a third slower (M4core T3, RTX 4070 Ti; 144 to 224 measured, 168 best).
+     * CYCLES_PHOTON_OPTIX_MAX_REGISTERS overrides it (a debug setting, 0 for OptiX's choice). */
+    OptixModuleCompileOptions photon_module_options = module_options;
+    photon_module_options.maxRegisterCount = 168;
+    if (const char *max_registers = getenv("CYCLES_PHOTON_OPTIX_MAX_REGISTERS")) {
+      photon_module_options.maxRegisterCount = std::max(atoi(max_registers), 0);
+      LOG_INFO << "OptiX: photon modules with at most " << photon_module_options.maxRegisterCount
+               << " registers (CYCLES_PHOTON_OPTIX_MAX_REGISTERS)";
+    }
     if (use_photon_module) {
-      create_optix_module(pool, module_options, photon_ptx_data, photon_module, photon_result);
+      create_optix_module(
+          pool, photon_module_options, photon_ptx_data, photon_module, photon_result);
     }
     if (use_photon_lean_module) {
-      create_optix_module(
-          pool, module_options, photon_lean_ptx_data, photon_lean_module, photon_lean_result);
+      create_optix_module(pool,
+                          photon_module_options,
+                          photon_lean_ptx_data,
+                          photon_lean_module,
+                          photon_lean_result);
     }
     if (use_shader_raytrace) {
       create_optix_module(pool,
