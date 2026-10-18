@@ -131,7 +131,7 @@ enum PhotonReceiverBounce {
 ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
                                                    const ccl_global KernelPhotonMap *map,
                                                    const ccl_private PhotonGatherBounces *camera,
-                                                   const ccl_global KernelPhoton &photon,
+                                                   const ccl_private PhotonRecordMeta &photon,
                                                    const PhotonReceiverBounce receiver)
 {
   const uint flags = photon.light_flags >> PHOTON_LIGHT_BITS;
@@ -141,18 +141,17 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
   {
     return false;
   }
-  const int bounce = camera->bounce + 1 + int(photon.diffuse_bounce) + int(photon.glossy_bounce) +
-                     int(photon.transmission_bounce) + int(photon.volume_bounce);
+  const int bounce = camera->bounce + 1 + photon.diffuse_bounce + photon.glossy_bounce +
+                     photon.transmission_bounce + photon.volume_bounce;
   if (!photon_path_bounces_allow(
           kg,
           bounce,
-          camera->diffuse + int(photon.diffuse_bounce) + (receiver == PHOTON_RECEIVER_REFLECT),
-          camera->glossy + int(photon.glossy_bounce),
-          camera->transmission + int(photon.transmission_bounce) +
+          camera->diffuse + photon.diffuse_bounce + (receiver == PHOTON_RECEIVER_REFLECT),
+          camera->glossy + photon.glossy_bounce,
+          camera->transmission + photon.transmission_bounce +
               (receiver == PHOTON_RECEIVER_TRANSMIT),
-          camera->volume + int(photon.volume_bounce) + (receiver == PHOTON_RECEIVER_VOLUME)) ||
-      !photon_path_transparent_allows(
-          kg, camera->transparent + int(photon.transparent_bounce), flags))
+          camera->volume + photon.volume_bounce + (receiver == PHOTON_RECEIVER_VOLUME)) ||
+      !photon_path_transparent_allows(kg, camera->transparent + photon.transparent_bounce, flags))
   {
     return false;
   }
@@ -242,6 +241,39 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
           passes->throughput, light, map->inv_kernel_area, passes->intensity));
 }
 
+/* The gather's sum over photons. A gather can add up thousands of photons, hundreds of thousands
+ * with many photons per pass, and a plain float sum of that many terms drifts: by 1e-4 to 2e-3 of
+ * the result at 15,000 to 150,000 photons per gather, by 3% at 1.5 million (measured against a
+ * double sum, checkpoint0/results/M4core/T1/q2_bias_v1.csv). On the GPU the sum is compensated
+ * (Kahan), which stays within 1e-9 of the double sum there. The CPU keeps its plain sum, so its
+ * renders are unchanged. */
+struct PhotonGatherSum {
+  Spectrum sum;
+#ifdef __KERNEL_GPU__
+  Spectrum compensation;
+#endif
+};
+
+ccl_device_inline void photon_gather_sum_init(ccl_private PhotonGatherSum *s)
+{
+  s->sum = zero_spectrum();
+#ifdef __KERNEL_GPU__
+  s->compensation = zero_spectrum();
+#endif
+}
+
+ccl_device_inline void photon_gather_sum_add(ccl_private PhotonGatherSum *s, const Spectrum x)
+{
+#ifdef __KERNEL_GPU__
+  const Spectrum y = x - s->compensation;
+  const Spectrum t = s->sum + y;
+  s->compensation = (t - s->sum) - y;
+  s->sum = t;
+#else
+  s->sum += x;
+#endif
+}
+
 /* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. With
  * use_passes, also the light passes' split and the light groups (PhotonGatherPasses). */
 template<bool use_passes>
@@ -251,7 +283,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   const ccl_private PhotonGatherBounces *camera,
                                   ccl_private PhotonGatherPasses *passes)
 {
-  Spectrum L = zero_spectrum();
+  PhotonGatherSum L;
+  photon_gather_sum_init(&L);
   const float3 P = sd->P;
   const int3 lo = photon_grid_gather_corner(P, map->cell_size_inv);
 
@@ -289,8 +322,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     const uint begin = map->cell_start[slots[s]];
     const uint end = map->cell_start[slots[s] + 1];
     for (uint k = begin; k < end; k++) {
-      const ccl_global KernelPhoton &photon = map->photons[k];
-      const float3 d = float3(photon.P) - P;
+      PHOTON_MAP_SURFACE_RECORD(photon, map, k);
+      const float3 d = photon_record_P(photon) - P;
       const float dist_sq = dot(d, d);
       if (dist_sq > map->radius_sq) {
         continue;
@@ -298,7 +331,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       /* Same surface. Photons that arrived from either side are kept: the receiver's BSDF decides
        * what reaches the camera side, so a translucent closure picks up light arriving from
        * behind, while a diffuse one evaluates to zero for it. */
-      const float3 photon_N = float3(photon.N);
+      const float3 photon_N = photon_record_N(photon);
       const float cos_n = dot(photon_N, sd->Ng);
       if (fabsf(cos_n) < 0.9f) {
         continue;
@@ -310,7 +343,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
         continue;
       }
 
-      const float3 wo = float3(photon.wi);
+      const float3 wo = photon_record_wi(photon);
       const float cos_NgO = dot(sd->Ng, wo);
       const float cos_g = fabsf(cos_NgO);
       if (cos_g <= 1e-4f) {
@@ -323,7 +356,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       if (!photon_gather_bounces_allow(kg,
                                        map,
                                        camera,
-                                       photon,
+                                       photon_record_meta(photon),
                                        receiver_transmits ? PHOTON_RECEIVER_TRANSMIT :
                                                             PHOTON_RECEIVER_REFLECT))
       {
@@ -367,11 +400,11 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
 
       /* The photon density is flux per unit of geometric area, while Cycles' BSDF evaluation
        * includes the cosine to the shading normal: divide by the geometric cosine. */
-      L += eval_all * (pdf_diffuse / (pdf_all * cos_g)) * rgb_to_spectrum(float3(photon.power));
+      const Spectrum power = rgb_to_spectrum(photon_record_power(photon));
+      photon_gather_sum_add(&L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
 
       if (use_passes) {
         const float weight = pdf_diffuse / (pdf_all * cos_g);
-        const Spectrum power = rgb_to_spectrum(float3(photon.power));
         if (passes->split) {
           passes->diffuse += split_eval.diffuse * weight * power;
           passes->glossy += split_eval.glossy * weight * power;
@@ -384,7 +417,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
-  return L * map->inv_kernel_area;
+  return L.sum * map->inv_kernel_area;
 }
 
 /* Write gathered light to the light passes, always the Indirect ones (the camera path connects to
@@ -531,7 +564,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
                                                          ccl_global float *ccl_restrict
                                                              render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
   if (map == nullptr || map->num_photons == 0 || !photon_shader_has_diffuse(sd)) {
     return;
   }
@@ -653,7 +686,9 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
           if (t < ray->tmin || t > ray->tmax || len_squared(d - ray->D * t) > map->radius_sq) {
             continue;
           }
-          if (!photon_gather_bounces_allow(kg, map, camera, photon, PHOTON_RECEIVER_VOLUME)) {
+          if (!photon_gather_bounces_allow(
+                  kg, map, camera, photon_record_meta(photon), PHOTON_RECEIVER_VOLUME))
+          {
             continue;
           }
           /* The camera path's in-scattering toward the photon's previous vertex, with the phase
@@ -690,7 +725,7 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
                                                         ccl_global float *ccl_restrict
                                                             render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
   if (map == nullptr || map->num_volume_photons == 0) {
     return;
   }

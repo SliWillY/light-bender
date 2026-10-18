@@ -15,6 +15,7 @@
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/types.h"
+#include "util/types_normal.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -88,6 +89,175 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
   return uint8_t(min(max(count, 0), 255));
 }
 
+/* A stored photon on the GPU, 32 bytes: the KernelPhoton fields the gather reads, with the
+ * position and light_flags exact, the normal and direction octahedral (packed_normal, about 2e-5
+ * radians), the power with a shared exponent and the bounce counts saturated at 63
+ * (photon_record_encode()). */
+struct ccl_align(16) KernelPhotonGPU {
+  packed_float3 P;
+  uint N;
+  uint wi;
+  /* Three 7-bit magnitudes, each with a sign bit above it, and an 8-bit shared exponent on top
+   * (photon_power_encode()). */
+  uint power;
+  uint light_flags;
+  /* Diffuse, glossy, transmission, transparent and volume counts, 6 bits each from the bottom. */
+  uint bounces;
+};
+
+#define PHOTON_RECORD_BOUNCE_BITS 6
+#define PHOTON_RECORD_BOUNCE_MAX ((1 << PHOTON_RECORD_BOUNCE_BITS) - 1)
+
+/* Photon power in 32 bits: c = (-1)^s * m * 2^(e - 128 - 7) per channel, with m < 128 and e the
+ * stored exponent (0 for zero). Each channel is rounded stochastically with its own number in
+ * [0, 1) from u, so the decoded power equals the photon's in expectation, channel by channel,
+ * negative ones included (the RGB of one wavelength, with dispersion). The exponent spans float's
+ * range: no scale to choose per pass. Relative step of the largest channel 1/128 to 1/64. */
+ccl_device_inline uint photon_power_encode(const float3 c, const float3 u)
+{
+  const float m = fmaxf(fabsf(c.x), fmaxf(fabsf(c.y), fabsf(c.z)));
+  if (!(m > 0.0f)) {
+    return 0u;
+  }
+  int e;
+  frexpf(m, &e); /* m = f * 2^e, f in [0.5, 1): m * 2^(7 - e) in [64, 128). */
+  if (e < -126) {
+    return 0u; /* Below float's normal range: nothing a gather would see. */
+  }
+  e = min(e, 127);
+  float qx = floorf(ldexpf(fabsf(c.x), 7 - e) + u.x);
+  float qy = floorf(ldexpf(fabsf(c.y), 7 - e) + u.y);
+  float qz = floorf(ldexpf(fabsf(c.z), 7 - e) + u.z);
+  if (fmaxf(qx, fmaxf(qy, qz)) >= 128.0f) {
+    /* Rounded up to 2^e: one more exponent. The same numbers keep each channel unbiased. */
+    e++;
+    qx = floorf(ldexpf(fabsf(c.x), 7 - e) + u.x);
+    qy = floorf(ldexpf(fabsf(c.y), 7 - e) + u.y);
+    qz = floorf(ldexpf(fabsf(c.z), 7 - e) + u.z);
+  }
+  const uint sx = (c.x < 0.0f) ? 0x80u : 0u;
+  const uint sy = (c.y < 0.0f) ? 0x80u : 0u;
+  const uint sz = (c.z < 0.0f) ? 0x80u : 0u;
+  return (uint(min(qx, 127.0f)) | sx) | ((uint(min(qy, 127.0f)) | sy) << 8) |
+         ((uint(min(qz, 127.0f)) | sz) << 16) | (uint(e + 128) << 24);
+}
+
+ccl_device_inline float3 photon_power_decode(const uint v)
+{
+  const int e = int(v >> 24);
+  if (e == 0) {
+    return zero_float3();
+  }
+  const float s = ldexpf(1.0f, e - 128 - 7);
+  const float x = float(v & 0x7fu) * s;
+  const float y = float((v >> 8) & 0x7fu) * s;
+  const float z = float((v >> 16) & 0x7fu) * s;
+  return make_float3((v & 0x80u) ? -x : x, (v & 0x8000u) ? -y : y, (v & 0x800000u) ? -z : z);
+}
+
+/* The GPU record of `photon`. `rng` seeds the power's stochastic rounding: a different value per
+ * photon of the pass. */
+ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelPhoton &photon,
+                                                       const uint rng)
+{
+  KernelPhotonGPU record;
+  record.P = photon.P;
+  record.N = packed_normal(float3(photon.N)).value;
+  record.wi = packed_normal(float3(photon.wi)).value;
+  const uint h0 = hash_uint(rng);
+  const uint h1 = hash_uint(h0);
+  const uint h2 = hash_uint(h1);
+  const float inv = 1.0f / 16777216.0f;
+  record.power = photon_power_encode(
+      float3(photon.power),
+      make_float3(float(h0 >> 8) * inv, float(h1 >> 8) * inv, float(h2 >> 8) * inv));
+  record.light_flags = photon.light_flags;
+  const uint bits = PHOTON_RECORD_BOUNCE_BITS;
+  record.bounces = uint(min(int(photon.diffuse_bounce), PHOTON_RECORD_BOUNCE_MAX)) |
+                   (uint(min(int(photon.glossy_bounce), PHOTON_RECORD_BOUNCE_MAX)) << bits) |
+                   (uint(min(int(photon.transmission_bounce), PHOTON_RECORD_BOUNCE_MAX))
+                    << (2 * bits)) |
+                   (uint(min(int(photon.transparent_bounce), PHOTON_RECORD_BOUNCE_MAX))
+                    << (3 * bits)) |
+                   (uint(min(int(photon.volume_bounce), PHOTON_RECORD_BOUNCE_MAX)) << (4 * bits));
+  return record;
+}
+
+/* What the gather's bounce and visibility tests read of a photon (photon_gather_bounces_allow()):
+ * the bounce counts and light_flags, from either record. */
+struct PhotonRecordMeta {
+  int diffuse_bounce;
+  int glossy_bounce;
+  int transmission_bounce;
+  int transparent_bounce;
+  int volume_bounce;
+  uint light_flags;
+};
+
+ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPhoton &photon)
+{
+  PhotonRecordMeta meta;
+  meta.diffuse_bounce = int(photon.diffuse_bounce);
+  meta.glossy_bounce = int(photon.glossy_bounce);
+  meta.transmission_bounce = int(photon.transmission_bounce);
+  meta.transparent_bounce = int(photon.transparent_bounce);
+  meta.volume_bounce = int(photon.volume_bounce);
+  meta.light_flags = photon.light_flags;
+  return meta;
+}
+
+ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPhotonGPU &record)
+{
+  const uint bits = PHOTON_RECORD_BOUNCE_BITS;
+  const uint mask = PHOTON_RECORD_BOUNCE_MAX;
+  PhotonRecordMeta meta;
+  meta.diffuse_bounce = int(record.bounces & mask);
+  meta.glossy_bounce = int((record.bounces >> bits) & mask);
+  meta.transmission_bounce = int((record.bounces >> (2 * bits)) & mask);
+  meta.transparent_bounce = int((record.bounces >> (3 * bits)) & mask);
+  meta.volume_bounce = int((record.bounces >> (4 * bits)) & mask);
+  meta.light_flags = record.light_flags;
+  return meta;
+}
+
+/* The fields of either record as the gather reads them. */
+ccl_device_inline float3 photon_record_P(const ccl_global KernelPhoton &photon)
+{
+  return float3(photon.P);
+}
+ccl_device_inline float3 photon_record_N(const ccl_global KernelPhoton &photon)
+{
+  return float3(photon.N);
+}
+ccl_device_inline float3 photon_record_wi(const ccl_global KernelPhoton &photon)
+{
+  return float3(photon.wi);
+}
+ccl_device_inline float3 photon_record_power(const ccl_global KernelPhoton &photon)
+{
+  return float3(photon.power);
+}
+ccl_device_inline float3 photon_record_P(const ccl_global KernelPhotonGPU &record)
+{
+  return float3(record.P);
+}
+ccl_device_inline float3 photon_record_N(const ccl_global KernelPhotonGPU &record)
+{
+  packed_normal n;
+  n.value = record.N;
+  return n.decode();
+}
+ccl_device_inline float3 photon_record_wi(const ccl_global KernelPhotonGPU &record)
+{
+  packed_normal n;
+  n.value = record.wi;
+  return n.decode();
+}
+ccl_device_inline float3 photon_record_power(const ccl_global KernelPhotonGPU &record)
+{
+  return photon_power_decode(record.power);
+}
+
 /* Most photons one photon path stores. A path that has more light to store ends there
  * (integrator_photon_trace()), so that light is missing; the render logs how many paths did. */
 #define PHOTON_MAX_STORED_PER_PATH 64
@@ -126,6 +296,62 @@ struct KernelPhotonMap {
   packed_float3 volume_bounds_min = make_float3(0.0f, 0.0f, 0.0f);
   packed_float3 volume_bounds_max = make_float3(0.0f, 0.0f, 0.0f);
   float radius = 0.0f;
+  /* On the GPU: the surface photons as compact records, sorted by slot as `photons` would be
+   * (which stays null there). */
+  const KernelPhotonGPU *gpu_photons = nullptr;
+};
+
+/* Declares `name` as surface photon k of the map, as the gather reads it: a reference to the CPU's
+ * record, or a copy of the GPU's compact one (two 16-byte loads). */
+#ifdef __KERNEL_GPU__
+#  define PHOTON_MAP_SURFACE_RECORD(name, map, k) \
+    const KernelPhotonGPU name = (map)->gpu_photons[(k)]
+#else
+#  define PHOTON_MAP_SURFACE_RECORD(name, map, k) \
+    const ccl_global KernelPhoton &name = (map)->photons[(k)]
+#endif
+
+/* The pass's photon map: the CPU's kernel globals, on OptiX a launch parameter
+ * (kernel/device/optix/kernel_photon.cu). */
+#ifdef __KERNEL_OPTIX__
+#  define photon_kernel_map(kg) ((const ccl_global KernelPhotonMap *)kernel_params.photon_map)
+#else
+#  define photon_kernel_map(kg) ((kg)->photon_map)
+#endif
+
+/* Photons one path keeps in its own slots of a GPU batch (KernelPhotonBatch); the others go to the
+ * batch's overflow area. */
+#define PHOTON_GPU_SLOTS_PER_PATH 4
+/* Key of the overflow photon k of batch path i: i * PHOTON_GPU_OVERFLOW_KEY_STRIDE + k. */
+#define PHOTON_GPU_OVERFLOW_KEY_STRIDE 256
+
+enum PhotonGPUCounter {
+  /* Overflow photons the batch stored, those beyond the overflow capacity included. */
+  PHOTON_GPU_COUNTER_OVERFLOW = 0,
+  /* Paths that ended with light left to store at the per-path limit. */
+  PHOTON_GPU_COUNTER_CAPPED = 1,
+  /* Shader evaluations that missed the image cache. */
+  PHOTON_GPU_COUNTER_CACHE_MISS = 2,
+  /* The most photons one path of the batch stored, and the paths that stored more than their
+   * slots hold (kernel_gpu_photon_batch_overflow_counts). */
+  PHOTON_GPU_COUNTER_PATH_MAX = 3,
+  PHOTON_GPU_COUNTER_PATHS_OVER = 4,
+  PHOTON_GPU_COUNTER_NUM = 8,
+};
+
+/* Where the photon paths of one GPU batch store (photon_gpu_store()). Batch path i (photon path
+ * path_offset + i) puts its photon k in slots[i * PHOTON_GPU_SLOTS_PER_PATH + k] while k is below
+ * PHOTON_GPU_SLOTS_PER_PATH, and the others in the overflow area with their keys; counts[i] is how
+ * many it stored. The host then writes them out in path order
+ * (integrator/photon_caustics_gpu.cpp), so the photon map doesn't depend on thread timing. */
+struct KernelPhotonBatch {
+  KernelPhotonGPU *slots = nullptr;
+  uint *counts = nullptr;
+  KernelPhotonGPU *overflow = nullptr;
+  uint *overflow_keys = nullptr;
+  uint *counters = nullptr;
+  uint overflow_capacity = 0;
+  uint path_offset = 0;
 };
 
 /* KernelShader::photon_flags. */

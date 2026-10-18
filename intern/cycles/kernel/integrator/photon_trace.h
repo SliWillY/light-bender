@@ -482,6 +482,99 @@ CCL_NAMESPACE_BEGIN
 /* Upper bound on surface interactions along one photon path, transparent ones included. */
 #define PHOTON_MAX_PATH_STEPS 1024
 
+#ifdef __KERNEL_OPTIX__
+/* The photon trace on OptiX (kernel/device/optix/kernel_photon.cu): one ray generation thread per
+ * photon path, which stores its photons into the batch's slots (KernelPhotonBatch). */
+ccl_device_inline ccl_global KernelPhotonBatch *photon_gpu_batch()
+{
+  return (ccl_global KernelPhotonBatch *)kernel_params.photon_batch;
+}
+
+/* An image texture lookup of the photon trace missed the image cache: the host loads the tiles
+ * and traces the pass again (PhotonCausticsGPU::trace()). */
+ccl_device_inline void photon_gpu_cache_miss()
+{
+  atomic_fetch_and_add_uint32(&photon_gpu_batch()->counters[PHOTON_GPU_COUNTER_CACHE_MISS], 1);
+}
+
+/* Shader evaluations of the photon trace are calls of their own on the GPU, one copy each:
+ * kernel_photon.cu doesn't force inlining, and each inlined copy of the shader interpreter would
+ * make the module much larger (with OptiX's default of inlining everything, its compile took over
+ * 20 GB of memory). They also count image cache misses. */
+template<uint64_t node_feature_mask, typename ConstIntegratorGenericState>
+ccl_device_noinline void photon_surface_shader_eval(KernelGlobals kg,
+                                                    ConstIntegratorGenericState state,
+                                                    ccl_private ShaderData *ccl_restrict sd,
+                                                    ccl_global float *ccl_restrict buffer,
+                                                    const PathRayVisibility path_visibility,
+                                                    const uint32_t path_flag)
+{
+  surface_shader_eval<node_feature_mask>(kg, state, sd, buffer, path_visibility, path_flag);
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    photon_gpu_cache_miss();
+  }
+}
+
+#  ifdef __VOLUME__
+template<const bool shadow, typename ConstIntegratorGenericState>
+ccl_device_noinline void photon_volume_shader_eval(KernelGlobals kg,
+                                                   ConstIntegratorGenericState state,
+                                                   ccl_private ShaderData *ccl_restrict sd,
+                                                   const PathRayVisibility path_visibility,
+                                                   const uint32_t path_flag)
+{
+  volume_shader_eval<shadow>(kg, state, sd, path_visibility, path_flag);
+  if (sd->runtime_flag & SR_CACHE_MISS) {
+    photon_gpu_cache_miss();
+  }
+}
+#  endif
+
+ccl_device_noinline ShaderEvalResult
+photon_light_sample_shader_eval_forward(KernelGlobals kg,
+                                        IntegratorState state,
+                                        const int light_id,
+                                        const float3 ray_P,
+                                        const float3 ray_D,
+                                        const float t,
+                                        const float time,
+                                        ccl_private Spectrum &r_eval)
+{
+  const ShaderEvalResult result = light_sample_shader_eval_forward(
+      kg, state, light_id, ray_P, ray_D, t, time, r_eval);
+  if (result == SHADER_EVAL_CACHE_MISS) {
+    photon_gpu_cache_miss();
+  }
+  return result;
+}
+
+/* Store photon k of photon path `photon_index`, which runs in batch state `state`
+ * (KernelPhotonBatch). The power's stochastic rounding is seeded by the pass, the path and k. */
+ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit,
+                                        const uint photon_index,
+                                        IntegratorState state,
+                                        const int k,
+                                        const ccl_private KernelPhoton &photon)
+{
+  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  const KernelPhotonGPU record = photon_record_encode(
+      photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u));
+  if (k < PHOTON_GPU_SLOTS_PER_PATH) {
+    batch->slots[uint(state) * PHOTON_GPU_SLOTS_PER_PATH + uint(k)] = record;
+    return;
+  }
+  const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_OVERFLOW], 1);
+  if (o < batch->overflow_capacity) {
+    batch->overflow[o] = record;
+    batch->overflow_keys[o] = uint(state) * PHOTON_GPU_OVERFLOW_KEY_STRIDE + uint(k);
+  }
+}
+#else
+#  define photon_surface_shader_eval surface_shader_eval
+#  define photon_volume_shader_eval volume_shader_eval
+#  define photon_light_sample_shader_eval_forward light_sample_shader_eval_forward
+#endif
+
 /* Share of a mesh emitter's photons that pick their triangle uniformly instead of by the
  * emitter's CDF (photon_emit_mesh_light()). */
 #define PHOTON_MESH_TRIANGLE_UNIFORM 0.1f
@@ -704,7 +797,7 @@ ccl_device_inline bool photon_emit_shader_eval(KernelGlobals kg,
     *emission = one_spectrum();
     return true;
   }
-  return light_sample_shader_eval_forward(
+  return photon_light_sample_shader_eval_forward(
              kg, state, light->id, P + D, -D, 1.0f, time, *emission) == SHADER_EVAL_OK;
 }
 
@@ -1127,9 +1220,9 @@ ccl_device Spectrum photon_mesh_light_shader_eval(KernelGlobals kg,
   ShaderDataCausticsStorage emission_sd_storage;
   ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
   photon_mesh_light_setup(kg, light, P, t, emission_sd);
-  surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+  photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
       kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
-  /* SR_CACHE_MISS never happens on CPU. On GPU the photon must be retried (M4). */
+  /* SR_CACHE_MISS never happens on CPU; on the GPU it is counted (photon_gpu_cache_miss()). */
   return surface_shader_emission(emission_sd);
 }
 
@@ -1582,9 +1675,9 @@ ccl_device bool photon_emit_world(KernelGlobals kg,
     ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
     /* No ray differential: below the importance map's clamp (background_light_clamp_dD()). */
     shader_setup_from_background(kg, emission_sd, P, sky_D, 0.0f, time);
-    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
+    photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
         kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
-    /* SR_CACHE_MISS never happens on CPU. On GPU the photon must be retried (M4). */
+    /* SR_CACHE_MISS never happens on CPU; on the GPU it is counted (photon_gpu_cache_miss()). */
     emission = surface_shader_background(emission_sd);
   }
 
@@ -1664,7 +1757,7 @@ ccl_device_inline void photon_shade(KernelGlobals kg,
     sd->rand_wavelength = rand_wavelength;
   }
 #endif
-  surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
+  photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
       kg, state, sd, nullptr, visibility, PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR);
   photon_bssrdf_to_diffuse(sd);
 #ifndef __SPECTRAL__
@@ -2160,9 +2253,8 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
       *eval = photon_mesh_light_shader_eval(kg, state, light, P, *t);
       return !is_zero(*eval);
     }
-    if (light_sample_shader_eval_forward(
-            kg, state, light->id, P, -light->D, *t, light->time, *eval) !=
-        SHADER_EVAL_OK)
+    if (photon_light_sample_shader_eval_forward(
+            kg, state, light->id, P, -light->D, *t, light->time, *eval) != SHADER_EVAL_OK)
     {
       /* SHADER_EVAL_CACHE_MISS, which never happens on CPU. On GPU the photon must be retried
        * after the cache is filled, never dropped: dropping it loses caustic light (M4). */
@@ -2189,7 +2281,7 @@ ccl_device bool photon_light_connect(KernelGlobals kg,
     return false;
   }
   Spectrum emission;
-  if (light_sample_shader_eval_forward(
+  if (photon_light_sample_shader_eval_forward(
           kg, state, light->id, P, -light->D, t_light, camera_ray.time, emission) !=
       SHADER_EVAL_OK)
   {
@@ -2443,10 +2535,15 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
 
 #ifdef __VOLUME__
 /* The photon's volume stack is the shadow path's of the scratch state (on the CPU its own
- * member), so that stock's shadow transmittance reads and updates it as a shadow ray's. */
+ * member, on the GPU the shadow state of the same index), so that stock's shadow transmittance
+ * reads and updates it as a shadow ray's. */
 ccl_device_inline IntegratorShadowState photon_volume_state(IntegratorState state)
 {
+#  ifdef __KERNEL_GPU__
+  return state;
+#  else
   return &state->shadow;
+#  endif
 }
 
 /* The photon's volume stack at its start point P, as a camera path's starts at the camera
@@ -2692,7 +2789,8 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
 
     /* The coefficients at the collision, as volume_shader_sample() takes them. */
     sd.P = segment.P + segment.D * t;
-    volume_shader_eval<true>(kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+    photon_volume_shader_eval<true>(
+        kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
     VolumeShaderCoefficients coeff ccl_optional_struct_init;
     coeff.sigma_t = (sd.runtime_flag & SR_EXTINCTION) ? sd.closure_transparent_extinction :
                                                         zero_spectrum();
@@ -2871,7 +2969,8 @@ photon_volume_sample(KernelGlobals kg,
   shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
   sd.lcg_state = lcg_state_init(
       INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel), uint(step), emit->pass, 0x15b4f88d);
-  volume_shader_eval<true>(kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+  photon_volume_shader_eval<true>(
+      kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
   Spectrum sigma_s = zero_spectrum();
   if (sd.runtime_flag & SR_SCATTER) {
     for (int i = 0; i < sd.num_closure; i++) {
@@ -2960,7 +3059,7 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     const ccl_private RNGState *rng_state,
     ccl_global float *ccl_restrict render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = kg->photon_map;
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
   if (map == nullptr || map->num_volume_photons == 0) {
     return;
   }
@@ -3121,7 +3220,9 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
             {
               continue;
             }
-            if (!photon_gather_bounces_allow(kg, map, &camera, photon, PHOTON_RECEIVER_VOLUME)) {
+            if (!photon_gather_bounces_allow(
+                    kg, map, &camera, photon_record_meta(photon), PHOTON_RECEIVER_VOLUME))
+            {
               continue;
             }
             Spectrum T_photon = T_lo;
@@ -3335,8 +3436,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     if (light.is_mesh) {
       const int shader = kernel_data_fetch(tri_shader, light.prim) & SHADER_MASK;
       if (kernel_data_fetch(shaders, shader).flags & SD_HAS_VOLUME) {
-        photon_volume_stack_set_emitter(
-            kg, volume_state, light.object, shader, light.leaves_back);
+        photon_volume_stack_set_emitter(kg, volume_state, light.object, shader, light.leaves_back);
       }
     }
     if (light.is_distant && kernel_data.background.volume_shader != SHADER_NONE) {
@@ -3474,7 +3574,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
             *r_capped = true;
             break;
           }
+#  ifdef __KERNEL_OPTIX__
+          KernelPhoton gpu_photon;
+          ccl_private KernelPhoton &photon = gpu_photon;
+          const int store_index = num_stored++;
+#  else
           ccl_private KernelPhoton &photon = photons[num_stored++];
+#  endif
           num_stored_volume++;
           photon.P = P;
           photon.N = zero_float3();
@@ -3488,6 +3594,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
+#  ifdef __KERNEL_OPTIX__
+          photon_gpu_store(emit, photon_index, state, store_index, photon);
+#  endif
         }
         if (is_zero(scatter.weight)) {
           break;
@@ -3615,13 +3724,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Shade from the photon's side, as a camera path arriving by a diffuse reflection would
      * without the cut: the diffuse visibility bit is left out, since it is what applies the cut
      * (the kernel's caustics switches are off with photons). */
-    surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(kg,
-                                                          state,
-                                                          &sd,
-                                                          nullptr,
-                                                          PATH_RAY_VISIBILITY_NONE,
-                                                          PATH_RAY_REFLECT |
-                                                              PATH_RAY_DIFFUSE_ANCESTOR);
+    photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(kg,
+                                                                 state,
+                                                                 &sd,
+                                                                 nullptr,
+                                                                 PATH_RAY_VISIBILITY_NONE,
+                                                                 PATH_RAY_REFLECT |
+                                                                     PATH_RAY_DIFFUSE_ANCESTOR);
     photon_bssrdf_to_diffuse(&sd);
 
 #ifdef __SPECTRAL__
@@ -3665,7 +3774,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           *r_capped = true;
           break;
         }
+#ifdef __KERNEL_OPTIX__
+        /* Built here, then written to the batch (photon_gpu_store()). */
+        KernelPhoton gpu_photon;
+        ccl_private KernelPhoton &photon = gpu_photon;
+        const int store_index = num_stored++;
+#else
         ccl_private KernelPhoton &photon = photons[num_stored++];
+#endif
         photon.P = sd.P;
         photon.N = sd.Ng;
         photon.wi = sd.wi;
@@ -3680,6 +3796,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
         photon.light_flags = (uint(light.is_mesh ? light.object : light.id) & PHOTON_LIGHT_MASK) |
                              ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
+#ifdef __KERNEL_OPTIX__
+        photon_gpu_store(emit, photon_index, state, store_index, photon);
+#endif
       }
     }
 
@@ -4041,8 +4160,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput_uncut *= weight;
     }
     else {
-      throughput_uncut = weight * (throughput_kept * (1.0f - glossy_share) +
-                                   uncut_before * glossy_share);
+      throughput_uncut = weight *
+                         (throughput_kept * (1.0f - glossy_share) + uncut_before * glossy_share);
     }
     throughput *= weight;
     if (glossy_share_kept > 0.0f) {
