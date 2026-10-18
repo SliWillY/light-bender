@@ -28,10 +28,11 @@ class DeviceQueue;
  * use_maps()), as many as it holds, so the camera samples of the call run together as in a render
  * without photons. The estimator is the same as with one pass per call.
  *
- * Memory: the batch's path slots, the pass's photon arrays and the map memory are allocated by
- * reserve() before the integrator states, which then take what is left (decision D50). A pass
- * that stores more photons than the arrays hold grows them if the device has the memory, and is
- * traced again; otherwise it keeps the photons of its first paths, scaled to the whole pass
+ * Memory: the batch's output, the pass's photon arrays and the map memory are allocated by
+ * reserve() before the integrator states, which then take what is left (decision D50); all are
+ * sized by the photons stored, not by the paths. A batch or pass that stores more photons than its
+ * arrays hold grows them if the device has the memory, and is traced again; otherwise a batch
+ * traces fewer paths, and a pass keeps the photons of its first paths, scaled to the whole pass
  * (PhotonPassGPUStats). The map memory holds at least one pass's map: with less room for more,
  * every call renders one sample (logged).
  */
@@ -79,15 +80,18 @@ class PhotonCausticsGPU {
   size_t memory_size();
 
  private:
-  /* The photons of one batch of paths, appended to the pass array at out_base (in path order).
-   * Returns the photons the batch stored (also those that didn't fit). */
+  /* The photons of one batch of paths, sorted into path order and appended to the pass array at
+   * out_base, as many as it holds. r_num_stored: the photons the batch stored (also those that
+   * didn't fit); r_output_full: the batch's output was too small and can't grow, nothing done. */
   bool trace_batch(uint path_offset,
                    int num_paths,
                    size_t out_base,
-                   bool drop_overflow,
                    PhotonPassGPUStats &stats,
                    size_t &r_num_stored,
-                   bool &r_overflow_full);
+                   bool &r_output_full);
+  /* After trace_batch(): the batch path of the batch's photon `room` in path order, so the number
+   * of its first paths whose photons all fit in `room`, with their photons in r_num_kept. */
+  int batch_paths_fitting(size_t room, size_t &r_num_kept);
   /* The grid over the pass's num_photons photons into the map memory at map_photons_used_ and
    * map_cells_used_, with `table_size` slots. */
   void build_grid(size_t num_photons, size_t table_size);
@@ -107,11 +111,10 @@ class PhotonCausticsGPU {
                   int bits);
 
   bool alloc_pass_arrays(size_t capacity);
-  bool alloc_batch(int num_paths);
-  bool alloc_overflow(size_t capacity);
+  bool alloc_batch_output(size_t capacity);
   size_t pass_bytes_per_photon() const;
   bool device_has_memory(size_t bytes);
-  static size_t batch_bytes_per_path();
+  static size_t batch_bytes_per_photon();
   void dump_pass(const KernelPhotonEmit &emit, size_t num_photons);
 
   Device *device_;
@@ -127,26 +130,18 @@ class PhotonCausticsGPU {
   device_vector<int> mesh_prims_;
   device_vector<float> mesh_cdf_;
 
-  /* One batch of photon paths (KernelPhotonBatch): path slots, counts and their scans, the
-   * overflow area, its keys and its sort. */
+  /* One batch of photon paths (KernelPhotonBatch): its photons in the order they were stored,
+   * their keys, and the sort into path order. */
   device_vector<KernelPhotonBatch> batch_;
   device_vector<uint> counters_;
-  device_only_memory<KernelPhotonGPU> slots_;
-  device_only_memory<uint> counts_;
-  device_vector<uint> offsets_;
-  device_only_memory<uint> overflow_counts_;
-  device_only_memory<uint> overflow_offsets_;
-  device_only_memory<KernelPhotonGPU> overflow_;
-  device_only_memory<uint> overflow_keys_;
-  device_only_memory<uint> overflow_keys_b_;
-  device_only_memory<uint> overflow_order_;
-  device_only_memory<uint> overflow_order_b_;
-  int batch_paths_ = 0;
-  /* Most paths per batch, from the free memory (reserve()). */
-  int max_batch_paths_ = 0;
+  device_only_memory<KernelPhotonGPU> batch_photons_;
+  device_vector<uint> batch_keys_;
+  device_only_memory<uint> batch_keys_b_;
+  device_only_memory<uint> batch_order_;
+  device_only_memory<uint> batch_order_b_;
+  size_t batch_capacity_ = 0;
   /* Debug budget for the photon memory (CYCLES_PHOTON_GPU_MEMORY, MB), 0 for none. */
   size_t memory_budget_ = 0;
-  size_t overflow_capacity_ = 0;
 
   /* The pass's photons in path order, and the grid sort's keys and values. */
   device_only_memory<KernelPhotonGPU> pass_photons_;

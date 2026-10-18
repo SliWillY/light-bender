@@ -562,14 +562,10 @@ ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit
   ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
   const KernelPhotonGPU record = photon_record_encode(
       photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u));
-  if (k < PHOTON_GPU_SLOTS_PER_PATH) {
-    batch->slots[uint(state) * PHOTON_GPU_SLOTS_PER_PATH + uint(k)] = record;
-    return;
-  }
-  const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_OVERFLOW], 1);
-  if (o < batch->overflow_capacity) {
-    batch->overflow[o] = record;
-    batch->overflow_keys[o] = uint(state) * PHOTON_GPU_OVERFLOW_KEY_STRIDE + uint(k);
+  const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_STORED], 1);
+  if (o < batch->capacity) {
+    batch->photons[o] = record;
+    batch->keys[o] = uint(state) * PHOTON_GPU_KEY_STRIDE + uint(k);
   }
 }
 #else

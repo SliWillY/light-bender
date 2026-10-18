@@ -352,38 +352,37 @@ ccl_device_inline const ccl_global KernelPhotonMap *photon_gpu_map(
 #  define photon_kernel_map(kg, state) ((kg)->photon_map)
 #endif
 
-/* Photons one path keeps in its own slots of a GPU batch (KernelPhotonBatch); the others go to the
- * batch's overflow area. */
-#define PHOTON_GPU_SLOTS_PER_PATH 4
-/* Key of the overflow photon k of batch path i: i * PHOTON_GPU_OVERFLOW_KEY_STRIDE + k. */
-#define PHOTON_GPU_OVERFLOW_KEY_STRIDE 256
+/* Key of photon k of batch path i in a GPU batch's output: i * PHOTON_GPU_KEY_STRIDE + k. A path
+ * stores at most PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH photons, and a
+ * batch has at most PHOTON_GPU_MAX_BATCH_KEY_PATHS paths, so keys fit 32 bits. */
+#define PHOTON_GPU_KEY_STRIDE 128
+#define PHOTON_GPU_MAX_BATCH_KEY_PATHS (1 << 25)
+static_assert(PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH <=
+                  PHOTON_GPU_KEY_STRIDE,
+              "a path's photons need distinct keys");
 
 enum PhotonGPUCounter {
-  /* Overflow photons the batch stored, those beyond the overflow capacity included. */
-  PHOTON_GPU_COUNTER_OVERFLOW = 0,
+  /* Photons the batch stored, those beyond the output's capacity included. */
+  PHOTON_GPU_COUNTER_STORED = 0,
   /* Paths that ended with light left to store at the per-path limit. */
   PHOTON_GPU_COUNTER_CAPPED = 1,
   /* Shader evaluations that missed the image cache. */
   PHOTON_GPU_COUNTER_CACHE_MISS = 2,
-  /* The most photons one path of the batch stored, and the paths that stored more than their
-   * slots hold (kernel_gpu_photon_batch_overflow_counts). */
+  /* The most photons one path of the batch stored. */
   PHOTON_GPU_COUNTER_PATH_MAX = 3,
-  PHOTON_GPU_COUNTER_PATHS_OVER = 4,
   PHOTON_GPU_COUNTER_NUM = 8,
 };
 
-/* Where the photon paths of one GPU batch store (photon_gpu_store()). Batch path i (photon path
- * path_offset + i) puts its photon k in slots[i * PHOTON_GPU_SLOTS_PER_PATH + k] while k is below
- * PHOTON_GPU_SLOTS_PER_PATH, and the others in the overflow area with their keys; counts[i] is how
- * many it stored. The host then writes them out in path order
- * (integrator/photon_caustics_gpu.cpp), so the photon map doesn't depend on thread timing. */
+/* Where the photon paths of one GPU batch store (photon_gpu_store()): each photon goes to the next
+ * free entry of `photons`, with its key (PHOTON_GPU_KEY_STRIDE) in `keys`, in whatever order the
+ * threads run. The host then sorts them by key into path order
+ * (integrator/photon_caustics_gpu.cpp), so the photon map doesn't depend on thread timing. Batch
+ * path i is photon path path_offset + i. */
 struct KernelPhotonBatch {
-  KernelPhotonGPU *slots = nullptr;
-  uint *counts = nullptr;
-  KernelPhotonGPU *overflow = nullptr;
-  uint *overflow_keys = nullptr;
+  KernelPhotonGPU *photons = nullptr;
+  uint *keys = nullptr;
   uint *counters = nullptr;
-  uint overflow_capacity = 0;
+  uint capacity = 0;
   uint path_offset = 0;
 };
 

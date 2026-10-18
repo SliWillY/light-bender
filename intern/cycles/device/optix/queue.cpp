@@ -249,6 +249,16 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
                                   1,
                                   1));
 
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE && !photon_trace_logged_) {
+    /* The caustic photon pass: the per-thread stack OptiX set for the photon trace (the device
+     * keeps that much local memory for every thread it can run). */
+    size_t stack_size = 0;
+    cuda_device_assert(cuda_device_, cuCtxGetLimit(&stack_size, CU_LIMIT_STACK_SIZE));
+    LOG_INFO << "OptiX: photon trace launched with a stack of " << stack_size
+             << " bytes per thread";
+    photon_trace_logged_ = true;
+  }
+
   debug_enqueue_end();
 
   return !(optix_device->have_error());

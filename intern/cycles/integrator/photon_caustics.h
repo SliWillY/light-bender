@@ -90,11 +90,9 @@ struct PhotonPassGPUStats {
   int paths_kept = 0;
   /* Paths that ended with light left to store at the per-path limit (as on the CPU). */
   int num_capped = 0;
-  /* The most photons one path stored, and the paths that stored more than their batch slots hold
-   * (PHOTON_GPU_SLOTS_PER_PATH). */
+  /* The most photons one path stored. */
   uint path_max = 0;
-  size_t paths_over = 0;
-  /* Batches or passes traced again: image cache misses, a larger overflow area or photon memory.
+  /* Batches or passes traced again: image cache misses, a larger batch output or photon memory.
    */
   int num_retraced = 0;
   double trace_time = 0.0;

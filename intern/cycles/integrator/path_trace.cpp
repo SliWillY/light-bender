@@ -611,7 +611,6 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       num_capped += stats.num_capped;
       device_totals.num_dropped += stats.num_dropped;
       device_totals.path_max = max(device_totals.path_max, stats.path_max);
-      device_totals.paths_over += stats.paths_over;
       device_totals.num_retraced += stats.num_retraced;
       device_totals.trace_time += stats.trace_time;
       device_totals.build_time += stats.build_time;
@@ -710,8 +709,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     path_trace_work->photon_clear_device_map();
     LOG_INFO << "Caustic photons (GPU): " << device_totals.trace_time << " s tracing, "
              << device_totals.build_time << " s building grids, at most " << device_totals.path_max
-             << " photons per path, " << device_totals.paths_over << " paths past their "
-             << PHOTON_GPU_SLOTS_PER_PATH << " batch slots, " << device_totals.num_retraced
+             << " photons per path, " << device_totals.num_retraced
              << " batches or passes traced again, " << device_totals.num_dropped
              << " photons beyond the photon memory; " << num_calls
              << " render calls, maps per call: "

@@ -17,10 +17,13 @@
 
 CCL_NAMESPACE_BEGIN
 
-/* Most and fewest photon paths in one batch; in between the batch follows the device's free memory
- * (reserve()). Each path's slots take PHOTON_GPU_SLOTS_PER_PATH records. */
-#define PHOTON_GPU_MAX_BATCH_PATHS (1 << 20)
+/* Most and fewest photon paths in one batch. Batches are as large as the integrator states the
+ * trace uses as scratch, up to the most whose keys fit 32 bits; one with too little memory for its
+ * output halves, down to the fewest, whose output the batch memory always holds. */
+#define PHOTON_GPU_MAX_BATCH_PATHS (1 << 24)
 #define PHOTON_GPU_MIN_BATCH_PATHS 1024
+static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
+              "batch keys must fit 32 bits");
 /* Most photons one pass keeps. Counts, offsets and slot starts are unsigned 32-bit and kernel
  * sizes signed 32-bit; at about 90 bytes per photon at the grid build's peak even a 96 GB card
  * holds about 10^9, so this guards the types more than it limits. */
@@ -81,16 +84,11 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device, DeviceQueue *queue)
       mesh_cdf_(device, "photon_mesh_cdf", MEM_READ_ONLY),
       batch_(device, "photon_batch", MEM_READ_ONLY),
       counters_(device, "photon_counters", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
-      slots_(device, "photon_slots"),
-      counts_(device, "photon_counts"),
-      offsets_(device, "photon_offsets", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
-      overflow_counts_(device, "photon_overflow_counts"),
-      overflow_offsets_(device, "photon_overflow_offsets"),
-      overflow_(device, "photon_overflow"),
-      overflow_keys_(device, "photon_overflow_keys"),
-      overflow_keys_b_(device, "photon_overflow_keys_b"),
-      overflow_order_(device, "photon_overflow_order"),
-      overflow_order_b_(device, "photon_overflow_order_b"),
+      batch_photons_(device, "photon_batch_photons"),
+      batch_keys_(device, "photon_batch_keys", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
+      batch_keys_b_(device, "photon_batch_keys_b"),
+      batch_order_(device, "photon_batch_order"),
+      batch_order_b_(device, "photon_batch_order_b"),
       pass_photons_(device, "photon_pass"),
       keys_(device, "photon_keys"),
       keys_b_(device, "photon_keys_b"),
@@ -163,9 +161,9 @@ bool PhotonCausticsGPU::alloc_pass_arrays(const size_t capacity)
   keys_b_.alloc_to_device(capacity, false);
   values_.alloc_to_device(capacity, false);
   values_b_.alloc_to_device(capacity, false);
-  /* Histograms of the largest sort: the photons, or the overflow area of a batch. */
+  /* Histograms of the largest sort: the photons, or the output of a batch. */
   const size_t sort_tiles = size_t(
-      divide_up_int(max(capacity, overflow_capacity_), PHOTON_GPU_SORT_TILE));
+      divide_up_int(max(capacity, batch_capacity_), PHOTON_GPU_SORT_TILE));
   histogram_.alloc_to_device(PHOTON_GPU_SORT_RADIX * sort_tiles + 1, false);
   capacity_ = capacity;
   /* The map memory holds at least one map of a full pass; while it holds maps of the render call,
@@ -184,46 +182,34 @@ bool PhotonCausticsGPU::alloc_map_memory(const size_t num_photons, const size_t 
   return !device_->have_error();
 }
 
-bool PhotonCausticsGPU::alloc_overflow(const size_t capacity)
+bool PhotonCausticsGPU::alloc_batch_output(const size_t capacity)
 {
-  overflow_.alloc_to_device(capacity, false);
-  overflow_keys_.alloc_to_device(capacity, false);
-  overflow_keys_b_.alloc_to_device(capacity, false);
-  overflow_order_.alloc_to_device(capacity, false);
-  overflow_order_b_.alloc_to_device(capacity, false);
-  overflow_capacity_ = capacity;
+  batch_photons_.alloc_to_device(capacity, false);
+  if (batch_keys_.data_size < capacity) {
+    /* Host memory as well: the keys of a pass that fills the photon memory are read back
+     * (trace_pass()). */
+    batch_keys_.alloc(capacity);
+    queue_->zero_to_device(batch_keys_);
+  }
+  batch_keys_b_.alloc_to_device(capacity, false);
+  batch_order_.alloc_to_device(capacity, false);
+  batch_order_b_.alloc_to_device(capacity, false);
+  batch_capacity_ = capacity;
   const size_t sort_tiles = size_t(divide_up_int(max(capacity_, capacity), PHOTON_GPU_SORT_TILE));
   histogram_.alloc_to_device(PHOTON_GPU_SORT_RADIX * sort_tiles + 1, false);
   return !device_->have_error();
 }
 
-bool PhotonCausticsGPU::alloc_batch(const int num_paths)
+size_t PhotonCausticsGPU::batch_bytes_per_photon()
 {
-  /* One more count, so the scan's last entry is the batch's total. */
-  slots_.alloc_to_device(size_t(num_paths) * PHOTON_GPU_SLOTS_PER_PATH, false);
-  counts_.alloc_to_device(size_t(num_paths) + 1, false);
-  offsets_.alloc(size_t(num_paths) + 1);
-  queue_->zero_to_device(offsets_);
-  overflow_counts_.alloc_to_device(size_t(num_paths) + 1, false);
-  overflow_offsets_.alloc_to_device(size_t(num_paths) + 1, false);
-  batch_paths_ = num_paths;
-  if (overflow_capacity_ == 0) {
-    alloc_overflow(size_t(max(num_paths / 4, 1024)));
-  }
-  return !device_->have_error();
-}
-
-size_t PhotonCausticsGPU::batch_bytes_per_path()
-{
-  /* Slots, counts and offsets of both scans, and the overflow area at a quarter of the paths. */
-  return PHOTON_GPU_SLOTS_PER_PATH * sizeof(KernelPhotonGPU) + 4 * sizeof(uint) +
-         (sizeof(KernelPhotonGPU) + 4 * sizeof(uint)) / 4;
+  /* The record, its key and its place in the sort by key (both double buffered). */
+  return sizeof(KernelPhotonGPU) + 4 * sizeof(uint);
 }
 
 void PhotonCausticsGPU::reserve(const int num_paths)
 {
   /* The photon memory takes at most a quarter of the free memory (or the debug budget), so the
-   * integrator states keep room; the batch at most a thirty-second of that. */
+   * integrator states keep room. */
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
@@ -231,19 +217,17 @@ void PhotonCausticsGPU::reserve(const int num_paths)
   if (memory_budget_ != 0) {
     budget = std::min(budget, memory_budget_);
   }
-  max_batch_paths_ = int(std::clamp(budget / 32 / batch_bytes_per_path(),
-                                    size_t(PHOTON_GPU_MIN_BATCH_PATHS),
-                                    size_t(PHOTON_GPU_MAX_BATCH_PATHS)));
-  const int batch_paths = clamp(num_paths, 1, max_batch_paths_);
-  if (batch_paths > batch_paths_) {
-    alloc_batch(batch_paths);
-  }
   if (capacity_ != 0) {
     return;
   }
-  /* A first estimate of the stored photons: one per 16 paths (a glass sphere over a floor stores
-   * one per 20). Scenes that store more grow the arrays on their first pass, if the memory allows
-   * (trace_pass()). */
+  /* A first estimate of the stored photons, of a batch and of a pass: one per 16 paths (a glass
+   * sphere over a floor stores one per 20), and for a batch at least those of the smallest batch
+   * at the per-path limit. Scenes that store more grow the arrays on their first pass, if the
+   * memory allows (trace_batch(), trace_pass()). */
+  const size_t batch_paths = std::min(size_t(max(num_paths, 1)),
+                                      size_t(PHOTON_GPU_MAX_BATCH_PATHS));
+  alloc_batch_output(
+      std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
   const size_t batch_memory = memory_size();
   const size_t room = (budget > batch_memory) ? budget - batch_memory : 0;
   const size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), size_t(65536)),
@@ -260,23 +244,18 @@ void PhotonCausticsGPU::reserve(const int num_paths)
     alloc_map_memory(num_maps * capacity, num_maps * cells);
   }
   LOG_INFO << "Caustic photons (GPU): memory for " << capacity << " photons per pass, " << num_maps
-           << " maps of that size and " << batch_paths_ << " paths per batch reserved, "
+           << " maps of that size and " << batch_capacity_ << " photons per batch reserved, "
            << string_human_readable_size(memory_size());
 }
 
 size_t PhotonCausticsGPU::memory_size()
 {
   size_t size = 0;
-  device_memory *mems[] = {&slots_,
-                           &counts_,
-                           &offsets_,
-                           &overflow_counts_,
-                           &overflow_offsets_,
-                           &overflow_,
-                           &overflow_keys_,
-                           &overflow_keys_b_,
-                           &overflow_order_,
-                           &overflow_order_b_,
+  device_memory *mems[] = {&batch_photons_,
+                           &batch_keys_,
+                           &batch_keys_b_,
+                           &batch_order_,
+                           &batch_order_b_,
                            &pass_photons_,
                            &keys_,
                            &keys_b_,
@@ -378,28 +357,22 @@ bool PhotonCausticsGPU::sort_pairs(const device_ptr keys_a,
 bool PhotonCausticsGPU::trace_batch(const uint path_offset,
                                     const int num_paths,
                                     const size_t out_base,
-                                    const bool drop_overflow,
                                     PhotonPassGPUStats &stats,
                                     size_t &r_num_stored,
-                                    bool &r_overflow_full)
+                                    bool &r_output_full)
 {
   r_num_stored = 0;
-  r_overflow_full = false;
+  r_output_full = false;
   KernelPhotonBatch &batch = *batch_.data();
-  size_t num_overflow = 0;
+  uint num_batch = 0;
   for (int attempt = 0;; attempt++) {
-    batch.slots = (KernelPhotonGPU *)slots_.device_pointer;
-    batch.counts = (uint *)counts_.device_pointer;
-    batch.overflow = (KernelPhotonGPU *)overflow_.device_pointer;
-    batch.overflow_keys = (uint *)overflow_keys_.device_pointer;
+    batch.photons = (KernelPhotonGPU *)batch_photons_.device_pointer;
+    batch.keys = (uint *)batch_keys_.device_pointer;
     batch.counters = (uint *)counters_.device_pointer;
-    batch.overflow_capacity = uint(overflow_capacity_);
+    batch.capacity = uint(batch_capacity_);
     batch.path_offset = path_offset;
     batch_.copy_to_device();
     queue_->zero_to_device(counters_);
-    /* The entries past the batch stay zero, so the scans' last entries are the totals. */
-    queue_->zero_to_device(counts_);
-    queue_->zero_to_device(overflow_counts_);
 
     /* The first launch of the photon trace takes local memory for its stack, for every thread the
      * device can run (logged). */
@@ -421,10 +394,10 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     if (!first_trace_logged_) {
       size_t free_after = 0;
       queue_->memory_info(total, free_after);
-      LOG_INFO << "Caustic photons (GPU): the first photon trace took "
-               << string_human_readable_size(
-                      (free_before > free_after) ? free_before - free_after : 0)
-               << " of device memory (its stack)";
+      LOG_INFO
+          << "Caustic photons (GPU): the first photon trace took "
+          << string_human_readable_size((free_before > free_after) ? free_before - free_after : 0)
+          << " of device memory (its stack, and on Windows the scratch states it first touches)";
       first_trace_logged_ = true;
     }
     const uint *counters = counters_.data();
@@ -436,111 +409,77 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       stats.num_retraced++;
       continue;
     }
-    num_overflow = counters[PHOTON_GPU_COUNTER_OVERFLOW];
-    if (num_overflow > overflow_capacity_ && !drop_overflow) {
-      /* Paths stored more photons than their slots and the overflow area hold: grow it and trace
-       * the batch again, or if the memory doesn't allow, let the caller trace fewer paths per
-       * batch. */
-      const size_t capacity = num_overflow + num_overflow / 4;
-      const size_t bytes = (capacity - overflow_capacity_) *
-                           (sizeof(KernelPhotonGPU) + 4 * sizeof(uint));
-      if (!device_has_memory(bytes)) {
-        r_overflow_full = true;
+    num_batch = counters[PHOTON_GPU_COUNTER_STORED];
+    if (num_batch > batch_capacity_) {
+      /* The batch stored more photons than its output holds: grow it and trace the batch again,
+       * or if the memory doesn't allow, let the caller trace fewer paths per batch. The smallest
+       * batch always fits (reserve()). */
+      const size_t capacity = size_t(num_batch) + num_batch / 4;
+      if (!device_has_memory((capacity - batch_capacity_) * batch_bytes_per_photon())) {
+        r_output_full = true;
         return true;
       }
-      if (!alloc_overflow(capacity)) {
+      if (!alloc_batch_output(capacity)) {
         return false;
       }
-      LOG_DEBUG << "Caustic photons (GPU): overflow area grown to " << overflow_capacity_
+      LOG_DEBUG << "Caustic photons (GPU): batch output grown to " << batch_capacity_
                 << " photons";
       stats.num_retraced++;
       continue;
     }
     stats.num_capped += int(counters[PHOTON_GPU_COUNTER_CAPPED]);
-    if (drop_overflow && num_overflow > 0) {
-      /* Even the smallest batch's overflow didn't fit: its paths keep their slots' photons. */
-      stats.num_dropped += num_overflow;
-      num_overflow = 0;
-    }
+    stats.path_max = max(stats.path_max, counters[PHOTON_GPU_COUNTER_PATH_MAX]);
     break;
   }
+  r_num_stored = num_batch;
+  if (num_batch == 0) {
+    return !device_->have_error();
+  }
 
-  /* Counts past the slots and the batch statistics, the scans of both counts. */
-  device_ptr d_counts = counts_.device_pointer;
-  device_ptr d_offsets = offsets_.device_pointer;
-  device_ptr d_overflow_counts = overflow_counts_.device_pointer;
-  device_ptr d_overflow_offsets = overflow_offsets_.device_pointer;
-  device_ptr d_counters = counters_.device_pointer;
-  int num = num_paths;
-  int drop = drop_overflow ? 1 : 0;
+  /* Path order: the batch's photons sorted by their keys (batch path, then photon), all 32 bits so
+   * that the sorted keys end in batch_keys_ (four passes), then into the pass array at out_base,
+   * as many as it holds. */
+  device_ptr d_keys = batch_keys_.device_pointer;
+  device_ptr d_keys_b = batch_keys_b_.device_pointer;
+  device_ptr d_order = batch_order_.device_pointer;
+  device_ptr d_order_b = batch_order_b_.device_pointer;
+  int n = int(num_batch);
   {
-    const DeviceKernelArguments args(&d_counts, &d_overflow_counts, &d_counters, &num, &drop);
-    queue_->enqueue(DEVICE_KERNEL_PHOTON_BATCH_OVERFLOW_COUNTS, num_paths, args);
+    const DeviceKernelArguments args(&d_order, &n);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, args);
   }
-  scan(d_counts, d_offsets, num_paths + 1);
-
-  /* The overflow photons in path order: sorted by their keys (batch path, then photon). */
-  device_ptr d_overflow_order = overflow_order_.device_pointer;
-  if (num_overflow > 0) {
-    scan(d_overflow_counts, d_overflow_offsets, num_paths + 1);
-    device_ptr d_keys = overflow_keys_.device_pointer;
-    device_ptr d_keys_b = overflow_keys_b_.device_pointer;
-    device_ptr d_order_b = overflow_order_b_.device_pointer;
-    int n = int(num_overflow);
-    {
-      const DeviceKernelArguments args(&d_overflow_order, &n);
-      queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, args);
-    }
-    const int bits = photon_bits_for(size_t(num_paths) * PHOTON_GPU_OVERFLOW_KEY_STRIDE);
-    if (sort_pairs(d_keys, d_overflow_order, d_keys_b, d_order_b, n, bits)) {
-      d_overflow_order = d_order_b;
-    }
+  const bool in_b = sort_pairs(d_keys, d_order, d_keys_b, d_order_b, n, 32);
+  if (in_b) {
+    d_order = d_order_b;
   }
-
-  /* The batch's total, then its photons into the pass array. */
-  uint total = 0;
-  uint stats_counters[2] = {0, 0};
-  queue_->copy_from_device(counters_);
-  if (!queue_->synchronize()) {
-    return false;
-  }
-  offsets_.copy_from_device(size_t(num_paths), 1, 1);
-  total = offsets_.data()[num_paths];
-  stats_counters[0] = counters_.data()[PHOTON_GPU_COUNTER_PATH_MAX];
-  stats_counters[1] = counters_.data()[PHOTON_GPU_COUNTER_PATHS_OVER];
-  stats.path_max = max(stats.path_max, stats_counters[0]);
-  stats.paths_over += stats_counters[1];
-  r_num_stored = total;
-
-  device_ptr d_slots = slots_.device_pointer;
-  device_ptr d_overflow = overflow_.device_pointer;
-  device_ptr d_out = pass_photons_.device_pointer;
-  int base = int(out_base);
-  int capacity = int(capacity_);
-  {
-    const DeviceKernelArguments args(&d_slots,
-                                     &d_counts,
-                                     &d_offsets,
-                                     &d_overflow,
-                                     &d_overflow_order,
-                                     &d_overflow_offsets,
-                                     &d_out,
-                                     &base,
-                                     &capacity,
-                                     &num);
-    queue_->enqueue(DEVICE_KERNEL_PHOTON_BATCH_COMPACT, num_paths, args);
+  if (out_base < capacity_) {
+    device_ptr d_photons = batch_photons_.device_pointer;
+    device_ptr d_out = pass_photons_.device_pointer + out_base * sizeof(KernelPhotonGPU);
+    int num = int(min(size_t(num_batch), capacity_ - out_base));
+    const DeviceKernelArguments args(&d_photons, &d_order, &d_out, &num);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, num, args);
   }
   return !device_->have_error();
 }
 
-/* The path boundary at or below `room` photons in the batch just traced: the number of its first
- * paths whose photons all fit, from the offsets of trace_batch(). */
-static int photon_paths_fitting(const uint *offsets, const int num_paths, const size_t room)
+/* The batch path boundary at or below `room` photons of the batch just traced: the batch path of
+ * its photon `room` in path order, from the sorted keys around it (trace_batch()). Its paths
+ * before that one fit whole; returns their photons in r_num_kept. */
+int PhotonCausticsGPU::batch_paths_fitting(const size_t room, size_t &r_num_kept)
 {
-  /* offsets[i] is the photons of paths 0 .. i - 1. */
-  const uint *end = std::upper_bound(
-      offsets, offsets + num_paths + 1, uint(min(room, size_t(~0u))));
-  return int(end - offsets) - 1;
+  /* A path has at most PHOTON_GPU_KEY_STRIDE photons, so its first is within that of `room`. */
+  const size_t first = (room >= PHOTON_GPU_KEY_STRIDE) ? room - PHOTON_GPU_KEY_STRIDE : 0;
+  const size_t num = room - first + 1;
+  queue_->synchronize();
+  batch_keys_.copy_from_device(first, 1, num);
+  const uint *keys = batch_keys_.data();
+  const uint path = keys[room] / PHOTON_GPU_KEY_STRIDE;
+  size_t kept = room;
+  while (kept > first && keys[kept - 1] / PHOTON_GPU_KEY_STRIDE == path) {
+    kept--;
+  }
+  r_num_kept = kept;
+  return int(path);
 }
 
 bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
@@ -600,16 +539,11 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   device_->const_copy_to("photon_emit", &d_emit, sizeof(d_emit));
   device_->const_copy_to("photon_batch", &d_batch, sizeof(d_batch));
 
-  if (max_batch_paths_ == 0) {
+  if (capacity_ == 0) {
     reserve(num_paths);
   }
-  int batch_paths = min(min(num_paths, max_batch_paths), max_batch_paths_);
-  if (batch_paths > batch_paths_) {
-    if (!alloc_batch(batch_paths)) {
-      return false;
-    }
-  }
-  batch_paths = min(batch_paths, batch_paths_);
+  /* Batches as large as the scratch states allow: few launches, each with a short tail. */
+  int batch_paths = min(min(num_paths, max_batch_paths), PHOTON_GPU_MAX_BATCH_PATHS);
 
   const double trace_start = time_dt();
   size_t num_stored = 0;
@@ -622,19 +556,12 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     for (int offset = 0; offset < num_paths;) {
       const int work = min(num_paths - offset, batch_paths);
       size_t batch_stored = 0;
-      bool overflow_full = false;
-      if (!trace_batch(uint(offset),
-                       work,
-                       num_stored,
-                       batch_paths <= PHOTON_GPU_MIN_BATCH_PATHS,
-                       stats,
-                       batch_stored,
-                       overflow_full))
-      {
+      bool output_full = false;
+      if (!trace_batch(uint(offset), work, num_stored, stats, batch_stored, output_full)) {
         return false;
       }
-      if (overflow_full) {
-        /* The batch's overflow area can't grow: fewer paths per batch from here on. */
+      if (output_full) {
+        /* The batch's output can't grow: fewer paths per batch from here on. */
         batch_paths = max(batch_paths / 2, PHOTON_GPU_MIN_BATCH_PATHS);
         stats.num_retraced++;
         continue;
@@ -663,12 +590,12 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         break;
       }
       /* Keep the photons of the paths that fit, scaled to the whole pass below. */
-      if (!queue_->synchronize()) {
+      size_t batch_kept = 0;
+      const int fit = batch_paths_fitting(capacity_ - num_stored, batch_kept);
+      if (device_->have_error()) {
         return false;
       }
-      offsets_.copy_from_device(0, size_t(work) + 1, 1);
-      const int fit = photon_paths_fitting(offsets_.data(), work, capacity_ - num_stored);
-      const size_t kept = num_stored + offsets_.data()[fit];
+      const size_t kept = num_stored + batch_kept;
       stats.paths_kept = offset + fit;
       /* The rest of the pass isn't traced: its photons count as projected. */
       stats.num_dropped += size_t(std::max(projected - double(kept), 0.0));
