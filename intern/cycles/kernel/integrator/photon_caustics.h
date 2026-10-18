@@ -577,8 +577,8 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
     return;
   }
-  /* Volume Caustics: after a scatter in a homogeneous medium the path has gathered along that
-   * segment already (integrate_volume_photon_gather()). */
+  /* Volume Caustics: after a scatter in a volume the path has gathered along that segment
+   * already (integrate_volume_photon_gather() and its heterogeneous variant). */
   if (path_flag & PATH_RAY_VOLUME_CAUSTICS) {
     return;
   }

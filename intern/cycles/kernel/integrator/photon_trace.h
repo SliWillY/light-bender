@@ -337,8 +337,11 @@
  * volume scatters between two diffuse vertices (L S D V D ... E, gathered at the second D). Under
  * fog, caustics have the brightness of the unscattered light.
  *
- * Volume Caustics (decision D46, a setting, off by default). A scatter in a volume becomes a
- * vertex like a diffuse bounce, for photons and camera paths alike:
+ * Volume Caustics (decision D46, a setting, off by default) act only in a scene with a used volume
+ * shader that can scatter (shader_graph_volume_can_scatter(): Volume Scatter, Volume Coefficients
+ * and Principled Volume nodes, and any OSL script node, which can't be told before it runs); in
+ * other scenes photons and camera paths run as without the setting. A scatter in a volume then
+ * becomes a vertex like a diffuse bounce, for photons and camera paths alike:
  * - Photons scatter. On a segment whose volumes are all homogeneous (H) and scatter, a photon
  *   samples a distance and a direction as a camera path does (photon_volume_sample(), one 4D
  * random number per step). On a segment whose stack holds a heterogeneous volume (X: smoke,
@@ -347,8 +350,8 @@
  * tentative collision (photon_volume_sample_heterogeneous()). Either way it counts a volume bounce
  * and is stored there with full - kept as at a surface (a volume photon, with Casters: Selected
  * only after a caster and in volumes that receive), its flux taken without the scattering
- *   coefficient. Volumes that only absorb dim it: homogeneous ones by their transmittance, in a
- *   stack with an X by the walk's ratio tracking.
+ *   coefficient. Volumes that only absorb dim it by their transmittance, as without the setting:
+ *   heterogeneous absorption alone keeps M2's dimming.
  * - The cut. A camera ray that leaves a scatter in a volume is cut as a diffuse ray is: the
  * scatter sets PATH_RAY_VOLUME_CAUSTICS (integrate_volume_phase_scatter()), and closure setup
  * reads CAUSTICS_CUT_VISIBILITY(), which adds the Diffuse bit while the flag is set and the ray
@@ -384,7 +387,7 @@
  * - At a first scattering vertex in a volume photons take the light whole if any camera ray kind
  *   can carry it; with a light only partly visible from there (Cast Shadow off, a hidden blocker)
  *   camera paths get the share of one connection. With several volumes on the stack, light linking
- *   goes by the last one, as stock's does, and Receive by all of them (one with it off stores
+ *   goes by the last one, as stock's phase-sampled rays do, and Receive by all of them (one with it off stores
  *   nothing).
  * - The beam's kernel blurs it by r across, and volume photons within r of a camera segment on the
  *   other side of a surface along it are gathered (as the surface gather's edge leak); near the
@@ -2641,8 +2644,8 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
 
 /* What a photon's segment does in the volumes on its stack. */
 enum PhotonVolumeEvent {
-  /* Volume Caustics off, or homogeneous volumes that don't scatter: the segment only dims the
-   * photon (photon_volume_transmittance()). */
+  /* Volume Caustics off, or volumes that don't scatter: the segment only dims the photon
+   * (photon_volume_transmittance()). */
   PHOTON_VOLUME_DIM,
   /* The photon crosses the segment. */
   PHOTON_VOLUME_PASS,

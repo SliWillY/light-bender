@@ -150,7 +150,7 @@ class Integrator : public Node {
   bool shadow_catcher_needs_recalc_ = true;
   bool scene_has_shadow_catcher_ = false;
   /* Caustic photon pass: a used shader has a volume that can scatter (set by the shader manager).
-   * Volume Caustics only change photons in such a scene. */
+   * Volume Caustics act only in such a scene. */
   bool scene_has_volume_scatter_ = false;
   /* Caustic photon pass on the GPU, which has neither volumes nor OSL yet (M4core T1): a used
    * shader has a volume, and shading is OSL (set by the shader manager). */

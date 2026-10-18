@@ -705,7 +705,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
         "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. CPU only. Area, point, spot and sun lights, emissive mesh "
+        "and the photons supply it. CPU and OptiX (with OptiX not yet in scenes with a volume shader "
+        "or Open Shading Language, which render without photons). Area, point, spot and sun lights, emissive mesh "
         "surfaces and the world emit photons; emissive volumes, curves and point clouds don't yet, "
         "so they get no caustics while photons "
         "render (Shadow Caustics are off for all lights too). World photons don't start at "
@@ -728,7 +729,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
     photon_caustics_photons: IntProperty(
         name="Photons",
         description="Number of photon paths traced from the lights for every sample",
-        min=1, max=1 << 24,
+        min=1, max=1 << 30, soft_max=1 << 24,
         default=100000,
     )
 
@@ -774,12 +775,12 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     photon_caustics_volume: BoolProperty(
         name="Volume Caustics",
-        description="Photons also scatter in homogeneous volumes (fog, water) and are gathered along "
-        "camera rays, so light that glass or metal focuses and a volume then scatters toward the "
-        "camera (the beam after a lens, light shafts, caustics seen in fog) comes from photons, and "
+        description="Photons also scatter in volumes (fog, water, smoke) and are gathered along camera "
+        "rays, so light that glass or metal focuses and a volume then scatters toward the camera "
+        "(the beam after a lens, light shafts, caustics seen in fog) comes from photons, and "
         "caustics under fog get the light that the fog scatters toward the glass. Without it that "
-        "light is path traced or missing. Heterogeneous volumes (smoke, textures) only dim photons, "
-        "and with Volumes > Biased this setting has no effect",
+        "light is path traced or missing. It acts only in a scene with a volume that can scatter: "
+        "volumes that only absorb dim photons either way. With Volumes > Biased it has no effect",
         default=False,
     )
 

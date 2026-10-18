@@ -754,7 +754,7 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         col.prop(cscene, "blur_glossy")
         # While photons render, camera paths run with both switches off and photons supply that light.
-        photons_render = cscene.use_photon_caustics and use_cpu(context)
+        photons_render = cscene.use_photon_caustics and (use_cpu(context) or use_optix(context))
         col = layout.column(heading="Caustics", align=True)
         col.active = not photons_render
         col.prop(cscene, "caustics_reflective", text="Reflective")
@@ -775,8 +775,8 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         if not photons_render:
             col.label_multiline(
-                text="Photon caustics render on the CPU only. On GPU they are off and the Caustics pass "
-                "stays black",
+                text="Photon caustics render on the CPU and with OptiX. On other GPUs they are off and "
+                "the Caustics pass stays black",
                 icon='STATUS_INFO')
             return
         if cscene.photon_caustics_casters == 'SELECTED':
@@ -792,6 +792,11 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
                     "or no light has it, no emissive material has Emit Photons and the world is "
                     "black or has Cast Photon Caustics off: caustics may not render",
                     icon='STATUS_WARNING')
+        if use_optix(context):
+            col.label_multiline(
+                text="With OptiX, scenes with a volume shader or Open Shading Language render without "
+                "photons for now",
+                icon='STATUS_INFO')
         # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
         # lights. Area, point, spot and sun lights, emissive meshes and the world emit photons so far.
         col.label_multiline(
