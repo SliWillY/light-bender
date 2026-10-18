@@ -789,6 +789,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #ifdef __VOLUME__
   if (!(sd.shader_flag & SD_HAS_ONLY_VOLUME)) {
 #endif
+#ifdef __PHOTON_CAUSTICS__
+    /* Caustic photon pass: whether this vertex gathers (below, after direct light). */
+    bool photon_gather = false;
+#endif
 #ifdef __SUBSURFACE__
     /* Can skip shader evaluation for BSSRDF exit point without bump mapping. */
     if (!(path_flag & PATH_RAY_SUBSURFACE) || ((sd.shader_flag & SD_HAS_BSSRDF_BUMP)))
@@ -824,10 +828,8 @@ ccl_device int integrate_surface(KernelGlobals kg,
       /* Caustic photon pass: the exit point of subsurface scattering is the path's first diffuse
        * vertex if no diffuse bounce came before the entry point. Gather with its diffuse closure;
        * the ray sampled from it is a diffuse ray, so the cut applies from here on. */
-      if (kernel_data.integrator.use_photon_caustics && !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR))
-      {
-        integrate_surface_photon_gather(kg, state, &sd, render_buffer);
-      }
+      photon_gather = kernel_data.integrator.use_photon_caustics &&
+                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
 #  endif
     }
     else
@@ -867,10 +869,8 @@ ccl_device int integrate_surface(KernelGlobals kg,
 
 #ifdef __PHOTON_CAUSTICS__
       /* Caustic photon pass: gather at camera vertices with no diffuse bounce before them. */
-      if (kernel_data.integrator.use_photon_caustics && !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR))
-      {
-        integrate_surface_photon_gather(kg, state, &sd, render_buffer);
-      }
+      photon_gather = kernel_data.integrator.use_photon_caustics &&
+                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
 #endif
     }
 
@@ -891,6 +891,14 @@ ccl_device int integrate_surface(KernelGlobals kg,
     if (result == SHADER_EVAL_CACHE_MISS) {
       return LABEL_CACHE_MISS;
     }
+
+#ifdef __PHOTON_CAUSTICS__
+    /* After the shader evaluations that can miss the image cache: on the GPU a path that missed
+     * is shaded again (integrator_path_cache_miss_sorted()), and must gather once. */
+    if (photon_gather) {
+      integrate_surface_photon_gather(kg, state, &sd, render_buffer);
+    }
+#endif
 
 #if defined(__AO__)
     /* Ambient occlusion pass. */

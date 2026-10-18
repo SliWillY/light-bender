@@ -128,8 +128,10 @@ ccl_device_inline uint photon_power_encode(const float3 c, const float3 u)
   float qx = floorf(ldexpf(fabsf(c.x), 7 - e) + u.x);
   float qy = floorf(ldexpf(fabsf(c.y), 7 - e) + u.y);
   float qz = floorf(ldexpf(fabsf(c.z), 7 - e) + u.z);
-  if (fmaxf(qx, fmaxf(qy, qz)) >= 128.0f) {
-    /* Rounded up to 2^e: one more exponent. The same numbers keep each channel unbiased. */
+  if (fmaxf(qx, fmaxf(qy, qz)) >= 128.0f && e < 127) {
+    /* Rounded up to 2^e: one more exponent. The same numbers keep each channel unbiased. At the
+     * top exponent the magnitudes saturate at 127 instead (power of 2^127 and more, never seen),
+     * so the stored exponent stays within its 8 bits. */
     e++;
     qx = floorf(ldexpf(fabsf(c.x), 7 - e) + u.x);
     qy = floorf(ldexpf(fabsf(c.y), 7 - e) + u.y);

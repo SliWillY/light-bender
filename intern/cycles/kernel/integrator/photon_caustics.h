@@ -161,92 +161,14 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
              kg, int(photon.light_flags & PHOTON_LIGHT_MASK), bounce, flags);
 }
 
-/* Most light groups a gather sums separately; a photon of any further group is written at once
- * (photon_gather_lightgroup_add()). */
-#define PHOTON_GATHER_MAX_LIGHTGROUPS 8
-
-/* Where gathered light goes besides Combined and the Caustics pass: the light passes and light
- * groups, as for the light of the camera paths that the photons stand for. Summed per photon by
- * photon_gather(), written by integrate_surface_photon_gather(). */
-struct PhotonGatherPasses {
-  /* The camera vertex is the path's first surface, so the path has no pass weights yet: the light
-   * is split by the receiver's closures, as bsdf_eval_accum() splits an evaluation toward the
-   * photon, the pass weights stock would set after sampling that direction. */
-  bool split;
-  Spectrum diffuse;
-  Spectrum glossy;
-  /* Light from the lights of each light group (LIGHTGROUP_NONE left out). */
-  bool lightgroups;
-  int num_lightgroups;
-  int lightgroup[PHOTON_GATHER_MAX_LIGHTGROUPS];
-  Spectrum lightgroup_light[PHOTON_GATHER_MAX_LIGHTGROUPS];
-  /* For a group beyond PHOTON_GATHER_MAX_LIGHTGROUPS: the pixel's buffer, and what turns a
-   * photon's term into a contribution (photon_gather_contribution()). */
-  ccl_global float *buffer;
-  Spectrum throughput;
-  float intensity;
-  /* Whether the light passes are written. */
-  bool light_passes;
-};
-
-/* Contribution to the pixel of light summed over photons: the path's throughput, the disk
- * kernel's normalization and Intensity. */
-ccl_device_inline Spectrum photon_gather_contribution(const Spectrum throughput,
-                                                      const Spectrum light,
-                                                      const float inv_kernel_area,
-                                                      const float intensity)
-{
-  Spectrum contribution = throughput * (light * inv_kernel_area);
-  if (intensity != 1.0f) {
-    contribution *= intensity;
-  }
-  return ensure_finite(contribution);
-}
-
-ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
-                                                    ccl_private PhotonGatherPasses *passes,
-                                                    const ccl_global KernelPhotonMap *map,
-                                                    const uint light_flags,
-                                                    const Spectrum light)
-{
-  /* The world's group, or that of the light's object or the mesh emitter's. */
-  const int id = int(light_flags & PHOTON_LIGHT_MASK);
-  const uint flags = light_flags >> PHOTON_LIGHT_BITS;
-  int group;
-  if (flags & PHOTON_FLAG_WORLD) {
-    group = kernel_data.background.lightgroup;
-  }
-  else {
-    group = object_lightgroup(
-        kg, (flags & PHOTON_FLAG_MESH_EMITTER) ? id : kernel_data_fetch(lights, id).object_id);
-  }
-  if (group == LIGHTGROUP_NONE) {
-    return;
-  }
-  for (int i = 0; i < passes->num_lightgroups; i++) {
-    if (passes->lightgroup[i] == group) {
-      passes->lightgroup_light[i] += light;
-      return;
-    }
-  }
-  if (passes->num_lightgroups < PHOTON_GATHER_MAX_LIGHTGROUPS) {
-    passes->lightgroup[passes->num_lightgroups] = group;
-    passes->lightgroup_light[passes->num_lightgroups] = light;
-    passes->num_lightgroups++;
-    return;
-  }
-  film_write_pass_spectrum(
-      passes->buffer + kernel_data.film.pass_lightgroup + 3 * group,
-      photon_gather_contribution(
-          passes->throughput, light, map->inv_kernel_area, passes->intensity));
-}
-
 /* The gather's sum over photons. A gather can add up thousands of photons, hundreds of thousands
  * with many photons per pass, and a plain float sum of that many terms drifts: by 1e-4 to 2e-3 of
  * the result at 15,000 to 150,000 photons per gather, by 3% at 1.5 million (measured against a
  * double sum, checkpoint0/results/M4core/T1/q2_bias_v1.csv). On the GPU the sum is compensated
  * (Kahan), which stays within 1e-9 of the double sum there. The CPU sums in double: as exact, as
- * fast there, and safe under MSVC's /fp:fast, which may simplify Kahan's correction away. */
+ * fast there, and safe under MSVC's /fp:fast, which may simplify Kahan's correction away. Used for
+ * every sum over photons: Combined and the Caustics pass, the light passes and the light groups,
+ * so that they keep adding up to Combined. */
 struct PhotonGatherSum {
 #ifdef __KERNEL_GPU__
   Spectrum sum;
@@ -293,6 +215,87 @@ ccl_device_inline Spectrum photon_gather_sum_get(const ccl_private PhotonGatherS
   }
   return result;
 #endif
+}
+
+/* Most light groups a gather sums separately; a photon of any further group is written at once
+ * (photon_gather_lightgroup_add()). */
+#define PHOTON_GATHER_MAX_LIGHTGROUPS 8
+
+/* Where gathered light goes besides Combined and the Caustics pass: the light passes and light
+ * groups, as for the light of the camera paths that the photons stand for. Summed per photon by
+ * photon_gather(), written by integrate_surface_photon_gather(). */
+struct PhotonGatherPasses {
+  /* The camera vertex is the path's first surface, so the path has no pass weights yet: the light
+   * is split by the receiver's closures, as bsdf_eval_accum() splits an evaluation toward the
+   * photon, the pass weights stock would set after sampling that direction. */
+  bool split;
+  PhotonGatherSum diffuse;
+  PhotonGatherSum glossy;
+  /* Light from the lights of each light group (LIGHTGROUP_NONE left out). */
+  bool lightgroups;
+  int num_lightgroups;
+  int lightgroup[PHOTON_GATHER_MAX_LIGHTGROUPS];
+  PhotonGatherSum lightgroup_light[PHOTON_GATHER_MAX_LIGHTGROUPS];
+  /* For a group beyond PHOTON_GATHER_MAX_LIGHTGROUPS: the pixel's buffer, and what turns a
+   * photon's term into a contribution (photon_gather_contribution()). */
+  ccl_global float *buffer;
+  Spectrum throughput;
+  float intensity;
+  /* Whether the light passes are written. */
+  bool light_passes;
+};
+
+/* Contribution to the pixel of light summed over photons: the path's throughput, the disk
+ * kernel's normalization and Intensity. */
+ccl_device_inline Spectrum photon_gather_contribution(const Spectrum throughput,
+                                                      const Spectrum light,
+                                                      const float inv_kernel_area,
+                                                      const float intensity)
+{
+  Spectrum contribution = throughput * (light * inv_kernel_area);
+  if (intensity != 1.0f) {
+    contribution *= intensity;
+  }
+  return ensure_finite(contribution);
+}
+
+ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
+                                                    ccl_private PhotonGatherPasses *passes,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const uint light_flags,
+                                                    const Spectrum light)
+{
+  /* The world's group, or that of the light's object or the mesh emitter's. */
+  const int id = int(light_flags & PHOTON_LIGHT_MASK);
+  const uint flags = light_flags >> PHOTON_LIGHT_BITS;
+  int group;
+  if (flags & PHOTON_FLAG_WORLD) {
+    group = kernel_data.background.lightgroup;
+  }
+  else {
+    group = object_lightgroup(
+        kg, (flags & PHOTON_FLAG_MESH_EMITTER) ? id : kernel_data_fetch(lights, id).object_id);
+  }
+  if (group == LIGHTGROUP_NONE) {
+    return;
+  }
+  for (int i = 0; i < passes->num_lightgroups; i++) {
+    if (passes->lightgroup[i] == group) {
+      photon_gather_sum_add(&passes->lightgroup_light[i], light);
+      return;
+    }
+  }
+  if (passes->num_lightgroups < PHOTON_GATHER_MAX_LIGHTGROUPS) {
+    passes->lightgroup[passes->num_lightgroups] = group;
+    photon_gather_sum_init(&passes->lightgroup_light[passes->num_lightgroups]);
+    photon_gather_sum_add(&passes->lightgroup_light[passes->num_lightgroups], light);
+    passes->num_lightgroups++;
+    return;
+  }
+  film_write_pass_spectrum(
+      passes->buffer + kernel_data.film.pass_lightgroup + 3 * group,
+      photon_gather_contribution(
+          passes->throughput, light, map->inv_kernel_area, passes->intensity));
 }
 
 /* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. With
@@ -427,8 +430,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       if (use_passes) {
         const float weight = pdf_diffuse / (pdf_all * cos_g);
         if (passes->split) {
-          passes->diffuse += split_eval.diffuse * weight * power;
-          passes->glossy += split_eval.glossy * weight * power;
+          photon_gather_sum_add(&passes->diffuse, split_eval.diffuse * weight * power);
+          photon_gather_sum_add(&passes->glossy, split_eval.glossy * weight * power);
         }
         if (passes->lightgroups) {
           photon_gather_lightgroup_add(
@@ -499,8 +502,8 @@ ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
   passes->light_passes = any_pass && (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES);
   passes->lightgroups = any_pass && kernel_data.film.pass_lightgroup != PASS_UNUSED;
   passes->split = passes->light_passes && !(path_flag & PATH_RAY_ANY_PASS);
-  passes->diffuse = zero_spectrum();
-  passes->glossy = zero_spectrum();
+  photon_gather_sum_init(&passes->diffuse);
+  photon_gather_sum_init(&passes->glossy);
   passes->num_lightgroups = 0;
   passes->buffer = buffer;
   passes->throughput = throughput;
@@ -559,10 +562,14 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     Spectrum diffuse = zero_spectrum();
     Spectrum glossy = zero_spectrum();
     if (passes->split) {
-      diffuse = photon_gather_contribution(
-          throughput, passes->diffuse, map->inv_kernel_area, map->intensity);
-      glossy = photon_gather_contribution(
-          throughput, passes->glossy, map->inv_kernel_area, map->intensity);
+      diffuse = photon_gather_contribution(throughput,
+                                           photon_gather_sum_get(&passes->diffuse),
+                                           map->inv_kernel_area,
+                                           map->intensity);
+      glossy = photon_gather_contribution(throughput,
+                                          photon_gather_sum_get(&passes->glossy),
+                                          map->inv_kernel_area,
+                                          map->intensity);
     }
     photon_gather_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
   }
@@ -570,8 +577,10 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     for (int i = 0; i < passes->num_lightgroups; i++) {
       film_write_pass_spectrum(
           buffer + kernel_data.film.pass_lightgroup + 3 * passes->lightgroup[i],
-          photon_gather_contribution(
-              throughput, passes->lightgroup_light[i], map->inv_kernel_area, map->intensity));
+          photon_gather_contribution(throughput,
+                                     photon_gather_sum_get(&passes->lightgroup_light[i]),
+                                     map->inv_kernel_area,
+                                     map->intensity));
     }
   }
 }

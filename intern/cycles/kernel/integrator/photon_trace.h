@@ -506,14 +506,15 @@ CCL_NAMESPACE_BEGIN
 
 #ifdef __KERNEL_OPTIX__
 /* The photon trace on OptiX (kernel/device/optix/kernel_photon.cu): one ray generation thread per
- * photon path, which stores its photons into the batch's slots (KernelPhotonBatch). */
+ * photon path, which appends its photons to the batch's output with their keys
+ * (KernelPhotonBatch, photon_gpu_store()). */
 ccl_device_inline ccl_global KernelPhotonBatch *photon_gpu_batch()
 {
   return (ccl_global KernelPhotonBatch *)kernel_params.photon_batch;
 }
 
 /* An image texture lookup of the photon trace missed the image cache: the host loads the tiles
- * and traces the pass again (PhotonCausticsGPU::trace()). */
+ * and traces the batch again (PhotonCausticsGPU::trace_batch()). */
 ccl_device_inline void photon_gpu_cache_miss()
 {
   atomic_fetch_and_add_uint32(&photon_gpu_batch()->counters[PHOTON_GPU_COUNTER_CACHE_MISS], 1);
