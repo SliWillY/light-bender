@@ -21,8 +21,21 @@ void OptiXDeviceQueue::init_execution()
   CUDADeviceQueue::init_execution();
 }
 
-static bool is_optix_specific_kernel(DeviceKernel kernel, bool osl_shading, bool osl_camera)
+static bool is_optix_specific_kernel(DeviceKernel kernel,
+                                     bool osl_shading,
+                                     bool osl_camera,
+                                     bool photon_shading)
 {
+  /* The caustic photon pass: the photon trace, and surface shading with the gather, run in the
+   * photon module (kernel_photon.cu). */
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE) {
+    return true;
+  }
+  if (photon_shading && (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
+                         kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE))
+  {
+    return true;
+  }
 #  ifdef WITH_OSL
   /* OSL uses direct callables to execute, so shading needs to be done in OptiX if OSL is used. */
   if (osl_shading && device_kernel_has_shading(kernel)) {
@@ -54,7 +67,8 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   const bool osl_camera = false;
 #  endif
 
-  if (!is_optix_specific_kernel(kernel, osl_shading, osl_camera)) {
+  const bool photon_shading = optix_device->use_photon_shading;
+  if (!is_optix_specific_kernel(kernel, osl_shading, osl_camera, photon_shading)) {
     return CUDADeviceQueue::enqueue(kernel, work_size, args);
   }
 
@@ -114,12 +128,27 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_LIGHT_FORWARD * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE:
+      if (photon_shading) {
+        pipeline = optix_device->pipelines[PIP_PHOTON];
+        sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE_PHOTON * sizeof(SbtRecord);
+        break;
+      }
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
+      if (photon_shading) {
+        pipeline = optix_device->pipelines[PIP_PHOTON];
+        sbt_params.raygenRecord = sbt_data_ptr +
+                                  PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON * sizeof(SbtRecord);
+        break;
+      }
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE_RAYTRACE * sizeof(SbtRecord);
+      break;
+    case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
+      pipeline = optix_device->pipelines[PIP_PHOTON];
+      sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
       pipeline = optix_device->pipelines[PIP_SHADE];

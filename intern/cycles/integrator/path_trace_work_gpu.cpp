@@ -8,6 +8,7 @@
 
 #include "integrator/pass_accessor_gpu.h"
 #include "integrator/path_trace_display.h"
+#include "integrator/photon_caustics_gpu.h"
 
 #include "scene/scene.h"
 #include "session/buffers.h"
@@ -1383,6 +1384,48 @@ int PathTraceWorkGPU::kernel_max_active_main_path_index(DeviceKernel kernel)
 {
   return (kernel_is_shadow_path(kernel)) ? integrator_next_shadow_path_index_.data()[0] :
                                            max_active_main_path_index_;
+}
+
+bool PathTraceWorkGPU::supports_photon_caustics() const
+{
+  /* With the photon pass on OptiX the scene requests KERNEL_FEATURE_PHOTON_CAUSTICS, which loads
+   * the photon module (OptiXDevice::load_kernels()). */
+  return device_->info.type == DEVICE_OPTIX &&
+         (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS);
+}
+
+void PathTraceWorkGPU::photon_reserve(const int num_paths)
+{
+  if (!supports_photon_caustics()) {
+    return;
+  }
+  if (!photon_caustics_) {
+    photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
+  }
+  photon_caustics_->reserve(num_paths);
+}
+
+bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
+                                          const bool emitters_changed,
+                                          const int num_paths,
+                                          const KernelPhotonMap &map,
+                                          PhotonPassGPUStats &stats)
+{
+  /* The trace uses the integrator states as scratch. */
+  alloc_work_memory();
+  if (!photon_caustics_) {
+    photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
+    photon_caustics_->reserve(num_paths);
+  }
+  return photon_caustics_->trace_pass(
+      emit, emitters_changed, num_paths, max_num_paths_, map, stats);
+}
+
+void PathTraceWorkGPU::photon_clear_device_map()
+{
+  if (photon_caustics_) {
+    photon_caustics_->clear_map();
+  }
 }
 
 CCL_NAMESPACE_END

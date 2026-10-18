@@ -611,8 +611,12 @@ void Scene::update_kernel_features()
   }
 
   /* The caustic photon pass and MNEE both render refractive caustics, so MNEE is off while the
-   * photon pass is active (CPU only), or those caustics would be counted twice. */
+   * photon pass is active, or those caustics would be counted twice. On OptiX the pass needs its
+   * own module (kernel_photon.cu). */
   const bool use_photon_caustics = integrator->get_photon_caustics_params(device).use;
+  if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
+    kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
+  }
 
   dscene.data.integrator.use_caustics = false;
   if (device->info.has_mnee() && has_caustics_caster && has_caustics_receiver &&
@@ -713,6 +717,8 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Light Linking " << string_from_bool(features & KERNEL_FEATURE_LIGHT_LINKING);
   LOG_INFO << "Use Shadow Linking " << string_from_bool(features & KERNEL_FEATURE_SHADOW_LINKING);
   LOG_INFO << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
+  LOG_INFO << "Use Photon Caustics (GPU) "
+           << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS);
 }
 
 bool Scene::load_kernels(Progress &progress)

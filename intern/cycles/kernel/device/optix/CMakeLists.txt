@@ -13,6 +13,7 @@ set(INC_SYS
 set(SRC_KERNEL_DEVICE_OPTIX
   kernel.cu
   kernel_mnee.cu
+  kernel_photon.cu
   kernel_shader_raytrace.cu
 )
 
@@ -112,6 +113,11 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     kernel_optix_mnee
     "${cuda_nvcc_executable}" "${cuda_version}"
     "kernel_mnee.cu"
+    "")
+  cycles_optix_kernel_add(
+    kernel_optix_photon
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon.cu"
     "")
   cycles_optix_kernel_add(
     kernel_optix_shader_raytrace

@@ -1,0 +1,83 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* The caustic photon pass on OptiX, in a module of its own: photon tracing, and surface shading
+ * with the photon gather for camera paths. It is loaded only with KERNEL_FEATURE_PHOTON_CAUSTICS,
+ * and only this module has __PHOTON_CAUSTICS__ (kernel/features.h), so the other modules and the
+ * CUDA kernels are built as without the photon pass. */
+
+#define __KERNEL_OPTIX_PHOTON__
+
+#include "kernel/device/optix/compat.h"
+
+/* Inlining policy of this module: that of the CUDA kernels (kernel/device/cuda/compat.h), not
+ * OptiX's. OptiX's compat.h forces every function inline; photon tracing has all of shading, light
+ * sampling and volumes in one ray generation program, and with everything inlined the module was
+ * 22 MB of PTX that OptiX's compiler didn't finish compiling with over 20 GB of memory (M4core
+ * T0). Here functions are inlined as the compiler sees fit, as in the CUDA kernels that do camera
+ * shading on the OptiX device, so the shading raygens below compile as stock's do there. The
+ * shader evaluations of the photon trace are out of line besides (photon_surface_shader_eval()).
+ */
+#undef ccl_device
+#undef ccl_device_inline
+#undef ccl_device_forceinline
+#undef ccl_device_inline_method
+#define ccl_device static __device__ __inline__
+#define ccl_device_inline static __device__ __inline__
+#define ccl_device_forceinline static __device__ __forceinline__
+#define ccl_device_inline_method __device__ __inline__
+
+#include "kernel/device/optix/globals.h"
+
+#include "kernel/device/gpu/image.h" /* Texture lookup uses normal CUDA intrinsics. */
+
+#include "kernel/integrator/photon_trace.h"
+#include "kernel/integrator/shade_surface.h"
+
+/* Photon tracing: one thread per photon path of the batch (KernelPhotonBatch). Thread i uses
+ * integrator state i and shadow state i as the scratch space of shader evaluation and its volume
+ * stack: photons are traced between samples, when no camera path is active. */
+extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
+{
+  const uint global_index = optixGetLaunchIndex().x;
+  const ccl_global KernelPhotonEmit *emit = (const ccl_global KernelPhotonEmit *)
+                                                kernel_params.photon_emit;
+  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  bool capped = false;
+  /* At most as many photons per path as the CPU's per-path buffer holds
+   * (PathTraceWorkCPU::trace_photons()). */
+  const int num = integrator_photon_trace(nullptr,
+                                          int(global_index),
+                                          emit,
+                                          batch->path_offset + global_index,
+                                          nullptr,
+                                          PHOTON_MAX_STORED_PER_PATH +
+                                              PHOTON_MAX_VOLUME_STORED_PER_PATH,
+                                          &capped);
+  batch->counts[global_index] = uint(num);
+  if (capped) {
+    atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_CAPPED], 1);
+  }
+}
+
+/* Surface shading of camera paths with the photon gather: integrator_shade_surface() and its
+ * shader ray-tracing variant, which OptiXDeviceQueue::enqueue() runs instead of the CUDA kernels
+ * while the photon pass is on. */
+extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_photon()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  const int path_index = (kernel_params.path_index_array) ?
+                             kernel_params.path_index_array[global_index] :
+                             global_index;
+  integrator_shade_surface(nullptr, path_index, kernel_params.render_buffer);
+}
+
+extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_raytrace_photon()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  const int path_index = (kernel_params.path_index_array) ?
+                             kernel_params.path_index_array[global_index] :
+                             global_index;
+  integrator_shade_surface_raytrace(nullptr, path_index, kernel_params.render_buffer);
+}

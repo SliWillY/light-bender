@@ -122,6 +122,9 @@ OptiXDevice::~OptiXDevice()
   if (mnee_module != nullptr) {
     optixModuleDestroy(mnee_module);
   }
+  if (photon_module != nullptr) {
+    optixModuleDestroy(photon_module);
+  }
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
   }
@@ -281,6 +284,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 #  endif
   const bool use_shader_raytrace = (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE);
   const bool use_mnee = (kernel_features & KERNEL_FEATURE_MNEE);
+  /* The caustic photon pass: never with OSL shading, for which the photon pass is off on the GPU
+   * (Integrator::get_photon_caustics_params()). */
+  const bool use_photons = (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS) && !use_osl_shading;
 
   /* Skip creating OptiX module if only doing denoising. */
   const bool need_optix_kernels = (kernel_features &
@@ -332,6 +338,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     optixModuleDestroy(mnee_module);
     mnee_module = nullptr;
   }
+  if (photon_module != nullptr) {
+    optixModuleDestroy(photon_module);
+    photon_module = nullptr;
+  }
+  use_photon_shading = false;
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
     shader_raytrace_module = nullptr;
@@ -478,6 +489,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     {
       return false;
     }
+    string photon_ptx_data;
+    if (use_photons && !load_optional_module("kernel_optix_photon", photon_ptx_data)) {
+      return false;
+    }
     string shader_raytrace_ptx_data;
     if (use_shader_raytrace &&
         !load_optional_module(use_osl_shading ? "kernel_optix_osl_shader_raytrace" :
@@ -511,6 +526,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     OptixResult base_result = OPTIX_SUCCESS;
     OptixResult mnee_result = OPTIX_SUCCESS;
     OptixResult shader_raytrace_result = OPTIX_SUCCESS;
+    OptixResult photon_result = OPTIX_SUCCESS;
 #  ifdef WITH_OSL
     OptixResult osl_camera_result = OPTIX_SUCCESS;
     OptixResult osl_shadow_result = OPTIX_SUCCESS;
@@ -523,6 +539,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     create_optix_module(pool, module_options, base_ptx_data, optix_module, base_result);
     if (use_mnee) {
       create_optix_module(pool, module_options, mnee_ptx_data, mnee_module, mnee_result);
+    }
+    if (use_photons) {
+      create_optix_module(pool, module_options, photon_ptx_data, photon_module, photon_result);
     }
     if (use_shader_raytrace) {
       create_optix_module(pool,
@@ -562,6 +581,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (mnee_result != OPTIX_SUCCESS) {
       set_error(
           string_printf("Failed to load OptiX MNEE kernel (%s)", optixGetErrorName(mnee_result)));
+      return false;
+    }
+    if (photon_result != OPTIX_SUCCESS) {
+      set_error(string_printf("Failed to load OptiX photon kernel (%s)",
+                              optixGetErrorName(photon_result)));
       return false;
     }
     if (shader_raytrace_result != OPTIX_SUCCESS) {
@@ -752,6 +776,23 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     }
   }
 
+  if (use_photons) {
+    group_descs[PG_RGEN_PHOTON_TRACE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    group_descs[PG_RGEN_PHOTON_TRACE].raygen.module = photon_module;
+    group_descs[PG_RGEN_PHOTON_TRACE].raygen.entryFunctionName =
+        "__raygen__kernel_optix_integrator_photon_trace";
+    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].raygen.module = photon_module;
+    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].raygen.entryFunctionName =
+        "__raygen__kernel_optix_integrator_shade_surface_photon";
+    if (use_shader_raytrace) {
+      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
+      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.entryFunctionName =
+          "__raygen__kernel_optix_integrator_shade_surface_raytrace_photon";
+    }
+  }
+
   if (use_mnee) {
     group_descs[PG_RGEN_INTERSECT_MNEE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
     group_descs[PG_RGEN_INTERSECT_MNEE].raygen.module = mnee_module;
@@ -900,6 +941,59 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     /* Set stack size depending on pipeline options. */
     optix_assert(optixPipelineSetStackSize(
         pipelines[PIP_SHADE], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
+  }
+
+  if (use_photons) {
+    /* Caustic photon pass: the photon trace, and surface shading with the gather for camera paths
+     * (OptiXDeviceQueue::enqueue() runs it instead of the CUDA kernels). Shader ray-tracing nodes
+     * call the direct callables of the shader ray-tracing module from both. */
+    vector<OptixProgramGroup> pipeline_groups;
+    pipeline_groups.reserve(NUM_PROGRAM_GROUPS);
+    pipeline_groups.push_back(groups[PG_RGEN_PHOTON_TRACE]);
+    pipeline_groups.push_back(groups[PG_RGEN_SHADE_SURFACE_PHOTON]);
+    if (use_shader_raytrace) {
+      pipeline_groups.push_back(groups[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON]);
+      pipeline_groups.push_back(groups[PG_CALL_SVM_AO]);
+      pipeline_groups.push_back(groups[PG_CALL_SVM_BEVEL]);
+    }
+    add_hit_miss_program_groups(groups, pipeline_groups);
+
+    optix_assert(optixPipelineCreate(context,
+                                     &pipeline_options,
+                                     &link_options,
+                                     pipeline_groups.data(),
+                                     pipeline_groups.size(),
+                                     nullptr,
+                                     nullptr,
+                                     &pipelines[PIP_PHOTON]));
+
+    unsigned int trace_css;
+    vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
+        pipelines[PIP_PHOTON], pipeline_groups, trace_css);
+    const unsigned int css = std::max({stack_size[PG_RGEN_PHOTON_TRACE].cssRG,
+                                       stack_size[PG_RGEN_SHADE_SURFACE_PHOTON].cssRG,
+                                       stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG}) +
+                             link_options.maxTraceDepth * trace_css;
+    const unsigned int dss = use_shader_raytrace ? std::max(stack_size[PG_CALL_SVM_AO].dssDC,
+                                                            stack_size[PG_CALL_SVM_BEVEL].dssDC) :
+                                                   0;
+    LOG_INFO << "OptiX: photon pipeline, ray generation stacks "
+             << stack_size[PG_RGEN_PHOTON_TRACE].cssRG << " (trace), "
+             << stack_size[PG_RGEN_SHADE_SURFACE_PHOTON].cssRG
+             << " (shading) bytes, continuation stack " << css << " bytes";
+    optix_assert(optixPipelineSetStackSize(
+        pipelines[PIP_PHOTON], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
+
+    /* The CUDA kernels that order the photon trace's output and build the grid. */
+    if (!load_photon_kernels()) {
+      return false;
+    }
+    /* No photon map until a pass is traced (PhotonCausticsGPU). */
+    void *null_pointer = nullptr;
+    update_launch_params(offsetof(KernelParamsOptiX, photon_map), &null_pointer, sizeof(void *));
+    update_launch_params(offsetof(KernelParamsOptiX, photon_emit), &null_pointer, sizeof(void *));
+    update_launch_params(offsetof(KernelParamsOptiX, photon_batch), &null_pointer, sizeof(void *));
+    use_photon_shading = true;
   }
 
   { /* Create intersection-only pipeline. */
@@ -2033,6 +2127,20 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
     *(OptixTraversableHandle *)&data->device_bvh = tlas_handle;
 
     update_launch_params(offsetof(KernelParamsOptiX, data), host, size);
+    return;
+  }
+
+  /* Caustic photon pass: device pointers for kernel_photon.cu. */
+  if (strcmp(name, "photon_map") == 0) {
+    update_launch_params(offsetof(KernelParamsOptiX, photon_map), host, size);
+    return;
+  }
+  if (strcmp(name, "photon_emit") == 0) {
+    update_launch_params(offsetof(KernelParamsOptiX, photon_emit), host, size);
+    return;
+  }
+  if (strcmp(name, "photon_batch") == 0) {
+    update_launch_params(offsetof(KernelParamsOptiX, photon_batch), host, size);
     return;
   }
 

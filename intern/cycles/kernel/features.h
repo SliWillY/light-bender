@@ -85,6 +85,10 @@ CCL_NAMESPACE_BEGIN
 /* Gaussian splats. */
 #define KERNEL_FEATURE_GSPLATS (1ULL << 32ULL)
 
+/* Caustic photon pass on the GPU (OptiX): loads the photon module and routes surface shading to
+ * it. Never set on the CPU, which has the pass in its kernels. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS (1ULL << 33ULL)
+
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 
 #define KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT \
@@ -165,9 +169,14 @@ CCL_NAMESPACE_BEGIN
 #    define __PATH_GUIDING__
 #  endif
 #  define __VOLUME_RECORD_ALL__
-/* Caustic photon pass, CPU only for now. */
+/* Caustic photon pass. */
 #  define __PHOTON_CAUSTICS__
 #endif /* !__KERNEL_GPU__ */
+/* On the GPU only in OptiX's photon module (kernel/device/optix/kernel_photon.cu): every other
+ * module and the CUDA kernels are built without the photon pass. */
+#if defined(__KERNEL_OPTIX__) && defined(__KERNEL_OPTIX_PHOTON__)
+#  define __PHOTON_CAUSTICS__
+#endif
 
 /* Scene-based selective features compilation. */
 

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "integrator/pass_accessor.h"
+#include "integrator/photon_caustics.h"
 #include "kernel/integrator/photon_caustics_types.h"
 #include "scene/pass.h"
 #include "session/buffers.h"
@@ -177,6 +178,30 @@ class PathTraceWork {
   }
   /* Photon map used by the camera paths of the next samples (nullptr: none). */
   virtual void set_photon_map(const KernelPhotonMap * /*map*/) {}
+
+  /* Caustic photon pass on the device (the GPU's): photon_pass_device() traces a pass and builds
+   * its map there, used by the camera paths of the next samples; trace_photons() and
+   * set_photon_map() are not used. */
+  virtual bool photon_map_on_device() const
+  {
+    return false;
+  }
+  /* Reserve the photon pass's memory for passes of `num_paths` photon paths. Called before
+   * alloc_work_memory(), so that the integrator states take what is left. */
+  virtual void photon_reserve(const int /*num_paths*/) {}
+  /* Trace pass `emit` of `num_paths` photon paths and build its map with the gather parameters of
+   * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
+   * Returns false on a device error. */
+  virtual bool photon_pass_device(const KernelPhotonEmit & /*emit*/,
+                                  bool /*emitters_changed*/,
+                                  int /*num_paths*/,
+                                  const KernelPhotonMap & /*map*/,
+                                  PhotonPassGPUStats & /*stats*/)
+  {
+    return false;
+  }
+  /* No photon map for the next samples (photon_pass_device()). */
+  virtual void photon_clear_device_map() {}
 
  protected:
   PathTraceWork(Device *device,

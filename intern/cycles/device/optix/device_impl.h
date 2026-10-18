@@ -41,6 +41,10 @@ enum {
   PG_RGEN_EVAL_CURVE_SHADOW_TRANSPARENCY,
   PG_RGEN_INIT_FROM_CAMERA,
   PG_RGEN_EVAL_VOLUME_DENSITY,
+  /* Caustic photon pass (kernel_photon.cu). */
+  PG_RGEN_PHOTON_TRACE,
+  PG_RGEN_SHADE_SURFACE_PHOTON,
+  PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
 
   /* Miss */
   PG_MISS,
@@ -86,7 +90,7 @@ static const int CALLABLE_PROGRAM_GROUPS_BASE = PG_CALL_SVM_AO;
 static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 
 /* List of OptiX pipelines. */
-enum { PIP_SHADE, PIP_INTERSECT, NUM_PIPELINES };
+enum { PIP_SHADE, PIP_INTERSECT, PIP_PHOTON, NUM_PIPELINES };
 
 /* A single shader binding table entry. */
 struct SbtRecord {
@@ -100,6 +104,9 @@ class OptiXDevice : public CUDADevice {
   OptixModule optix_module = nullptr;
   OptixModule mnee_module = nullptr;
   OptixModule shader_raytrace_module = nullptr;
+  /* Caustic photon pass: its module, and whether surface shading runs there (load_kernels()). */
+  OptixModule photon_module = nullptr;
+  bool use_photon_shading = false;
   OptixModule builtin_modules[4] = {};
   OptixPipeline pipelines[NUM_PIPELINES] = {};
   OptixProgramGroup groups[NUM_PROGRAM_GROUPS] = {};

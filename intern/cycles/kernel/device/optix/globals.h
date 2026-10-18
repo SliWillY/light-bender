@@ -45,6 +45,13 @@ struct KernelParamsOptiX {
   IntegratorStateGPU integrator_state;
 
   void *osl_colorsystem;
+
+  /* Caustic photon pass (kernel_photon.cu): the pass's photon map (KernelPhotonMap) for the
+   * gather, and the emission parameters (KernelPhotonEmit) and output (KernelPhotonBatch) of the
+   * photon trace. At the end, so the other members' offsets are as without the pass. */
+  const void *photon_map;
+  const void *photon_emit;
+  void *photon_batch;
 };
 
 #ifdef __NVCC__

@@ -18,6 +18,7 @@
 CCL_NAMESPACE_BEGIN
 
 struct KernelWorkTile;
+class PhotonCausticsGPU;
 
 /* Implementation of PathTraceWork which schedules work to the device in tiles which are sized
  * to match device queue's number of path states.
@@ -49,6 +50,20 @@ class PathTraceWorkGPU : public PathTraceWork {
   int adaptive_sampling_converge_filter_count_active(const float threshold, bool reset) override;
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
+
+  /* Caustic photon pass on OptiX (PhotonCausticsGPU). */
+  bool supports_photon_caustics() const override;
+  bool photon_map_on_device() const override
+  {
+    return true;
+  }
+  void photon_reserve(int num_paths) override;
+  bool photon_pass_device(const KernelPhotonEmit &emit,
+                          bool emitters_changed,
+                          int num_paths,
+                          const KernelPhotonMap &map,
+                          PhotonPassGPUStats &stats) override;
+  void photon_clear_device_map() override;
 
  protected:
   void alloc_integrator_soa();
@@ -144,6 +159,9 @@ class PathTraceWorkGPU : public PathTraceWork {
   device_vector<int> integrator_next_shadow_path_index_;
 
   /* Temporary buffer to get an array of queued path for a particular kernel. */
+  /* Caustic photon pass, created by photon_reserve(). */
+  unique_ptr<PhotonCausticsGPU> photon_caustics_;
+
   device_vector<int> queued_paths_;
   device_vector<int> num_queued_paths_;
 

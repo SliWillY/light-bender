@@ -21,8 +21,12 @@
 #include "util/log.h"
 #include "util/progress.h"
 #include "util/scoped_defer.h"
+#include "util/string.h"
 #include "util/tbb.h"
 #include "util/time.h"
+
+#include <cstdio>
+#include <cstdlib>
 
 CCL_NAMESPACE_BEGIN
 
@@ -89,7 +93,13 @@ void PathTrace::load_kernels()
 
 void PathTrace::alloc_work_memory()
 {
+  /* The caustic photon pass on the GPU reserves its memory first: the integrator states take what
+   * is left. */
+  const bool reserve_photons = photon_caustics_active();
   for (auto &&path_trace_work : path_trace_works_) {
+    if (reserve_photons) {
+      path_trace_work->photon_reserve(photon_caustics_params_.num_photons);
+    }
     path_trace_work->alloc_work_memory();
   }
 }
@@ -513,7 +523,7 @@ void PathTrace::set_photon_caustics_params(const PhotonCausticsParams &params)
 
 bool PathTrace::photon_caustics_active() const
 {
-  /* CPU only for now: a single CPU device. */
+  /* A single device: the CPU, or OptiX (Integrator::get_photon_caustics_params()). */
   return photon_caustics_params_.use && device_scene_->data.integrator.use_photon_caustics &&
          path_trace_works_.size() == 1 && path_trace_works_[0]->supports_photon_caustics();
 }
@@ -533,6 +543,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
 
   PathTraceWork *path_trace_work = path_trace_works_[0].get();
   photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_);
+  /* On the GPU the photon map is built on the device (PhotonCausticsGPU). */
+  const bool map_on_device = path_trace_work->photon_map_on_device();
+  PhotonPassGPUStats device_totals;
+  bool device_dropped_logged = false;
 
   /* One photon pass per sample, each with its own grid and radius, as in the validated
    * estimator: pass k gathers with r_k^2 = r_1^2 * k^(alpha - 1). */
@@ -562,6 +576,48 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                        photon_caustics_pass_.volume_store_probability());
     const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
+    if (map_on_device) {
+      PhotonPassGPUStats stats;
+      if (!path_trace_work->photon_pass_device(
+              emit,
+              i == 0,
+              num_paths,
+              photon_caustics_pass_.map_params(
+                  PhotonCausticsPass::pass_radius(photon_caustics_params_, pass)),
+              stats))
+      {
+        break;
+      }
+      num_stored += stats.num_stored;
+      num_capped += stats.num_capped;
+      device_totals.num_dropped += stats.num_dropped;
+      device_totals.path_max = max(device_totals.path_max, stats.path_max);
+      device_totals.paths_over += stats.paths_over;
+      device_totals.num_retraced += stats.num_retraced;
+      device_totals.trace_time += stats.trace_time;
+      device_totals.build_time += stats.build_time;
+      LOG_TRACE << "Caustic photon pass " << pass
+                << " (GPU): " << ((emit.num_lights > 0) ? num_paths : 0)
+                << " photon paths traced in " << stats.trace_time << " s, " << stats.num_stored
+                << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
+                << " paths at the per-path limit, at most " << stats.path_max
+                << " photons per path";
+      if (stats.num_dropped != 0 && !device_dropped_logged) {
+        /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
+         * their light scaled to the whole pass (PhotonCausticsGPU::trace_pass()). */
+        LOG_WARNING
+            << "Caustic photons: pass " << pass << " stored "
+            << stats.num_stored + stats.num_dropped
+            << " photons, more than the GPU's memory for photons holds: the photons of its "
+            << "first " << stats.paths_kept << " of " << num_paths
+            << " paths are kept, scaled to the pass";
+        device_dropped_logged = true;
+      }
+      photon_time += time_dt() - photon_start_time;
+      path_trace_work->render_samples(statistics, sample, 1, sample_offset);
+      num_rendered++;
+      continue;
+    }
     photon_caustics_buffer_.clear();
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
@@ -579,6 +635,19 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
               << num_capped_pass << " paths ended with light left to store at the limit of "
               << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
               << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
+    /* CYCLES_PHOTON_DUMP=PREFIX writes each pass's photons to PREFIX_pass{k}.bin (raw KernelPhoton
+     * records, 60 bytes each, in path order), for comparing photons between devices
+     * (PhotonCausticsGPU writes the GPU's the same way). */
+    if (const char *dump_prefix = getenv("CYCLES_PHOTON_DUMP")) {
+      const string filename = string_printf("%s_pass%d.bin", dump_prefix, pass);
+      if (FILE *f = fopen(filename.c_str(), "wb")) {
+        fwrite(photon_caustics_buffer_.data(),
+               sizeof(KernelPhoton),
+               photon_caustics_buffer_.size(),
+               f);
+        fclose(f);
+      }
+    }
     photon_caustics_pass_.build(photon_caustics_buffer_,
                                 PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
@@ -589,6 +658,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     num_rendered++;
   }
   path_trace_work->set_photon_map(nullptr);
+  if (map_on_device) {
+    path_trace_work->photon_clear_device_map();
+    LOG_INFO << "Caustic photons (GPU): " << device_totals.trace_time << " s tracing, "
+             << device_totals.build_time << " s building grids, at most " << device_totals.path_max
+             << " photons per path, " << device_totals.paths_over << " paths past their "
+             << PHOTON_GPU_SLOTS_PER_PATH << " batch slots, " << device_totals.num_retraced
+             << " batches or passes traced again, " << device_totals.num_dropped
+             << " photons beyond the photon memory";
+  }
 
   const double work_time = time_dt() - start_time;
   work_balance_infos_[0].time_spent += work_time;

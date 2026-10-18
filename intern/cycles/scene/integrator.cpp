@@ -583,10 +583,24 @@ DenoiseParams Integrator::get_denoise_params() const
 PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device) const
 {
   PhotonCausticsParams params;
-  /* CPU only for now. On other devices the setting has no effect and Cycles renders as usual. */
-  params.use = use_photon_caustics && device->info.type == DEVICE_CPU &&
+  /* The CPU, and OptiX for scenes without volumes and with SVM shading (M4core T1). Elsewhere the
+   * setting has no effect and Cycles renders as usual. */
+  const bool use_gpu = device->info.type == DEVICE_OPTIX && !scene_has_volume_ && !scene_uses_osl_;
+  params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
                photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
-  params.num_photons = photon_caustics_photons;
+  if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {
+    /* Logged once per reason. */
+    static int logged_reason = 0;
+    const int reason = scene_uses_osl_ ? 1 : 2;
+    if (logged_reason != reason) {
+      logged_reason = reason;
+      LOG_WARNING << "Caustic photons: off on the GPU in a scene "
+                  << (scene_uses_osl_ ? "with Open Shading Language" : "with a volume shader")
+                  << " (not supported there yet); the scene renders as without them";
+    }
+  }
+  /* At most 2^30 photon paths per pass (photon path indices are 32-bit, decision D50). */
+  params.num_photons = min(photon_caustics_photons, 1 << 30);
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);

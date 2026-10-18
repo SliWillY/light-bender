@@ -523,9 +523,9 @@ int ShaderManager::get_shader_id(const Shader *shader, bool smooth)
 }
 
 /* Caustic photon pass: whether the closures reaching the graph's Volume output can scatter: those
- * of Volume Scatter, Volume Coefficients and Principled Volume nodes, and those of OSL script nodes,
- * which can't be told before they run. Volume Absorption and Emission alone can't. Call after
- * finalize(), which drops what constant folding removes. */
+ * of Volume Scatter, Volume Coefficients and Principled Volume nodes, and those of OSL script
+ * nodes, which can't be told before they run. Volume Absorption and Emission alone can't. Call
+ * after finalize(), which drops what constant folding removes. */
 static bool shader_graph_volume_can_scatter(ShaderGraph *graph)
 {
   vector<ShaderNode *> todo;
@@ -640,6 +640,14 @@ void ShaderManager::device_update_pre(Device * /*device*/,
 
   /* Caustic photon pass: Volume Caustics act only in a scene with a volume that can scatter. */
   Integrator *integrator = scene->integrator;
+  /* And on the GPU, photons need a scene without volumes and SVM shading for now. */
+  if (integrator->scene_has_volume_ != has_volumes || integrator->scene_uses_osl_ != use_osl()) {
+    integrator->scene_has_volume_ = has_volumes;
+    integrator->scene_uses_osl_ = use_osl();
+    if (integrator->get_use_photon_caustics()) {
+      integrator->tag_modified();
+    }
+  }
   if (integrator->scene_has_volume_scatter_ != has_volume_scatter) {
     integrator->scene_has_volume_scatter_ = has_volume_scatter;
     if (integrator->get_use_photon_caustics() && integrator->get_photon_caustics_volume()) {
