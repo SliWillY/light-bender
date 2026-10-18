@@ -168,12 +168,16 @@ class PathTraceWork {
     return false;
   }
   /* Trace `num_paths` photon paths and append the stored photons to `photons`, in an order that
-   * does not depend on threading. Returns the number of paths that had stored as many photons as
-   * one path can store and ended with light left to store. */
+   * does not depend on threading, at most `max_photons` of them: those of the first
+   * r_paths_kept paths (all paths if they fit). Returns the number of paths that had stored as
+   * many photons as one path can store and ended with light left to store. */
   virtual int trace_photons(const KernelPhotonEmit & /*emit*/,
-                            const int /*num_paths*/,
-                            vector<KernelPhoton> & /*photons*/)
+                            const int num_paths,
+                            const size_t /*max_photons*/,
+                            vector<KernelPhoton> & /*photons*/,
+                            int &r_paths_kept)
   {
+    r_paths_kept = num_paths;
     return 0;
   }
   /* Photon map used by the camera paths of the next samples (nullptr: none). */

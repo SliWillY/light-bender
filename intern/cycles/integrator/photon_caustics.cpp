@@ -545,6 +545,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   light_aim_probability_.clear();
   scene_ = params.scene;
   casters_selected_ = params.casters_selected;
+  intensity_ = params.intensity;
   kernel_map_.intensity = params.intensity;
   /* Casters: Selected traces only light toward the casters. */
   const float aim_probability = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
@@ -832,10 +833,21 @@ KernelPhotonMap PhotonCausticsPass::map_params(const float radius) const
   return map;
 }
 
-void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius)
+size_t PhotonCausticsPass::memory_size() const
+{
+  return (photons_.capacity() + volume_input_.capacity() + volume_photons_.capacity()) *
+             sizeof(KernelPhoton) +
+         (cell_start_.capacity() + volume_cell_start_.capacity()) * sizeof(uint);
+}
+
+void PhotonCausticsPass::build(vector<KernelPhoton> &photons,
+                               const float radius,
+                               const float intensity_scale)
 {
   const float cell_size = 2.0f * radius;
   kernel_map_.cell_size_inv = 1.0f / cell_size;
+  /* At 1 exactly Intensity, so the default stays exactly the estimate (photon_gather_write()). */
+  kernel_map_.intensity = (intensity_scale == 1.0f) ? intensity_ : intensity_ * intensity_scale;
 
   /* Volume photons (Volume Caustics) get a grid of their own, with the same cells. The order of
    * each kind is kept, so the grids don't depend on the other kind. */

@@ -135,8 +135,13 @@ class PhotonCausticsPass {
     return volume_store_probability_;
   }
 
-  /* Take the photons of this pass and build the grid for gather radius `radius`. */
-  void build(vector<KernelPhoton> &photons, float radius);
+  /* Take the photons of this pass and build the grid for gather radius `radius`. With
+   * `intensity_scale` the photons' light is scaled (a pass that kept the photons of its first
+   * paths only, PathTraceWorkCPU::trace_photons()). */
+  void build(vector<KernelPhoton> &photons, float radius, float intensity_scale = 1.0f);
+
+  /* Host memory the photon map holds, in bytes. */
+  size_t memory_size() const;
 
   /* The map's gather parameters for radius `radius` (those build() sets besides the photons and
    * the grid), for a map built on the GPU (PhotonCausticsGPU). */
@@ -156,6 +161,8 @@ class PhotonCausticsPass {
   vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;
   bool casters_selected_ = false;
+  /* Intensity (PhotonCausticsParams), before a pass's scale (build()). */
+  float intensity_ = 1.0f;
   /* The world among the emitters, and its background light (KernelPhotonEmit). */
   int world_emitter_ = -1;
   int world_light_ = LAMP_NONE;

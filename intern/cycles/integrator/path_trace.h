@@ -328,7 +328,8 @@ class PathTrace {
   PhotonCausticsParams photon_caustics_params_;
   PhotonCausticsPass photon_caustics_pass_;
   vector<KernelPhoton> photon_caustics_buffer_;
-  /* The GPU photon memory was too small for a pass: logged once (path_trace_photon_caustics()). */
+  /* The photon memory (the GPU's, or the host's on the CPU) was too small for a pass: logged once
+   * (path_trace_photon_caustics()). */
   bool photon_caustics_dropped_logged_ = false;
 
   /* State which is common for all the steps of the render work.

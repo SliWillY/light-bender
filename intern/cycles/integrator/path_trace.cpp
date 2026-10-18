@@ -22,9 +22,11 @@
 #include "util/progress.h"
 #include "util/scoped_defer.h"
 #include "util/string.h"
+#include "util/system.h"
 #include "util/tbb.h"
 #include "util/time.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -516,6 +518,34 @@ void PathTrace::path_trace(RenderWork &render_work)
       render_work, time_dt() - start_time, is_cancel_requested());
 }
 
+/* Host memory per photon a CPU photon pass keeps, at its peak: the pass's photons (60 bytes), the
+ * map's sorted copy (60), the grid build's slots and slot table (up to 36), and room for the
+ * buffers' growth. */
+#define PHOTON_CPU_PEAK_BYTES_PER_PHOTON 192
+
+/* The most photons one CPU photon pass keeps (PathTraceWorkCPU::trace_photons()): what half of
+ * the free host memory holds, beside the photon memory held already (`held_bytes`, which the next
+ * pass reuses), so that a pass of up to 2^30 paths can't take all of it. At least what one chunk
+ * of the trace can store. CYCLES_PHOTON_CPU_MEMORY sets a budget in MB instead (a debug setting,
+ * as CYCLES_PHOTON_GPU_MEMORY on the GPU). */
+static size_t photon_cpu_max_stored(const size_t held_bytes)
+{
+  size_t budget;
+  if (const char *budget_mb = getenv("CYCLES_PHOTON_CPU_MEMORY")) {
+    budget = size_t(std::max(atoll(budget_mb), 1LL)) << 20;
+  }
+  else {
+    size_t available = system_available_ram();
+    if (available == 0) {
+      available = system_physical_ram() / 2;
+    }
+    budget = available / 2 + held_bytes;
+  }
+  const size_t min_photons = size_t(1024) *
+                             (PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH);
+  return std::max(budget / PHOTON_CPU_PEAK_BYTES_PER_PHOTON, min_photons);
+}
+
 void PathTrace::set_photon_caustics_params(const PhotonCausticsParams &params)
 {
   photon_caustics_params_ = params;
@@ -646,6 +676,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     i += num_maps;
   }
 
+  /* On the CPU a pass keeps at most the photons the host memory for photons holds. */
+  const size_t max_cpu_photons = map_on_device ?
+                                     0 :
+                                     photon_cpu_max_stored(photon_caustics_buffer_.capacity() *
+                                                               sizeof(KernelPhoton) +
+                                                           photon_caustics_pass_.memory_size());
+  if (!map_on_device) {
+    LOG_DEBUG << "Caustic photons: at most " << max_cpu_photons << " photons kept per pass";
+  }
   for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
@@ -668,12 +707,28 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     photon_caustics_buffer_.clear();
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
+    int paths_kept = num_paths;
     if (emit.num_lights > 0) {
-      num_capped_pass = path_trace_work->trace_photons(emit, num_paths, photon_caustics_buffer_);
+      num_capped_pass = path_trace_work->trace_photons(
+          emit, num_paths, max_cpu_photons, photon_caustics_buffer_, paths_kept);
     }
     if (render_cancel_.is_requested) {
       /* The photon trace stopped part way: no grid and no sample for this pass. */
       break;
+    }
+    float intensity_scale = 1.0f;
+    if (emit.num_lights > 0 && paths_kept < num_paths) {
+      /* The host memory for photons holds fewer than the pass stores: the photons of its first
+       * paths are kept, their light scaled to the whole pass, as on the GPU
+       * (PhotonCausticsGPU::trace_pass()). */
+      intensity_scale = (paths_kept > 0) ? float(num_paths) / float(paths_kept) : 0.0f;
+      if (!photon_caustics_dropped_logged_) {
+        LOG_WARNING << "Caustic photons: pass " << pass << " stores more than the "
+                    << max_cpu_photons
+                    << " photons the host memory for photons holds: the photons of its first "
+                    << paths_kept << " of " << num_paths << " paths are kept, scaled to the pass";
+        photon_caustics_dropped_logged_ = true;
+      }
     }
     num_stored += photon_caustics_buffer_.size();
     num_capped += num_capped_pass;
@@ -696,7 +751,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       }
     }
     photon_caustics_pass_.build(photon_caustics_buffer_,
-                                PhotonCausticsPass::pass_radius(photon_caustics_params_, pass));
+                                PhotonCausticsPass::pass_radius(photon_caustics_params_, pass),
+                                intensity_scale);
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
     photon_time += time_dt() - photon_start_time;

@@ -17,6 +17,7 @@
 #  include "util/windows.h"
 #elif defined(__APPLE__)
 #  include <cstdint>
+#  include <mach/mach.h>
 #  include <sys/ioctl.h>
 #  include <sys/resource.h>
 #  include <sys/sysctl.h>
@@ -24,6 +25,7 @@
 #  include <unistd.h>
 #else
 #  include <cstdint>
+#  include <cstdio>
 #  include <sys/ioctl.h>
 #  include <sys/resource.h>
 #  include <unistd.h>
@@ -261,6 +263,46 @@ size_t system_physical_ram()
   size_t ps = sysconf(_SC_PAGESIZE);
   size_t pn = sysconf(_SC_PHYS_PAGES);
   return ps * pn;
+#endif
+}
+
+size_t system_available_ram()
+{
+#ifdef _WIN32
+  MEMORYSTATUSEX ram;
+  ram.dwLength = sizeof(ram);
+  if (!GlobalMemoryStatusEx(&ram)) {
+    return 0;
+  }
+  return ram.ullAvailPhys;
+#elif defined(__APPLE__)
+  /* Free and inactive pages: what the system gives an allocation without swapping. */
+  vm_statistics64_data_t stats;
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_statistics64(
+          mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) !=
+      KERN_SUCCESS)
+  {
+    return 0;
+  }
+  return (size_t(stats.free_count) + size_t(stats.inactive_count)) * size_t(vm_page_size);
+#else
+  /* MemAvailable counts the page cache that can be dropped; free pages only if it's missing. */
+  if (FILE *f = fopen("/proc/meminfo", "r")) {
+    char line[256];
+    unsigned long long kb = 0;
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f)) {
+      found = sscanf(line, "MemAvailable: %llu kB", &kb) == 1;
+    }
+    fclose(f);
+    if (found) {
+      return size_t(kb) * 1024;
+    }
+  }
+  const long ps = sysconf(_SC_PAGESIZE);
+  const long pn = sysconf(_SC_AVPHYS_PAGES);
+  return (ps > 0 && pn > 0) ? size_t(ps) * size_t(pn) : 0;
 #endif
 }
 

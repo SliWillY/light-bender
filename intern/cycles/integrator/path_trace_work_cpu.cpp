@@ -466,55 +466,91 @@ void PathTraceWorkCPU::guiding_push_sample_data_to_global_storage(ThreadKernelGl
 
 int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
                                     const int num_paths,
-                                    vector<KernelPhoton> &photons)
+                                    const size_t max_photons,
+                                    vector<KernelPhoton> &photons,
+                                    int &r_paths_kept)
 {
-  /* Fixed chunks, concatenated in chunk order: the result does not depend on the number of
-   * threads or on scheduling. */
+  /* Fixed chunks, appended in chunk order: the result does not depend on the number of threads or
+   * on scheduling. The chunks are traced in waves, so that a pass that stores more than
+   * max_photons keeps the photons of its first chunks that fit (its first paths, as on the GPU)
+   * without holding many more at once: the first wave is as large as fits at the per-path limit,
+   * at most 256 chunks (a whole pass of the default size), the next ones as large as a quarter of
+   * the room left holds at the photons per chunk so far. Without the cap every chunk is kept, in
+   * the same order as in one wave. */
   constexpr int chunk_size = 1024;
   constexpr int max_photons_per_path = PHOTON_MAX_STORED_PER_PATH +
                                        PHOTON_MAX_VOLUME_STORED_PER_PATH;
+  constexpr size_t max_first_wave = 256;
   const int num_chunks = divide_up(num_paths, chunk_size);
-  vector<vector<KernelPhoton>> chunk_photons(num_chunks);
-  /* Paths that the kernel ended with a full buffer and light left to store. */
-  vector<int> chunk_num_capped(num_chunks, 0);
+  const size_t first_photon = photons.size();
+  r_paths_kept = num_paths;
+  int num_capped = 0;
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
-  local_arena.execute([&]() {
-    parallel_for(0, num_chunks, [&](const int chunk) {
-      if (is_cancel_requested()) {
-        return;
-      }
-      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*kernel_thread_globals_);
-      IntegratorStateCPU state = {};
-      KernelPhoton path_photons[max_photons_per_path];
-      vector<KernelPhoton> &out = chunk_photons[chunk];
+  int wave = int(std::clamp(
+      max_photons / (size_t(chunk_size) * max_photons_per_path), size_t(1), max_first_wave));
+  for (int first_chunk = 0; first_chunk < num_chunks;) {
+    const int num_wave = min(wave, num_chunks - first_chunk);
+    vector<vector<KernelPhoton>> chunk_photons(num_wave);
+    /* Paths that the kernel ended with a full buffer and light left to store. */
+    vector<int> chunk_num_capped(num_wave, 0);
 
-      const int begin = chunk * chunk_size;
-      const int end = min(begin + chunk_size, num_paths);
-      for (int i = begin; i < end; i++) {
-        bool capped = false;
-        const int num = kernels_.integrator_photon_trace(
-            kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path, &capped);
-        out.insert(out.end(), path_photons, path_photons + num);
-        if (capped) {
-          chunk_num_capped[chunk]++;
+    local_arena.execute([&]() {
+      parallel_for(0, num_wave, [&](const int c) {
+        if (is_cancel_requested()) {
+          return;
         }
-      }
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(
+            *kernel_thread_globals_);
+        IntegratorStateCPU state = {};
+        KernelPhoton path_photons[max_photons_per_path];
+        vector<KernelPhoton> &out = chunk_photons[c];
+
+        const int begin = (first_chunk + c) * chunk_size;
+        const int end = min(begin + chunk_size, num_paths);
+        for (int i = begin; i < end; i++) {
+          bool capped = false;
+          const int num = kernels_.integrator_photon_trace(
+              kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path, &capped);
+          out.insert(out.end(), path_photons, path_photons + num);
+          if (capped) {
+            chunk_num_capped[c]++;
+          }
+        }
+      });
     });
-  });
+    if (is_cancel_requested()) {
+      break;
+    }
 
-  size_t total = photons.size();
-  for (const vector<KernelPhoton> &chunk : chunk_photons) {
-    total += chunk.size();
-  }
-  photons.reserve(total);
-  for (const vector<KernelPhoton> &chunk : chunk_photons) {
-    photons.insert(photons.end(), chunk.begin(), chunk.end());
-  }
+    /* The wave's chunks in order, as many as fit. */
+    size_t total = photons.size();
+    int num_fitting = 0;
+    while (num_fitting < num_wave &&
+           total - first_photon + chunk_photons[num_fitting].size() <= max_photons)
+    {
+      total += chunk_photons[num_fitting].size();
+      num_fitting++;
+    }
+    if (photons.capacity() < total) {
+      /* With room to grow, within the cap: few reallocations over the waves. */
+      photons.reserve(std::min(std::max(total, photons.capacity() + photons.capacity() / 2),
+                               first_photon + max_photons));
+    }
+    for (int c = 0; c < num_fitting; c++) {
+      photons.insert(photons.end(), chunk_photons[c].begin(), chunk_photons[c].end());
+      num_capped += chunk_num_capped[c];
+    }
+    if (num_fitting < num_wave) {
+      r_paths_kept = (first_chunk + num_fitting) * chunk_size;
+      break;
+    }
+    first_chunk += num_wave;
 
-  int num_capped = 0;
-  for (const int chunk_capped : chunk_num_capped) {
-    num_capped += chunk_capped;
+    const double photons_per_chunk = double(photons.size() - first_photon) / double(first_chunk);
+    const double room = double(max_photons - (photons.size() - first_photon));
+    wave = int(
+        std::clamp(room / (4.0 * std::max(photons_per_chunk, 1.0)), 1.0, double(num_chunks)));
   }
   return num_capped;
 }
