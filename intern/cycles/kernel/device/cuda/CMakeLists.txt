@@ -306,6 +306,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
   endfunction()
 
   set(prev_arch "none")
+  set(prev_photon_arch "none")
   foreach(arch ${CYCLES_CUDA_BINARIES_ARCH})
     if("${arch}" MATCHES ".*_3.")
       message(STATUS "CUDA binaries for ${arch} are no longer supported, skipped.")
@@ -317,7 +318,21 @@ if(WITH_CYCLES_CUDA_BINARIES)
 
       # Compile regular kernel
       cycles_cuda_kernel_add(${arch} ${prev_arch} kernel "" "${cuda_sources}" FALSE)
-      cycles_cuda_kernel_add(${arch} ${prev_arch} kernel_photon "" "${cuda_photon_sources}" FALSE)
+
+      # The caustic photon pass's kernels need Turing (compute capability 7.5) or newer: their
+      # sort uses warp match instructions that older cards lack. Cards without a photon binary
+      # render without the photon pass (OptiXDevice::has_photon_caustics_kernels()).
+      string(REGEX REPLACE "^(sm|compute)_([0-9]+).*$" "\\2" _photon_arch_version "${arch}")
+      if(_photon_arch_version GREATER_EQUAL 75)
+        cycles_cuda_kernel_add(
+          ${arch} ${prev_photon_arch} kernel_photon "" "${cuda_photon_sources}" FALSE)
+        if(WITH_CYCLES_CUDA_BUILD_SERIAL)
+          set(prev_photon_arch ${arch})
+        endif()
+      else()
+        message(STATUS "Cycles CUDA: no caustic photon kernels for ${arch} (Turing, sm_75, and newer only)")
+      endif()
+      unset(_photon_arch_version)
 
       if(WITH_CYCLES_CUDA_BUILD_SERIAL)
         set(prev_arch ${arch})

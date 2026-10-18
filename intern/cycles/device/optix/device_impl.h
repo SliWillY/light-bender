@@ -13,6 +13,8 @@
 
 #  include "util/task.h"
 
+#  include <mutex>
+
 CCL_NAMESPACE_BEGIN
 
 class BVHOptiX;
@@ -133,6 +135,10 @@ class OptiXDevice : public CUDADevice {
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
+  /* Caustic photon pass: whether the card and the build have its kernels, found once
+   * (has_photon_caustics_kernels()). */
+  mutable std::once_flag photon_kernels_once_;
+  mutable bool photon_kernels_available_ = false;
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
@@ -151,6 +157,8 @@ class OptiXDevice : public CUDADevice {
   bool load_kernels(uint64_t kernel_features) override;
 
   bool load_osl_kernels() override;
+
+  bool has_photon_caustics_kernels() const override;
 
   bool build_optix_bvh(BVHOptiX *bvh,
                        OptixBuildOperation operation,

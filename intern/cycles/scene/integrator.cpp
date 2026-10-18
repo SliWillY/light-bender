@@ -24,6 +24,8 @@
 #include "util/task.h"
 #include "util/time.h"
 
+#include <atomic>
+
 CCL_NAMESPACE_BEGIN
 
 /* Halton sequence generator using only integer numbers.
@@ -589,15 +591,20 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
                photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {
-    /* Logged once per reason. */
-    static int logged_reason = 0;
+    /* Logged once per reason; scene updates of several sessions can get here at once. */
+    static std::atomic<int> logged_reason{0};
     const int reason = scene_uses_osl_ ? 1 : 2;
-    if (logged_reason != reason) {
-      logged_reason = reason;
+    if (logged_reason.exchange(reason) != reason) {
       LOG_WARNING << "Caustic photons: off on the GPU in a scene "
                   << (scene_uses_osl_ ? "with Open Shading Language" : "with a volume shader")
                   << " (not supported there yet); the scene renders as without them";
     }
+  }
+  /* On the GPU the card and the build must also have the photon pass's kernels: Turing and newer
+   * cards (decision D52). Without them the scene renders as without the pass, and the device logs
+   * why. */
+  if (params.use && device->info.type == DEVICE_OPTIX && !device->has_photon_caustics_kernels()) {
+    params.use = false;
   }
   /* At most 2^30 photon paths per pass (photon path indices are 32-bit, decision D50). */
   params.num_photons = min(photon_caustics_photons, 1 << 30);

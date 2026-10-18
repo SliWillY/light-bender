@@ -65,8 +65,9 @@ class CUDADevice : public GPUDevice {
   string compile_kernel(const string &cflags, const char *name, bool optix = false);
 
   bool load_kernels(uint64_t kernel_features) override;
-  /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once. */
-  bool load_photon_kernels();
+  /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once, compiled for
+   * kernel_features where kernels compile at run time. */
+  bool load_photon_kernels(uint64_t kernel_features);
   /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
   void photon_set_maps(const void *host, size_t size);
   void reserve_local_memory(uint64_t kernel_features);

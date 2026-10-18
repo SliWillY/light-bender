@@ -207,6 +207,14 @@ class Device {
     return true;
   }
 
+  /* The caustic photon pass on this GPU: whether the card and the build have its kernels
+   * (OptiXDevice). Without them the scene renders as without the photon pass. Logs the reason
+   * once if not. */
+  virtual bool has_photon_caustics_kernels() const
+  {
+    return false;
+  }
+
   /* Request cancellation of any long-running work. */
   virtual void cancel() {}
 

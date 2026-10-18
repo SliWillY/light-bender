@@ -487,7 +487,7 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   return (result == CUDA_SUCCESS);
 }
 
-bool CUDADevice::load_photon_kernels()
+bool CUDADevice::load_photon_kernels(const uint64_t kernel_features)
 {
   if (cuPhotonModule) {
     return true;
@@ -495,7 +495,8 @@ bool CUDADevice::load_photon_kernels()
   if (cuContext == nullptr) {
     return false;
   }
-  const string cubin = compile_kernel(compile_kernel_get_common_cflags(0), "kernel_photon");
+  const string cubin = compile_kernel(compile_kernel_get_common_cflags(kernel_features),
+                                      "kernel_photon");
   if (cubin.empty()) {
     return false;
   }
