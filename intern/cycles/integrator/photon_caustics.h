@@ -80,6 +80,8 @@ struct PhotonCausticsParams {
 
 /* What one photon pass on the GPU did (PhotonCausticsGPU::trace_pass()). */
 struct PhotonPassGPUStats {
+  /* Photon paths traced (none without an emitter). */
+  int num_paths = 0;
   /* Photons in the pass's map. */
   size_t num_stored = 0;
   /* Photons the pass stored beyond what the photon memory holds, left out: the map then has the

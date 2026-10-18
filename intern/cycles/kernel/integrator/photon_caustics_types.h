@@ -311,12 +311,41 @@ struct KernelPhotonMap {
     const ccl_global KernelPhoton &name = (map)->photons[(k)]
 #endif
 
-/* The pass's photon map: the CPU's kernel globals, on OptiX a launch parameter
- * (kernel/device/optix/kernel_photon.cu). */
+/* The photon maps of one render call on the GPU, one per sample: sample s of the call gathers from
+ * maps[s - first_sample], the map of its own photon pass (PhotonCausticsGPU). */
+struct KernelPhotonMapsGPU {
+  const KernelPhotonMap *maps = nullptr;
+  uint first_sample = 0;
+  uint num_maps = 0;
+};
+
+ccl_device_inline const ccl_global KernelPhotonMap *photon_gpu_map(
+    const ccl_global KernelPhotonMapsGPU *maps, const uint sample)
+{
+  if (maps == nullptr || maps->num_maps == 0) {
+    return nullptr;
+  }
+  /* Modulo the maps: with adaptive sampling a pixel's sample index is its own sample count
+   * (film_write_sample()), which trails the call's samples once the pixel has skipped some (it had
+   * converged, then was found unconverged again). Its samples in the call are still consecutive,
+   * so they take different maps, as every pixel's do. */
+  const int num_maps = int(maps->num_maps);
+  int i = (int(sample) - int(maps->first_sample)) % num_maps;
+  if (i < 0) {
+    i += num_maps;
+  }
+  return &maps->maps[i];
+}
+
+/* The photon map of the camera path in `state`: on the CPU the pass's, in the kernel globals; on
+ * OptiX that of the path's sample, from a launch parameter (kernel/device/optix/kernel_photon.cu).
+ */
 #ifdef __KERNEL_OPTIX__
-#  define photon_kernel_map(kg) ((const ccl_global KernelPhotonMap *)kernel_params.photon_map)
+#  define photon_kernel_map(kg, state) \
+    photon_gpu_map((const ccl_global KernelPhotonMapsGPU *)kernel_params.photon_map, \
+                   INTEGRATOR_STATE(state, path, sample))
 #else
-#  define photon_kernel_map(kg) ((kg)->photon_map)
+#  define photon_kernel_map(kg, state) ((kg)->photon_map)
 #endif
 
 /* Photons one path keeps in its own slots of a GPU batch (KernelPhotonBatch); the others go to the

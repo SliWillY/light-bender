@@ -256,26 +256,43 @@ PHOTON_GPU_KERNEL(photon_batch_compact)(const KernelPhotonGPU *slots,
 
 /* --------------------------------------------------------------------------------------------
  * Hash grid over the pass's photons, as PhotonCausticsPass::build() builds it on the CPU: slot
- * keys and their counts, the sort by slot (stable, so each slot's photons stay in path order), the
- * photons gathered into slot order. */
+ * keys, the sort by slot (stable, so each slot's photons stay in path order), the photons gathered
+ * into slot order, and the slot starts from the sorted keys. */
 
 PHOTON_GPU_KERNEL(photon_grid_keys)(const KernelPhotonGPU *photons,
                                     const uint n,
                                     const float cell_size_inv,
                                     const uint table_mask,
                                     uint *keys,
-                                    uint *values,
-                                    uint *slot_counts)
+                                    uint *values)
 {
   const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
   if (index >= n) {
     return;
   }
-  const uint slot = photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
-                                     table_mask);
-  keys[index] = slot;
+  keys[index] = photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
+                                 table_mask);
   values[index] = uint(index);
-  atomicAdd(&slot_counts[slot], 1u);
+}
+
+/* Slot starts from the n sorted slot keys: cell_start[s] is the number of photons in slots below
+ * s, for s from 0 to num_slots (whose entry is n). Thread i writes the entries of the slots after
+ * the slot of photon i - 1 up to that of photon i, thread n those after the last photon's: each
+ * entry once, as an exclusive scan of the slot counts gives them. */
+PHOTON_GPU_KERNEL(photon_grid_cells)(const uint *sorted_keys,
+                                     const uint n,
+                                     const uint num_slots,
+                                     uint *cell_start)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index > n) {
+    return;
+  }
+  const uint first = (index == 0) ? 0u : sorted_keys[index - 1] + 1u;
+  const uint last = (index == n) ? num_slots : sorted_keys[index];
+  for (uint s = first; s <= last; s++) {
+    cell_start[s] = uint(index);
+  }
 }
 
 PHOTON_GPU_KERNEL(photon_grid_gather)(const KernelPhotonGPU *in,

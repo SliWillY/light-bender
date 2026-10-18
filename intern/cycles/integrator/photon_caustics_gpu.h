@@ -22,33 +22,54 @@ class DeviceQueue;
  * photon module (kernel/device/optix/kernel_photon.cu), the ordering and the grid in the CUDA
  * photon kernels (kernel/device/cuda/kernel_photon.cu).
  *
- * Memory: the batch's path slots and the pass's photon arrays are allocated by reserve() before
- * the integrator states, which then take what is left (decision D50). A pass that stores more
- * photons than the arrays hold grows them if the device has the memory, and is traced again;
- * otherwise it keeps the photons of its first paths, scaled to the whole pass
- * (PhotonPassGPUStats).
+ * One render call renders several samples, each gathering from its own pass's map: the passes are
+ * traced first and their maps kept side by side in the map memory (begin_maps(), build_map(),
+ * use_maps()), as many as it holds, so the camera samples of the call run together as in a render
+ * without photons. The estimator is the same as with one pass per call.
+ *
+ * Memory: the batch's path slots, the pass's photon arrays and the map memory are allocated by
+ * reserve() before the integrator states, which then take what is left (decision D50). A pass
+ * that stores more photons than the arrays hold grows them if the device has the memory, and is
+ * traced again; otherwise it keeps the photons of its first paths, scaled to the whole pass
+ * (PhotonPassGPUStats). The map memory holds at least one pass's map: with less room for more,
+ * every call renders one sample (logged).
  */
 class PhotonCausticsGPU {
  public:
   PhotonCausticsGPU(Device *device, DeviceQueue *queue);
   ~PhotonCausticsGPU();
 
-  /* Allocate the memory of passes of `num_paths` photon paths: the batch slots and the photon
-   * arrays for a first estimate of the stored photons. Call before the integrator states are
-   * allocated; later calls only grow the batch slots for more paths. */
+  /* Allocate the memory of passes of `num_paths` photon paths: the batch slots, the photon arrays
+   * for a first estimate of the stored photons and the map memory. Call before the integrator
+   * states are allocated; later calls only grow the batch slots for more paths. */
   void reserve(int num_paths);
 
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
-   * integrator states, which the trace uses as scratch), and build its grid with the gather
-   * parameters of `map` (PhotonCausticsPass::map_params()). The map is then in the launch
-   * parameters for the camera samples of the pass. With `emitters_changed` the emitter arrays that
-   * `emit` points to are uploaded first. Returns false if the device has an error. */
+   * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
+   * the gather parameters of `map` (PhotonCausticsPass::map_params()). With `emitters_changed` the
+   * emitter arrays that `emit` points to are uploaded first. Returns false if the device has an
+   * error. */
   bool trace_pass(const KernelPhotonEmit &emit,
                   bool emitters_changed,
                   int num_paths,
                   int max_batch_paths,
                   const KernelPhotonMap &map,
                   PhotonPassGPUStats &stats);
+
+  /* The maps of one render call. begin_maps() drops the last call's. build_map() builds the grid
+   * of the pass traced last as the call's next map, if the map memory has room for it beside the
+   * call's other maps, and returns whether it did; the pass is kept otherwise, and the next call's
+   * first build_map() builds it. use_maps() puts the call's maps in the launch parameters: map k
+   * for sample first_sample + k. */
+  void begin_maps();
+  bool build_map(PhotonPassGPUStats &stats);
+  void use_maps(int first_sample);
+  int num_maps() const
+  {
+    return num_maps_;
+  }
+  /* Most maps, so passes, in one render call. */
+  int max_maps() const;
 
   /* No photon map for the next samples. */
   void clear_map();
@@ -66,8 +87,12 @@ class PhotonCausticsGPU {
                    PhotonPassGPUStats &stats,
                    size_t &r_num_stored,
                    bool &r_overflow_full);
-  void build_grid(size_t num_photons, const KernelPhotonMap &map);
-  void upload_map(const KernelPhotonMap &map, size_t num_photons, uint table_mask);
+  /* The grid over the pass's num_photons photons into the map memory at map_photons_used_ and
+   * map_cells_used_, with `table_size` slots. */
+  void build_grid(size_t num_photons, size_t table_size);
+  /* Grow the map memory to hold `num_photons` photons and `num_cells` slot entries. Only while it
+   * holds no map. */
+  bool alloc_map_memory(size_t num_photons, size_t num_cells);
 
   /* Exclusive scan of n uints from `in` to `out` (in place allowed). */
   void scan(device_ptr in, device_ptr out, int n, int level = 0);
@@ -122,23 +147,36 @@ class PhotonCausticsGPU {
   size_t memory_budget_ = 0;
   size_t overflow_capacity_ = 0;
 
-  /* The pass's photons in path order, then sorted by slot; the sort's keys and values; the slot
-   * counts and starts. */
+  /* The pass's photons in path order, and the grid sort's keys and values. */
   device_only_memory<KernelPhotonGPU> pass_photons_;
-  device_only_memory<KernelPhotonGPU> sorted_photons_;
   device_only_memory<uint> keys_;
   device_only_memory<uint> keys_b_;
   device_only_memory<uint> values_;
   device_only_memory<uint> values_b_;
-  device_only_memory<uint> cell_start_;
   size_t capacity_ = 0;
+  /* The pass traced last, until build_map(): its photons and its map's gather parameters. */
+  size_t pending_photons_ = 0;
+  KernelPhotonMap pending_map_;
+  bool has_pending_ = false;
+
+  /* Map memory: the maps of the render call side by side, each its photons sorted by slot and
+   * its slot starts. */
+  device_only_memory<KernelPhotonGPU> map_photons_;
+  device_only_memory<uint> map_cells_;
+  size_t map_photons_used_ = 0;
+  size_t map_cells_used_ = 0;
+  int num_maps_ = 0;
+  /* A render call with room for one map only was logged. */
+  bool logged_one_map_ = false;
 
   /* Scratch of scan() per recursion level, and the sort's digit histograms. */
   vector<unique_ptr<device_only_memory<uint>>> scan_block_sums_;
   device_only_memory<uint> histogram_;
 
-  /* The map the gather reads (KernelPhotonMap with device pointers). */
-  device_vector<KernelPhotonMap> map_;
+  /* The call's maps (KernelPhotonMap with device pointers) and their table, which the gather
+   * reads. */
+  device_vector<KernelPhotonMap> maps_;
+  device_vector<KernelPhotonMapsGPU> maps_table_;
 };
 
 CCL_NAMESPACE_END

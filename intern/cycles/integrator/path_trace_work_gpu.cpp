@@ -1421,6 +1421,30 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
       emit, emitters_changed, num_paths, max_num_paths_, map, stats);
 }
 
+void PathTraceWorkGPU::photon_begin_device_maps()
+{
+  if (photon_caustics_) {
+    photon_caustics_->begin_maps();
+  }
+}
+
+bool PathTraceWorkGPU::photon_build_device_map(PhotonPassGPUStats &stats)
+{
+  return photon_caustics_ && photon_caustics_->build_map(stats);
+}
+
+int PathTraceWorkGPU::photon_max_device_maps() const
+{
+  return photon_caustics_ ? photon_caustics_->max_maps() : 1;
+}
+
+void PathTraceWorkGPU::photon_use_device_maps(const int first_sample)
+{
+  if (photon_caustics_) {
+    photon_caustics_->use_maps(first_sample);
+  }
+}
+
 void PathTraceWorkGPU::photon_clear_device_map()
 {
   if (photon_caustics_) {

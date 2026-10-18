@@ -3062,7 +3062,7 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     const ccl_private RNGState *rng_state,
     ccl_global float *ccl_restrict render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
   if (map == nullptr || map->num_volume_photons == 0) {
     return;
   }

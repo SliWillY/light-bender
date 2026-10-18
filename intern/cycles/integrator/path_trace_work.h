@@ -179,9 +179,11 @@ class PathTraceWork {
   /* Photon map used by the camera paths of the next samples (nullptr: none). */
   virtual void set_photon_map(const KernelPhotonMap * /*map*/) {}
 
-  /* Caustic photon pass on the device (the GPU's): photon_pass_device() traces a pass and builds
-   * its map there, used by the camera paths of the next samples; trace_photons() and
-   * set_photon_map() are not used. */
+  /* Caustic photon pass on the device (the GPU's): the maps stay on the device, several per render
+   * call, one for each sample (PhotonCausticsGPU). photon_pass_device() traces a pass,
+   * photon_build_device_map() builds its map as the call's next one, photon_use_device_maps()
+   * hands the call's maps to the camera paths of its samples; trace_photons() and set_photon_map()
+   * are not used. */
   virtual bool photon_map_on_device() const
   {
     return false;
@@ -189,7 +191,7 @@ class PathTraceWork {
   /* Reserve the photon pass's memory for passes of `num_paths` photon paths. Called before
    * alloc_work_memory(), so that the integrator states take what is left. */
   virtual void photon_reserve(const int /*num_paths*/) {}
-  /* Trace pass `emit` of `num_paths` photon paths and build its map with the gather parameters of
+  /* Trace pass `emit` of `num_paths` photon paths, to be built with the gather parameters of
    * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
    * Returns false on a device error. */
   virtual bool photon_pass_device(const KernelPhotonEmit & /*emit*/,
@@ -200,7 +202,23 @@ class PathTraceWork {
   {
     return false;
   }
-  /* No photon map for the next samples (photon_pass_device()). */
+  /* Drop the maps of the last render call. */
+  virtual void photon_begin_device_maps() {}
+  /* Build the map of the pass traced last as the render call's next map. False if the device's map
+   * memory has no room for it beside the call's other maps: the next call's first build takes it.
+   */
+  virtual bool photon_build_device_map(PhotonPassGPUStats & /*stats*/)
+  {
+    return false;
+  }
+  /* Most maps in one render call. */
+  virtual int photon_max_device_maps() const
+  {
+    return 1;
+  }
+  /* The call's maps for its samples: map k for sample first_sample + k. */
+  virtual void photon_use_device_maps(int /*first_sample*/) {}
+  /* No photon map for the next samples. */
   virtual void photon_clear_device_map() {}
 
  protected:

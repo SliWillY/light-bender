@@ -585,7 +585,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
                                                          ccl_global float *ccl_restrict
                                                              render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
   if (map == nullptr || map->num_photons == 0 || !photon_shader_has_diffuse(sd)) {
     return;
   }
@@ -747,7 +747,7 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
                                                         ccl_global float *ccl_restrict
                                                             render_buffer)
 {
-  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg);
+  const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
   if (map == nullptr || map->num_volume_photons == 0) {
     return;
   }

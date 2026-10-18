@@ -556,7 +556,98 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   size_t num_capped = 0;
   float min_volume_store_probability = 1.0f;
   int num_rendered = 0;
-  for (int i = 0; i < num_samples; i++) {
+  int num_calls = 0;
+
+  /* On the GPU one render call renders several samples (PhotonCausticsGPU): their passes are
+   * traced first, each into a map of its own, as many as the device's map memory holds, and the
+   * samples then render together, each gathering from its own pass's map. A pass whose map didn't
+   * fit beside the others is the first map of the next call. */
+  const int max_device_maps = map_on_device ? path_trace_work->photon_max_device_maps() : 1;
+  bool device_pass_waiting = false;
+  PhotonPassGPUStats stats;
+  for (int i = 0; map_on_device && i < num_samples;) {
+    /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
+     * the scheduled samples finish, since the scheduler has already counted them. */
+    if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
+      break;
+    }
+    const double photon_start_time = time_dt();
+    path_trace_work->photon_begin_device_maps();
+    int num_maps = 0;
+    bool failed = false;
+    while (num_maps < max_device_maps && i + num_maps < num_samples) {
+      const int sample = start_sample + i + num_maps;
+      const int pass = sample - sample_offset + 1;
+      if (!device_pass_waiting) {
+        photon_caustics_pass_.update_volume_budget(
+            pass,
+            num_paths,
+            device_scene_->data.integrator.max_volume_bounce - 1,
+            photon_caustics_pass_.kernel_map()->num_volume_photons);
+        min_volume_store_probability = min(min_volume_store_probability,
+                                           photon_caustics_pass_.volume_store_probability());
+        const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
+            pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
+        if (!path_trace_work->photon_pass_device(
+                emit,
+                i + num_maps == 0,
+                num_paths,
+                photon_caustics_pass_.map_params(
+                    PhotonCausticsPass::pass_radius(photon_caustics_params_, pass)),
+                stats))
+        {
+          failed = true;
+          break;
+        }
+      }
+      if (!path_trace_work->photon_build_device_map(stats)) {
+        /* No room beside the call's other maps: this pass waits for the next call. */
+        failed = (num_maps == 0) || path_trace_work->get_device()->have_error();
+        device_pass_waiting = !failed;
+        break;
+      }
+      device_pass_waiting = false;
+      num_stored += stats.num_stored;
+      num_capped += stats.num_capped;
+      device_totals.num_dropped += stats.num_dropped;
+      device_totals.path_max = max(device_totals.path_max, stats.path_max);
+      device_totals.paths_over += stats.paths_over;
+      device_totals.num_retraced += stats.num_retraced;
+      device_totals.trace_time += stats.trace_time;
+      device_totals.build_time += stats.build_time;
+      LOG_TRACE << "Caustic photon pass " << pass << " (GPU): " << stats.num_paths
+                << " photon paths traced in " << stats.trace_time << " s, " << stats.num_stored
+                << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
+                << " paths at the per-path limit, at most " << stats.path_max
+                << " photons per path";
+      if (stats.num_dropped != 0 && !photon_caustics_dropped_logged_) {
+        /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
+         * their light scaled to the whole pass (PhotonCausticsGPU::trace_pass()). */
+        LOG_WARNING
+            << "Caustic photons: pass " << pass << " stored "
+            << stats.num_stored + stats.num_dropped
+            << " photons, more than the GPU's memory for photons holds: the photons of its "
+            << "first " << stats.paths_kept << " of " << num_paths
+            << " paths are kept, scaled to the pass";
+        photon_caustics_dropped_logged_ = true;
+      }
+      num_maps++;
+      if (render_cancel_.is_requested) {
+        break;
+      }
+    }
+    if (failed || render_cancel_.is_requested) {
+      break;
+    }
+    photon_time += time_dt() - photon_start_time;
+    path_trace_work->photon_use_device_maps(start_sample + i);
+    path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
+    num_rendered += num_maps;
+    num_calls++;
+    i += num_maps;
+  }
+
+  for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
     if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
@@ -575,48 +666,6 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                        photon_caustics_pass_.volume_store_probability());
     const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
-    if (map_on_device) {
-      PhotonPassGPUStats stats;
-      if (!path_trace_work->photon_pass_device(
-              emit,
-              i == 0,
-              num_paths,
-              photon_caustics_pass_.map_params(
-                  PhotonCausticsPass::pass_radius(photon_caustics_params_, pass)),
-              stats))
-      {
-        break;
-      }
-      num_stored += stats.num_stored;
-      num_capped += stats.num_capped;
-      device_totals.num_dropped += stats.num_dropped;
-      device_totals.path_max = max(device_totals.path_max, stats.path_max);
-      device_totals.paths_over += stats.paths_over;
-      device_totals.num_retraced += stats.num_retraced;
-      device_totals.trace_time += stats.trace_time;
-      device_totals.build_time += stats.build_time;
-      LOG_TRACE << "Caustic photon pass " << pass
-                << " (GPU): " << ((emit.num_lights > 0) ? num_paths : 0)
-                << " photon paths traced in " << stats.trace_time << " s, " << stats.num_stored
-                << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
-                << " paths at the per-path limit, at most " << stats.path_max
-                << " photons per path";
-      if (stats.num_dropped != 0 && !photon_caustics_dropped_logged_) {
-        /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
-         * their light scaled to the whole pass (PhotonCausticsGPU::trace_pass()). */
-        LOG_WARNING
-            << "Caustic photons: pass " << pass << " stored "
-            << stats.num_stored + stats.num_dropped
-            << " photons, more than the GPU's memory for photons holds: the photons of its "
-            << "first " << stats.paths_kept << " of " << num_paths
-            << " paths are kept, scaled to the pass";
-        photon_caustics_dropped_logged_ = true;
-      }
-      photon_time += time_dt() - photon_start_time;
-      path_trace_work->render_samples(statistics, sample, 1, sample_offset);
-      num_rendered++;
-      continue;
-    }
     photon_caustics_buffer_.clear();
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
@@ -664,7 +713,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
              << " photons per path, " << device_totals.paths_over << " paths past their "
              << PHOTON_GPU_SLOTS_PER_PATH << " batch slots, " << device_totals.num_retraced
              << " batches or passes traced again, " << device_totals.num_dropped
-             << " photons beyond the photon memory";
+             << " photons beyond the photon memory; " << num_calls
+             << " render calls, maps per call: "
+             << (num_calls ? double(num_rendered) / double(num_calls) : 0.0);
   }
 
   const double work_time = time_dt() - start_time;

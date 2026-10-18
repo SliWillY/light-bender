@@ -49,7 +49,7 @@ bool device_kernel_has_gpu_function(DeviceKernel kernel)
 
 bool device_kernel_is_photon_cuda(DeviceKernel kernel)
 {
-  return (kernel >= DEVICE_KERNEL_PHOTON_SCAN_TILES && kernel <= DEVICE_KERNEL_PHOTON_GRID_GATHER);
+  return (kernel >= DEVICE_KERNEL_PHOTON_SCAN_TILES && kernel <= DEVICE_KERNEL_PHOTON_GRID_CELLS);
 }
 
 const char *device_kernel_as_string(DeviceKernel kernel)
@@ -220,6 +220,8 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_grid_keys";
     case DEVICE_KERNEL_PHOTON_GRID_GATHER:
       return "photon_grid_gather";
+    case DEVICE_KERNEL_PHOTON_GRID_CELLS:
+      return "photon_grid_cells";
 
     case DEVICE_KERNEL_NUM:
       break;
