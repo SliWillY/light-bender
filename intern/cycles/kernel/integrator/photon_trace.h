@@ -1797,11 +1797,12 @@ ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
 }
 
 /* Microfacet closures narrower than this (alpha_x * alpha_y) are sharp lobes unless they are
- * deltas (roughness_is_almost_specular()): weighted as deltas are (see the top). The camera side's
- * evaluation over the photon's sampled pdf has an error of order 1e-7 / alpha^2 (0.1% at roughness
- * 0.1 in a float model of it, -0.36% on the GPU); the delta weight leaves out what the camera
- * side's shading scales by its own angle (below 0.05% for glass at this roughness, Principled's
- * coat albedo more). */
+ * deltas (roughness_is_almost_specular()): weighted as deltas are (see the top). Below it the
+ * camera side's evaluation over even a pdf from evaluation (photon_bsdf_sample_closure()) is off
+ * at refraction, where the two sides' half vectors round differently (+26% at roughness 0.02,
+ * 0.02% at 0.05 in a float model of it); the delta weight leaves out what the camera side's
+ * shading scales by its own angle (below 0.05% for glass at this roughness, Principled's coat
+ * albedo more). */
 #define PHOTON_SHARP_ALPHA_SQUARED 4e-4f
 
 /* Whether sc is a GGX or Beckmann closure (reflection, refraction, glass, thin-glass
@@ -1851,7 +1852,15 @@ ccl_device_inline bool photon_shader_has_sharp(const ccl_private ShaderData *sd)
  * once: a delta or a sharp lobe by its own sample, its value alone over its pick probability times
  * its pdf, the other closures with multiple importance among the closures that aren't sharp lobes
  * (their value then comes from the camera side, which leaves the sharp lobes out too). Every pdf
- * here is from the photon's side. */
+ * here is from the photon's side.
+ *
+ * A picked microfacet closure that is neither a delta nor sharp gets its weight from the camera
+ * side's evaluation, so its own pdf is taken from evaluation too, as the other closures' are. The
+ * sample's pdf has D from the sampled half vector, evaluation from the half vector of the two
+ * directions, and in float the two differ systematically by about 1e-7 / alpha^2 (0.08% at
+ * roughness 0.1 and 0.02% at 0.15 in a float model of it; the GPU's error at 0.1 was three times
+ * that). From evaluation both sides compute D alike, at reflection from the same bits
+ * (H = wi + wo); the pdf is the same function either way. */
 ccl_device int photon_bsdf_sample_closure(KernelGlobals kg,
                                           ccl_private ShaderData *sd,
                                           const ccl_private ShaderClosure *sc,
@@ -1871,6 +1880,15 @@ ccl_device int photon_bsdf_sample_closure(KernelGlobals kg,
     return label;
   }
   bsdf_eval_init(r_eval, sc, *wo, eval * sc->weight);
+  if (!(label & LABEL_SINGULAR) && photon_closure_is_microfacet(sc) &&
+      !photon_closure_is_sharp(sc))
+  {
+    float eval_pdf = 0.0f;
+    bsdf_eval(kg, sd, sc, *wo, &eval_pdf);
+    if (eval_pdf > 0.0f) {
+      *pdf = eval_pdf;
+    }
+  }
 
   if (!split_sharp) {
     /* As surface_shader_bsdf_sample_closure(). */
