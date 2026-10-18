@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 /* The caustic photon pass on OptiX, in a module of its own: photon tracing, and surface shading
- * with the photon gather for camera paths. It is loaded only with KERNEL_FEATURE_PHOTON_CAUSTICS,
- * and only this module has __PHOTON_CAUSTICS__ (kernel/features.h), so the other modules and the
- * CUDA kernels are built as without the photon pass. */
+ * with the photon gather for camera paths at shaders with ray-tracing nodes (other surface shading
+ * with the gather is a CUDA kernel of the photon binary, kernel/device/cuda/kernel_photon.cu). It
+ * is loaded only with KERNEL_FEATURE_PHOTON_CAUSTICS, and only it and that binary have
+ * __PHOTON_CAUSTICS__ (kernel/features.h), so the other modules and the CUDA kernels are built as
+ * without the photon pass. */
 
 #define __KERNEL_OPTIX_PHOTON__
 
@@ -61,18 +63,10 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
   }
 }
 
-/* Surface shading of camera paths with the photon gather: integrator_shade_surface() and its
- * shader ray-tracing variant, which OptiXDeviceQueue::enqueue() runs instead of the CUDA kernels
- * while the photon pass is on. */
-extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_photon()
-{
-  const int global_index = optixGetLaunchIndex().x;
-  const int path_index = (kernel_params.path_index_array) ?
-                             kernel_params.path_index_array[global_index] :
-                             global_index;
-  integrator_shade_surface(nullptr, path_index, kernel_params.render_buffer);
-}
-
+/* Surface shading of camera paths with the photon gather at shaders with ray-tracing nodes
+ * (Ambient Occlusion, Bevel): integrator_shade_surface_raytrace(), which
+ * OptiXDeviceQueue::enqueue() runs instead of the shader ray-tracing module's while the photon
+ * pass is on. */
 extern "C" __global__ void __raygen__kernel_optix_integrator_shade_surface_raytrace_photon()
 {
   const int global_index = optixGetLaunchIndex().x;

@@ -26,14 +26,12 @@ static bool is_optix_specific_kernel(DeviceKernel kernel,
                                      bool osl_camera,
                                      bool photon_shading)
 {
-  /* The caustic photon pass: the photon trace, and surface shading with the gather, run in the
-   * photon module (kernel_photon.cu). */
+  /* The caustic photon pass: the photon trace, and surface shading with the gather and shader
+   * ray-tracing nodes, run in the photon module (kernel_photon.cu). */
   if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE) {
     return true;
   }
-  if (photon_shading && (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE ||
-                         kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE))
-  {
+  if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE) {
     return true;
   }
 #  ifdef WITH_OSL
@@ -68,6 +66,12 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 #  endif
 
   const bool photon_shading = optix_device->use_photon_shading;
+  if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
+    /* The caustic photon pass: surface shading with the gather, a CUDA kernel of the photon
+     * binary (kernel/device/cuda/kernel_photon.cu), compiled as the main binary's. */
+    return CUDADeviceQueue::enqueue(
+        DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON, work_size, args);
+  }
   if (!is_optix_specific_kernel(kernel, osl_shading, osl_camera, photon_shading)) {
     return CUDADeviceQueue::enqueue(kernel, work_size, args);
   }
@@ -128,11 +132,6 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_LIGHT_FORWARD * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE:
-      if (photon_shading) {
-        pipeline = optix_device->pipelines[PIP_PHOTON];
-        sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE_PHOTON * sizeof(SbtRecord);
-        break;
-      }
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE * sizeof(SbtRecord);
       break;

@@ -18,9 +18,10 @@ class DeviceQueue;
 
 /* The caustic photon pass on the GPU (OptiX): each pass is traced on the device in batches of
  * photon paths, its photons are written out in path order and the hash grid is built over them on
- * the device, so the photon map never leaves it. The photon trace and the gather are in OptiX's
- * photon module (kernel/device/optix/kernel_photon.cu), the ordering and the grid in the CUDA
- * photon kernels (kernel/device/cuda/kernel_photon.cu).
+ * the device, so the photon map never leaves it. The photon trace is in OptiX's photon module
+ * (kernel/device/optix/kernel_photon.cu); the ordering, the grid and the surface shading with the
+ * gather in the CUDA photon kernels (kernel/device/cuda/kernel_photon.cu), shading at shaders
+ * with ray-tracing nodes in the photon module.
  *
  * One render call renders several samples, each gathering from its own pass's map: the passes are
  * traced first and their maps kept side by side in the map memory (begin_maps(), build_map(),
@@ -166,8 +167,10 @@ class PhotonCausticsGPU {
   size_t map_photons_used_ = 0;
   size_t map_cells_used_ = 0;
   int num_maps_ = 0;
-  /* A render call with room for one map only was logged. */
+  /* A render call with room for one map only was logged, and the memory the first photon trace
+   * took. */
   bool logged_one_map_ = false;
+  bool first_trace_logged_ = false;
 
   /* Scratch of scan() per recursion level, and the sort's digit histograms. */
   vector<unique_ptr<device_only_memory<uint>>> scan_block_sums_;

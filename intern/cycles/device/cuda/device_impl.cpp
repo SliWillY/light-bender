@@ -512,7 +512,26 @@ bool CUDADevice::load_photon_kernels()
     return false;
   }
   kernels.load_photon(this, cuPhotonModule);
+  /* The photon binary's surface shading reads kernel_params as the main binary's kernels do: a
+   * copy of the main binary's, kept equal by const_copy_to() from here on. */
+  size_t bytes = 0;
+  CUdeviceptr main_kernel_params = 0;
+  cuda_assert(cuModuleGetGlobal(&main_kernel_params, &bytes, cuModule, "kernel_params"));
+  cuda_assert(cuModuleGetGlobal(&photon_kernel_params_, &bytes, cuPhotonModule, "kernel_params"));
+  assert(bytes == sizeof(KernelParamsCUDA));
+  cuda_assert(
+      cuModuleGetGlobal(&photon_kernel_maps_, &bytes, cuPhotonModule, "kernel_photon_maps"));
+  cuda_assert(cuMemcpyDtoD(photon_kernel_params_, main_kernel_params, sizeof(KernelParamsCUDA)));
   return !have_error();
+}
+
+void CUDADevice::photon_set_maps(const void *host, const size_t size)
+{
+  if (photon_kernel_maps_ == 0) {
+    return;
+  }
+  CUDAContextScope scope(this);
+  cuda_assert(cuMemcpyHtoD(photon_kernel_maps_, host, size));
 }
 
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
@@ -791,10 +810,15 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
     scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
   }
 
-  /* Update data storage pointers in launch parameters. */
+  /* Update data storage pointers in launch parameters. The caustic photon pass's binary, while
+   * loaded, gets the same (load_photon_kernels()). */
 #  define KERNEL_DATA_ARRAY(data_type, data_name) \
     if (strcmp(name, #data_name) == 0) { \
       cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
+      if (photon_kernel_params_) { \
+        cuda_assert(cuMemcpyHtoD( \
+            photon_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
+      } \
       return; \
     }
   KERNEL_DATA_ARRAY(KernelData, data)

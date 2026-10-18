@@ -28,8 +28,12 @@ class CUDADevice : public GPUDevice {
   CUdevice cuDevice;
   CUcontext cuContext;
   CUmodule cuModule;
-  /* The caustic photon pass's kernels (load_photon_kernels()), or null. */
+  /* The caustic photon pass's kernels (load_photon_kernels()), or null; their binary's copy of
+   * kernel_params, which const_copy_to() keeps equal to the main binary's, and its pointer to the
+   * photon maps of the render call (photon_set_maps()). */
   CUmodule cuPhotonModule = nullptr;
+  CUdeviceptr photon_kernel_params_ = 0;
+  CUdeviceptr photon_kernel_maps_ = 0;
   bool integrated_gpu = false;
   int pitch_alignment;
   int max_shared_mem_bytes = 0;
@@ -63,6 +67,8 @@ class CUDADevice : public GPUDevice {
   bool load_kernels(uint64_t kernel_features) override;
   /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once. */
   bool load_photon_kernels();
+  /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
+  void photon_set_maps(const void *host, size_t size);
   void reserve_local_memory(uint64_t kernel_features);
 
   /* All memory types. */

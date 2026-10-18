@@ -172,9 +172,11 @@ CCL_NAMESPACE_BEGIN
 /* Caustic photon pass. */
 #  define __PHOTON_CAUSTICS__
 #endif /* !__KERNEL_GPU__ */
-/* On the GPU only in OptiX's photon module (kernel/device/optix/kernel_photon.cu): every other
- * module and the CUDA kernels are built without the photon pass. */
-#if defined(__KERNEL_OPTIX__) && defined(__KERNEL_OPTIX_PHOTON__)
+/* On the GPU only in OptiX's photon module (kernel/device/optix/kernel_photon.cu) and the CUDA
+ * photon kernels (kernel/device/cuda/kernel_photon.cu): every other module and the CUDA kernels
+ * are built without the photon pass. */
+#if (defined(__KERNEL_OPTIX__) && defined(__KERNEL_OPTIX_PHOTON__)) || \
+    (defined(__KERNEL_CUDA__) && defined(__KERNEL_CUDA_PHOTON__))
 #  define __PHOTON_CAUSTICS__
 #endif
 

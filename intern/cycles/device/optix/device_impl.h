@@ -43,7 +43,6 @@ enum {
   PG_RGEN_EVAL_VOLUME_DENSITY,
   /* Caustic photon pass (kernel_photon.cu). */
   PG_RGEN_PHOTON_TRACE,
-  PG_RGEN_SHADE_SURFACE_PHOTON,
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
 
   /* Miss */

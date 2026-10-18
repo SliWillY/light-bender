@@ -401,6 +401,15 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     queue_->zero_to_device(counts_);
     queue_->zero_to_device(overflow_counts_);
 
+    /* The first launch of the photon trace takes local memory for its stack, for every thread the
+     * device can run (logged). */
+    size_t total = 0;
+    size_t free_before = 0;
+    if (!first_trace_logged_) {
+      queue_->synchronize();
+      queue_->memory_info(total, free_before);
+    }
+
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, num_paths, args);
@@ -408,6 +417,15 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     queue_->copy_from_device(counters_);
     if (!queue_->synchronize()) {
       return false;
+    }
+    if (!first_trace_logged_) {
+      size_t free_after = 0;
+      queue_->memory_info(total, free_after);
+      LOG_INFO << "Caustic photons (GPU): the first photon trace took "
+               << string_human_readable_size(
+                      (free_before > free_after) ? free_before - free_after : 0)
+               << " of device memory (its stack)";
+      first_trace_logged_ = true;
     }
     const uint *counters = counters_.data();
     if (counters[PHOTON_GPU_COUNTER_CACHE_MISS] != 0 && attempt < PHOTON_GPU_MAX_CACHE_RETRIES) {

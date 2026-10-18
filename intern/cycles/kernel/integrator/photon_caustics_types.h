@@ -338,12 +338,16 @@ ccl_device_inline const ccl_global KernelPhotonMap *photon_gpu_map(
 }
 
 /* The photon map of the camera path in `state`: on the CPU the pass's, in the kernel globals; on
- * OptiX that of the path's sample, from a launch parameter (kernel/device/optix/kernel_photon.cu).
- */
-#ifdef __KERNEL_OPTIX__
+ * the GPU that of the path's sample, from a launch parameter in OptiX's photon module
+ * (kernel/device/optix/kernel_photon.cu) and a constant in the CUDA photon kernels
+ * (kernel/device/cuda/kernel_photon.cu). */
+#if defined(__KERNEL_OPTIX__)
 #  define photon_kernel_map(kg, state) \
     photon_gpu_map((const ccl_global KernelPhotonMapsGPU *)kernel_params.photon_map, \
                    INTEGRATOR_STATE(state, path, sample))
+#elif defined(__KERNEL_CUDA_PHOTON__)
+#  define photon_kernel_map(kg, state) \
+    photon_gpu_map(kernel_photon_maps, INTEGRATOR_STATE(state, path, sample))
 #else
 #  define photon_kernel_map(kg, state) ((kg)->photon_map)
 #endif

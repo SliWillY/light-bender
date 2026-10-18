@@ -4,19 +4,61 @@
 
 /* CUDA kernels of the caustic photon pass on the GPU, in a binary of their own
  * (kernel_photon_sm_XX.cubin), loaded only with KERNEL_FEATURE_PHOTON_CAUSTICS: putting the photon
- * trace's output in path order and building the hash grid over it (photon_caustics_gpu.cpp). The
- * photon trace itself and the gather run in OptiX's photon module (kernel/device/optix/
- * kernel_photon.cu).
+ * trace's output in path order and building the hash grid over it (photon_caustics_gpu.cpp), and
+ * the surface shading of camera paths with the photon gather. The photon trace itself runs in
+ * OptiX's photon module (kernel/device/optix/kernel_photon.cu), as does shading with shader
+ * ray-tracing nodes.
  *
- * Everything here is integer work on photon records, so the result doesn't depend on thread
- * timing: counts are integer atomics, the sort is a stable LSD radix sort, scans are exact. */
+ * The photon output and the grid are integer work on photon records, so the result doesn't depend
+ * on thread timing: counts are integer atomics, the sort is a stable LSD radix sort, scans are
+ * exact. */
 
 #ifdef __CUDA_ARCH__
 
+/* Only this binary has the photon pass among the CUDA kernels (kernel/features.h). */
+#  define __KERNEL_CUDA_PHOTON__
+
 #  include "kernel/device/cuda/compat.h"
 #  include "kernel/device/cuda/config.h"
+#  include "kernel/device/cuda/globals.h"
+
+#  include "kernel/device/gpu/image.h" /* Texture lookup uses normal CUDA intrinsics. */
 
 #  include "kernel/integrator/photon_caustics_types.h"
+
+/* The photon maps of the render call's samples, for the gather (photon_kernel_map()). Set by the
+ * host with the launch parameters of OptiX's photon module (OptiXDevice::const_copy_to()), as is
+ * this binary's copy of kernel_params, which mirrors the main binary's
+ * (CUDADevice::const_copy_to()). */
+__constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
+
+#  include "kernel/tables.h"
+
+#  include "kernel/integrator/state.h"
+#  include "kernel/integrator/state_flow.h"
+#  include "kernel/integrator/state_util.h"
+
+#  include "kernel/integrator/shade_surface.h"
+
+/* --------------------------------------------------------------------------------------------
+ * Surface shading of camera paths with the photon gather: integrator_shade_surface() as the main
+ * binary's kernel of the same name compiles it (kernel/device/gpu/kernel.h), with the photon pass.
+ * OptiXDeviceQueue::enqueue() runs it instead of that kernel while the photon pass is on. */
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_shade_surface_photon,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_surface(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
 
 /* Threads per block of every kernel here (CUDADeviceKernels::load_photon() launches them so). */
 #  define PHOTON_GPU_BLOCK_SIZE 256

@@ -781,10 +781,6 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     group_descs[PG_RGEN_PHOTON_TRACE].raygen.module = photon_module;
     group_descs[PG_RGEN_PHOTON_TRACE].raygen.entryFunctionName =
         "__raygen__kernel_optix_integrator_photon_trace";
-    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].raygen.module = photon_module;
-    group_descs[PG_RGEN_SHADE_SURFACE_PHOTON].raygen.entryFunctionName =
-        "__raygen__kernel_optix_integrator_shade_surface_photon";
     if (use_shader_raytrace) {
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
@@ -945,12 +941,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 
   if (use_photons) {
     /* Caustic photon pass: the photon trace, and surface shading with the gather for camera paths
-     * (OptiXDeviceQueue::enqueue() runs it instead of the CUDA kernels). Shader ray-tracing nodes
-     * call the direct callables of the shader ray-tracing module from both. */
+     * with shader ray-tracing nodes (OptiXDeviceQueue::enqueue() runs it instead of the shader
+     * ray-tracing module's), which call that module's direct callables. Other surface shading with
+     * the gather is a CUDA kernel of the photon binary. */
     vector<OptixProgramGroup> pipeline_groups;
     pipeline_groups.reserve(NUM_PROGRAM_GROUPS);
     pipeline_groups.push_back(groups[PG_RGEN_PHOTON_TRACE]);
-    pipeline_groups.push_back(groups[PG_RGEN_SHADE_SURFACE_PHOTON]);
     if (use_shader_raytrace) {
       pipeline_groups.push_back(groups[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON]);
       pipeline_groups.push_back(groups[PG_CALL_SVM_AO]);
@@ -970,21 +966,20 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     unsigned int trace_css;
     vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
         pipelines[PIP_PHOTON], pipeline_groups, trace_css);
-    const unsigned int css = std::max({stack_size[PG_RGEN_PHOTON_TRACE].cssRG,
-                                       stack_size[PG_RGEN_SHADE_SURFACE_PHOTON].cssRG,
-                                       stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG}) +
+    const unsigned int css = std::max(stack_size[PG_RGEN_PHOTON_TRACE].cssRG,
+                                      stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG) +
                              link_options.maxTraceDepth * trace_css;
     const unsigned int dss = use_shader_raytrace ? std::max(stack_size[PG_CALL_SVM_AO].dssDC,
                                                             stack_size[PG_CALL_SVM_BEVEL].dssDC) :
                                                    0;
     LOG_INFO << "OptiX: photon pipeline, ray generation stacks "
              << stack_size[PG_RGEN_PHOTON_TRACE].cssRG << " (trace), "
-             << stack_size[PG_RGEN_SHADE_SURFACE_PHOTON].cssRG
-             << " (shading) bytes, continuation stack " << css << " bytes";
+             << stack_size[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].cssRG
+             << " (shading with ray tracing) bytes, continuation stack " << css << " bytes";
     optix_assert(optixPipelineSetStackSize(
         pipelines[PIP_PHOTON], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
 
-    /* The CUDA kernels that order the photon trace's output and build the grid. */
+    /* The CUDA kernels that order the photon trace's output, build the grid and shade. */
     if (!load_photon_kernels()) {
       return false;
     }
@@ -2130,9 +2125,11 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
     return;
   }
 
-  /* Caustic photon pass: device pointers for kernel_photon.cu. */
+  /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA
+   * photon kernels' surface shading. */
   if (strcmp(name, "photon_map") == 0) {
     update_launch_params(offsetof(KernelParamsOptiX, photon_map), host, size);
+    photon_set_maps(host, size);
     return;
   }
   if (strcmp(name, "photon_emit") == 0) {

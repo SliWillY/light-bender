@@ -54,9 +54,21 @@ void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
                        cuModuleGetFunction(&kernel.function, module, function_name.c_str()));
     if (kernel.function) {
       cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
-      /* The kernels' tiles and shared memory are sized for this block size. */
-      kernel.num_threads_per_block = 256;
-      kernel.min_blocks = 1;
+      if (i == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON) {
+        /* Surface shading: launched as the main binary's kernels are (load()). */
+        cuda_device_assert(device,
+                           cuOccupancyMaxPotentialBlockSize(&kernel.min_blocks,
+                                                            &kernel.num_threads_per_block,
+                                                            kernel.function,
+                                                            nullptr,
+                                                            0,
+                                                            0));
+      }
+      else {
+        /* The kernels' tiles and shared memory are sized for this block size. */
+        kernel.num_threads_per_block = 256;
+        kernel.min_blocks = 1;
+      }
     }
     else {
       LOG_ERROR << "Unable to load kernel " << function_name;
