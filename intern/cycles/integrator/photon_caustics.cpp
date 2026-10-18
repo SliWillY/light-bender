@@ -819,6 +819,19 @@ static uint photon_caustics_grid_build(const vector<KernelPhoton> &photons,
   return table_mask;
 }
 
+KernelPhotonMap PhotonCausticsPass::map_params(const float radius) const
+{
+  KernelPhotonMap map;
+  map.intensity = kernel_map_.intensity;
+  map.light_max_bounces_min = kernel_map_.light_max_bounces_min;
+  map.cell_size_inv = 1.0f / (2.0f * radius);
+  map.radius_sq = radius * radius;
+  map.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
+  map.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
+  map.radius = radius;
+  return map;
+}
+
 void PhotonCausticsPass::build(vector<KernelPhoton> &photons, const float radius)
 {
   const float cell_size = 2.0f * radius;

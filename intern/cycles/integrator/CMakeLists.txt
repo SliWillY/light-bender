@@ -29,6 +29,7 @@ set(SRC
   path_trace_work_cpu.cpp
   path_trace_work_gpu.cpp
   photon_caustics.cpp
+  photon_caustics_gpu.cpp
   render_scheduler.cpp
   shader_eval.cpp
   work_balancer.cpp
@@ -56,6 +57,7 @@ set(SRC_HEADERS
   path_trace_work_cpu.h
   path_trace_work_gpu.h
   photon_caustics.h
+  photon_caustics_gpu.h
   render_scheduler.h
   shader_eval.h
   work_balancer.h

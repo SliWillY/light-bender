@@ -12,6 +12,7 @@ set(INC_SYS
 
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
+  kernel_photon.cu
 )
 
 set(SRC_KERNEL_DEVICE_CUDA_HEADERS
@@ -233,6 +234,12 @@ if(WITH_CYCLES_CUDA_BINARIES)
     ${SRC_KERNEL_DEVICE_CUDA_HEADERS}
     $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
   )
+  # The caustic photon pass's kernels (kernel_photon.cu): a binary of their own, loaded only by
+  # renders with the photon pass on the GPU.
+  set(cuda_photon_sources kernel_photon.cu
+    ${SRC_KERNEL_DEVICE_CUDA_HEADERS}
+    $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
+  )
   set(cuda_cubins "")
 
   # Modifies in parent scope:
@@ -310,6 +317,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
 
       # Compile regular kernel
       cycles_cuda_kernel_add(${arch} ${prev_arch} kernel "" "${cuda_sources}" FALSE)
+      cycles_cuda_kernel_add(${arch} ${prev_arch} kernel_photon "" "${cuda_photon_sources}" FALSE)
 
       if(WITH_CYCLES_CUDA_BUILD_SERIAL)
         set(prev_arch ${arch})

@@ -20,6 +20,8 @@ CCL_NAMESPACE_BEGIN
 bool device_kernel_has_shading(DeviceKernel kernel);
 bool device_kernel_has_intersection(DeviceKernel kernel);
 bool device_kernel_has_gpu_function(DeviceKernel kernel);
+/* The caustic photon pass's CUDA kernels (kernel/device/cuda/kernel_photon.cu). */
+bool device_kernel_is_photon_cuda(DeviceKernel kernel);
 
 const char *device_kernel_as_string(DeviceKernel kernel);
 

@@ -148,6 +148,9 @@ CUDADevice::~CUDADevice()
   if (cuModule) {
     cuda_assert(cuModuleUnload(cuModule));
   }
+  if (cuPhotonModule) {
+    cuda_assert(cuModuleUnload(cuPhotonModule));
+  }
   cuda_assert(cuDevicePrimaryCtxRelease(cuDevice));
 }
 
@@ -482,6 +485,34 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   }
 
   return (result == CUDA_SUCCESS);
+}
+
+bool CUDADevice::load_photon_kernels()
+{
+  if (cuPhotonModule) {
+    return true;
+  }
+  if (cuContext == nullptr) {
+    return false;
+  }
+  const string cubin = compile_kernel(compile_kernel_get_common_cflags(0), "kernel_photon");
+  if (cubin.empty()) {
+    return false;
+  }
+  CUDAContextScope scope(this);
+  string cubin_data;
+  const CUresult result = path_read_compressed_text(cubin, cubin_data) ?
+                              cuModuleLoadData(&cuPhotonModule, cubin_data.c_str()) :
+                              CUDA_ERROR_FILE_NOT_FOUND;
+  if (result != CUDA_SUCCESS) {
+    cuPhotonModule = nullptr;
+    set_error(string_printf("Failed to load CUDA photon kernels from '%s' (%s)",
+                            cubin.c_str(),
+                            cuewErrorString(result)));
+    return false;
+  }
+  kernels.load_photon(this, cuPhotonModule);
+  return !have_error();
 }
 
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)

@@ -28,6 +28,8 @@ class CUDADevice : public GPUDevice {
   CUdevice cuDevice;
   CUcontext cuContext;
   CUmodule cuModule;
+  /* The caustic photon pass's kernels (load_photon_kernels()), or null. */
+  CUmodule cuPhotonModule = nullptr;
   bool integrated_gpu = false;
   int pitch_alignment;
   int max_shared_mem_bytes = 0;
@@ -59,6 +61,8 @@ class CUDADevice : public GPUDevice {
   string compile_kernel(const string &cflags, const char *name, bool optix = false);
 
   bool load_kernels(uint64_t kernel_features) override;
+  /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once. */
+  bool load_photon_kernels();
   void reserve_local_memory(uint64_t kernel_features);
 
   /* All memory types. */

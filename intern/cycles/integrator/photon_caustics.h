@@ -78,6 +78,27 @@ struct PhotonCausticsParams {
   PhotonCausticsSceneData scene;
 };
 
+/* What one photon pass on the GPU did (PhotonCausticsGPU::trace_pass()). */
+struct PhotonPassGPUStats {
+  /* Photons in the pass's map. */
+  size_t num_stored = 0;
+  /* Photons the pass stored beyond what the photon memory holds, left out: the map then has the
+   * photons of its first paths_kept paths, their light scaled to the pass. */
+  size_t num_dropped = 0;
+  int paths_kept = 0;
+  /* Paths that ended with light left to store at the per-path limit (as on the CPU). */
+  int num_capped = 0;
+  /* The most photons one path stored, and the paths that stored more than their batch slots hold
+   * (PHOTON_GPU_SLOTS_PER_PATH). */
+  uint path_max = 0;
+  size_t paths_over = 0;
+  /* Batches or passes traced again: image cache misses, a larger overflow area or photon memory.
+   */
+  int num_retraced = 0;
+  double trace_time = 0.0;
+  double build_time = 0.0;
+};
+
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
  * update. With Casters: Selected and no caster, or no emitter (a ticked light that can reach a
  * caster, or an emissive material with Emit Photons on), warns that no photon caustics render. */
@@ -116,6 +137,10 @@ class PhotonCausticsPass {
 
   /* Take the photons of this pass and build the grid for gather radius `radius`. */
   void build(vector<KernelPhoton> &photons, float radius);
+
+  /* The map's gather parameters for radius `radius` (those build() sets besides the photons and
+   * the grid), for a map built on the GPU (PhotonCausticsGPU). */
+  KernelPhotonMap map_params(float radius) const;
 
   const KernelPhotonMap *kernel_map() const
   {

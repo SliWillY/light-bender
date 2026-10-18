@@ -31,6 +31,8 @@ class CUDADeviceKernel {
 class CUDADeviceKernels {
  public:
   void load(CUDADevice *device);
+  /* The caustic photon pass's kernels, from their own module. */
+  void load_photon(CUDADevice *device, CUmodule module);
   const CUDADeviceKernel &get(DeviceKernel kernel) const;
   bool available(DeviceKernel kernel) const;
 

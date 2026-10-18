@@ -1912,6 +1912,20 @@ enum DeviceKernel : int {
 
   DEVICE_KERNEL_PREFIX_SUM,
 
+  /* Caustic photon pass on the GPU: the photon trace, an OptiX ray generation program
+   * (kernel/device/optix/kernel_photon.cu), and the kernels that put its output in order and build
+   * the photon grid (kernel/device/cuda/kernel_photon.cu, a binary of their own). */
+  DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE,
+  DEVICE_KERNEL_PHOTON_SCAN_TILES,
+  DEVICE_KERNEL_PHOTON_SCAN_ADD,
+  DEVICE_KERNEL_PHOTON_SORT_HISTOGRAM,
+  DEVICE_KERNEL_PHOTON_SORT_SCATTER,
+  DEVICE_KERNEL_PHOTON_IOTA,
+  DEVICE_KERNEL_PHOTON_BATCH_OVERFLOW_COUNTS,
+  DEVICE_KERNEL_PHOTON_BATCH_COMPACT,
+  DEVICE_KERNEL_PHOTON_GRID_KEYS,
+  DEVICE_KERNEL_PHOTON_GRID_GATHER,
+
   DEVICE_KERNEL_NUM,
 };
 

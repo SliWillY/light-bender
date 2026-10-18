@@ -41,7 +41,15 @@ bool device_kernel_has_intersection(DeviceKernel kernel)
 bool device_kernel_has_gpu_function(DeviceKernel kernel)
 {
   return !(kernel == DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL ||
-           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING);
+           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING ||
+           /* Not in the main GPU binaries: the photon pass's are loaded on their own. */
+           kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE ||
+           device_kernel_is_photon_cuda(kernel));
+}
+
+bool device_kernel_is_photon_cuda(DeviceKernel kernel)
+{
+  return (kernel >= DEVICE_KERNEL_PHOTON_SCAN_TILES && kernel <= DEVICE_KERNEL_PHOTON_GRID_GATHER);
 }
 
 const char *device_kernel_as_string(DeviceKernel kernel)
@@ -190,6 +198,28 @@ const char *device_kernel_as_string(DeviceKernel kernel)
     /* Generic */
     case DEVICE_KERNEL_PREFIX_SUM:
       return "prefix_sum";
+
+    /* Caustic photon pass. */
+    case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
+      return "integrator_photon_trace";
+    case DEVICE_KERNEL_PHOTON_SCAN_TILES:
+      return "photon_scan_tiles";
+    case DEVICE_KERNEL_PHOTON_SCAN_ADD:
+      return "photon_scan_add";
+    case DEVICE_KERNEL_PHOTON_SORT_HISTOGRAM:
+      return "photon_sort_histogram";
+    case DEVICE_KERNEL_PHOTON_SORT_SCATTER:
+      return "photon_sort_scatter";
+    case DEVICE_KERNEL_PHOTON_IOTA:
+      return "photon_iota";
+    case DEVICE_KERNEL_PHOTON_BATCH_OVERFLOW_COUNTS:
+      return "photon_batch_overflow_counts";
+    case DEVICE_KERNEL_PHOTON_BATCH_COMPACT:
+      return "photon_batch_compact";
+    case DEVICE_KERNEL_PHOTON_GRID_KEYS:
+      return "photon_grid_keys";
+    case DEVICE_KERNEL_PHOTON_GRID_GATHER:
+      return "photon_grid_gather";
 
     case DEVICE_KERNEL_NUM:
       break;

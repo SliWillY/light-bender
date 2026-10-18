@@ -111,6 +111,12 @@ class DeviceQueue {
    * based on number of cores and/or available memory. */
   virtual int num_concurrent_states(const size_t state_size) const;
 
+  /* Total and free memory of the device. */
+  void memory_info(size_t &total, size_t &free) const
+  {
+    get_memory_info(total, free);
+  }
+
   /* Number of partitions of sorted shaders, that improves memory locality of
    * integrator state fetch at the cost of decreased coherence for shader kernel execution. */
   virtual int num_sort_partitions(int max_num_paths, uint max_scene_shaders) const

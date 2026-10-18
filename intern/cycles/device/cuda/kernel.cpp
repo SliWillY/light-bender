@@ -41,6 +41,29 @@ void CUDADeviceKernels::load(CUDADevice *device)
   loaded = true;
 }
 
+void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
+{
+  for (int i = 0; i < (int)DEVICE_KERNEL_NUM; i++) {
+    if (!device_kernel_is_photon_cuda((DeviceKernel)i)) {
+      continue;
+    }
+    CUDADeviceKernel &kernel = kernels_[i];
+    const std::string function_name = std::string("kernel_gpu_") +
+                                      device_kernel_as_string((DeviceKernel)i);
+    cuda_device_assert(device,
+                       cuModuleGetFunction(&kernel.function, module, function_name.c_str()));
+    if (kernel.function) {
+      cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
+      /* The kernels' tiles and shared memory are sized for this block size. */
+      kernel.num_threads_per_block = 256;
+      kernel.min_blocks = 1;
+    }
+    else {
+      LOG_ERROR << "Unable to load kernel " << function_name;
+    }
+  }
+}
+
 const CUDADeviceKernel &CUDADeviceKernels::get(DeviceKernel kernel) const
 {
   return kernels_[(int)kernel];

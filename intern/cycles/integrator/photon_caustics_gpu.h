@@ -1,0 +1,144 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+#pragma once
+
+#include "device/memory.h"
+
+#include "integrator/photon_caustics.h"
+
+#include "util/unique_ptr.h"
+#include "util/vector.h"
+
+CCL_NAMESPACE_BEGIN
+
+class Device;
+class DeviceQueue;
+
+/* The caustic photon pass on the GPU (OptiX): each pass is traced on the device in batches of
+ * photon paths, its photons are written out in path order and the hash grid is built over them on
+ * the device, so the photon map never leaves it. The photon trace and the gather are in OptiX's
+ * photon module (kernel/device/optix/kernel_photon.cu), the ordering and the grid in the CUDA
+ * photon kernels (kernel/device/cuda/kernel_photon.cu).
+ *
+ * Memory: the batch's path slots and the pass's photon arrays are allocated by reserve() before
+ * the integrator states, which then take what is left (decision D50). A pass that stores more
+ * photons than the arrays hold grows them if the device has the memory, and is traced again;
+ * otherwise it keeps the photons of its first paths, scaled to the whole pass
+ * (PhotonPassGPUStats).
+ */
+class PhotonCausticsGPU {
+ public:
+  PhotonCausticsGPU(Device *device, DeviceQueue *queue);
+  ~PhotonCausticsGPU();
+
+  /* Allocate the memory of passes of `num_paths` photon paths: the batch slots and the photon
+   * arrays for a first estimate of the stored photons. Call before the integrator states are
+   * allocated; later calls only grow the batch slots for more paths. */
+  void reserve(int num_paths);
+
+  /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
+   * integrator states, which the trace uses as scratch), and build its grid with the gather
+   * parameters of `map` (PhotonCausticsPass::map_params()). The map is then in the launch
+   * parameters for the camera samples of the pass. With `emitters_changed` the emitter arrays that
+   * `emit` points to are uploaded first. Returns false if the device has an error. */
+  bool trace_pass(const KernelPhotonEmit &emit,
+                  bool emitters_changed,
+                  int num_paths,
+                  int max_batch_paths,
+                  const KernelPhotonMap &map,
+                  PhotonPassGPUStats &stats);
+
+  /* No photon map for the next samples. */
+  void clear_map();
+
+  /* Device memory in use, in bytes. */
+  size_t memory_size();
+
+ private:
+  /* The photons of one batch of paths, appended to the pass array at out_base (in path order).
+   * Returns the photons the batch stored (also those that didn't fit). */
+  bool trace_batch(uint path_offset,
+                   int num_paths,
+                   size_t out_base,
+                   bool drop_overflow,
+                   PhotonPassGPUStats &stats,
+                   size_t &r_num_stored,
+                   bool &r_overflow_full);
+  void build_grid(size_t num_photons, const KernelPhotonMap &map);
+  void upload_map(const KernelPhotonMap &map, size_t num_photons, uint table_mask);
+
+  /* Exclusive scan of n uints from `in` to `out` (in place allowed). */
+  void scan(device_ptr in, device_ptr out, int n, int level = 0);
+  /* Stable sort of n (key, value) pairs by the low `bits` bits of the key: in the a arrays to
+   * begin with, returns whether the result is in the b arrays. */
+  bool sort_pairs(device_ptr keys_a,
+                  device_ptr values_a,
+                  device_ptr keys_b,
+                  device_ptr values_b,
+                  int n,
+                  int bits);
+
+  bool alloc_pass_arrays(size_t capacity);
+  bool alloc_batch(int num_paths);
+  bool alloc_overflow(size_t capacity);
+  size_t pass_bytes_per_photon() const;
+  bool device_has_memory(size_t bytes);
+  static size_t batch_bytes_per_path();
+  void dump_pass(const KernelPhotonEmit &emit, size_t num_photons);
+
+  Device *device_;
+  DeviceQueue *queue_;
+
+  /* Emission parameters and the emitter arrays they point to. */
+  device_vector<KernelPhotonEmit> emit_;
+  device_vector<int> light_ids_;
+  device_vector<float> light_cdf_;
+  device_vector<float> light_aim_probability_;
+  device_vector<int> light_volume_init_;
+  device_vector<KernelPhotonMeshEmitter> mesh_emitters_;
+  device_vector<int> mesh_prims_;
+  device_vector<float> mesh_cdf_;
+
+  /* One batch of photon paths (KernelPhotonBatch): path slots, counts and their scans, the
+   * overflow area, its keys and its sort. */
+  device_vector<KernelPhotonBatch> batch_;
+  device_vector<uint> counters_;
+  device_only_memory<KernelPhotonGPU> slots_;
+  device_only_memory<uint> counts_;
+  device_vector<uint> offsets_;
+  device_only_memory<uint> overflow_counts_;
+  device_only_memory<uint> overflow_offsets_;
+  device_only_memory<KernelPhotonGPU> overflow_;
+  device_only_memory<uint> overflow_keys_;
+  device_only_memory<uint> overflow_keys_b_;
+  device_only_memory<uint> overflow_order_;
+  device_only_memory<uint> overflow_order_b_;
+  int batch_paths_ = 0;
+  /* Most paths per batch, from the free memory (reserve()). */
+  int max_batch_paths_ = 0;
+  /* Debug budget for the photon memory (CYCLES_PHOTON_GPU_MEMORY, MB), 0 for none. */
+  size_t memory_budget_ = 0;
+  size_t overflow_capacity_ = 0;
+
+  /* The pass's photons in path order, then sorted by slot; the sort's keys and values; the slot
+   * counts and starts. */
+  device_only_memory<KernelPhotonGPU> pass_photons_;
+  device_only_memory<KernelPhotonGPU> sorted_photons_;
+  device_only_memory<uint> keys_;
+  device_only_memory<uint> keys_b_;
+  device_only_memory<uint> values_;
+  device_only_memory<uint> values_b_;
+  device_only_memory<uint> cell_start_;
+  size_t capacity_ = 0;
+
+  /* Scratch of scan() per recursion level, and the sort's digit histograms. */
+  vector<unique_ptr<device_only_memory<uint>>> scan_block_sums_;
+  device_only_memory<uint> histogram_;
+
+  /* The map the gather reads (KernelPhotonMap with device pointers). */
+  device_vector<KernelPhotonMap> map_;
+};
+
+CCL_NAMESPACE_END
