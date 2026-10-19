@@ -848,8 +848,16 @@ void PhotonCausticsGPU::begin_maps()
  * kernel/integrator/photon_caustics.h): records per cluster, a custom primitive, and clusters per
  * GAS, by default and with CYCLES_PHOTON_BEAM_CLUSTER and CYCLES_PHOTON_BEAM_CHUNK (debug settings,
  * for measurements and the exactly-once check). Chunks shrink, down to the smallest, while the
- * device lacks the memory for a chunk's build. */
-#define PHOTON_GPU_BEAM_CLUSTER 4
+ * device lacks the memory for a chunk's build.
+ *
+ * One photon per primitive: a cluster's box spans its records' spacing, which in sparse fog (world
+ * fog far from the scene) is far larger than the gather radius, and every ray through a box tests
+ * the cluster's photons. Measured at 1920x1080 on an RTX 4070 Ti (M4core T2, 100M photon paths per
+ * pass, 2 mm radius): camera time per sample in world fog 175 ms with 1 per cluster, 3.7 s with 2,
+ * 8.6 s with 4 (stock 69 ms); in a fog box 110 and 138 ms (stock 43 ms); the structures' build 43
+ * against 13 ms per pass in world fog, 290 MB more at peak. Chunks of 2^23 photons were no faster
+ * than of 2^21 and took 170 MB more. */
+#define PHOTON_GPU_BEAM_CLUSTER 1
 #define PHOTON_GPU_BEAM_CHUNK (1 << 21)
 #define PHOTON_GPU_BEAM_MIN_CHUNK 4096
 /* OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT: each acceleration structure in the map memory starts on it. */
@@ -1044,7 +1052,9 @@ bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
   map.volume_traversable = ias;
   map.volume_cluster_size = uint(cluster_size);
   map.volume_chunk_clusters = uint(chunk);
-  map_volume_accel_used_ = size_t(d_out - map_volume_accel_.device_pointer);
+  const size_t used = size_t(d_out - map_volume_accel_.device_pointer);
+  stats.accel_bytes += used - map_volume_accel_used_;
+  map_volume_accel_used_ = used;
   /* Also before the next build reallocates the instances: the instance AS's build reads them. */
   queue_->synchronize();
   stats.accel_time += time_dt() - start;

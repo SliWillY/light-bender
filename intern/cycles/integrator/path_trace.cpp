@@ -658,7 +658,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       if (stats.num_volume != 0) {
         LOG_TRACE << "Caustic photon pass " << pass << " (GPU): " << stats.num_volume
                   << " of them volume photons, beam AS in " << stats.accel_time
-                  << " s (part of the grid's time)";
+                  << " s (part of the grid's time), " << stats.accel_bytes << " bytes";
       }
       if (stats.num_dropped != 0 && !photon_caustics_dropped_logged_) {
         /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
