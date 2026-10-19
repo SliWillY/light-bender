@@ -1240,13 +1240,13 @@ bool OptiXDevice::has_photon_caustics_kernels() const
             "the build has no photon kernels for compute capability %d.%d", major, minor);
       }
       else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1 ||
-               path_file_size(path_get("lib/kernel_optix_photon_volume.ptx.zst")) == -1)
+               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
       {
         reason = "the build has no OptiX photon modules";
       }
     }
-    /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. */
+    /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. The
+     * photon volume module is needed with Volume Caustics only (has_photon_volume_kernels()). */
     photon_kernels_available_ = reason.empty();
     if (!photon_kernels_available_) {
       LOG_WARNING << "Caustic photons: off on " << info.description << " (" << reason
@@ -1254,6 +1254,26 @@ bool OptiXDevice::has_photon_caustics_kernels() const
     }
   });
   return photon_kernels_available_;
+}
+
+bool OptiXDevice::has_photon_volume_kernels() const
+{
+  if (!has_photon_caustics_kernels()) {
+    return false;
+  }
+  /* Once per device, at the first scene that asks for Volume Caustics. Loading would fail without
+   * the module (load_kernels()), so Volume Caustics are off instead. */
+  std::call_once(photon_volume_kernels_once_, [this]() {
+    photon_volume_kernels_available_ =
+        DebugFlags().cuda.adaptive_compile || !have_precompiled_kernels() ||
+        path_file_size(path_get("lib/kernel_optix_photon_volume.ptx.zst")) != -1;
+    if (!photon_volume_kernels_available_) {
+      LOG_WARNING << "Caustic photons: Volume Caustics off on " << info.description
+                  << " (the build has no OptiX photon volume module); volumes only dim photons "
+                     "there, as without the setting";
+    }
+  });
+  return photon_volume_kernels_available_;
 }
 
 /* The caustic photon pass's beam estimate (PhotonCausticsGPU::build_volume_accel()). */

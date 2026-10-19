@@ -215,6 +215,14 @@ class Device {
     return false;
   }
 
+  /* Volume Caustics of the caustic photon pass on this GPU: whether the build also has their
+   * kernels (OptiXDevice: the photon volume module). Without them volumes only dim photons, as
+   * without the setting. Logs the reason once if not. */
+  virtual bool has_photon_volume_kernels() const
+  {
+    return false;
+  }
+
   /* The caustic photon pass's beam estimate on OptiX (PhotonCausticsGPU): acceleration structures
    * over the volume photons. Without `instances` a GAS of `num` custom primitives whose boxes (six
    * floats each, as OptixAabb) are at `input`, with any-hit called once per primitive; with

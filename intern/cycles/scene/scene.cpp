@@ -810,22 +810,66 @@ int Scene::get_photon_trace_closure_count()
   }
   /* A surface's closures as get_max_closure_count() counts them. A volume shader evaluation
    * gathers the phase functions of every volume on the stack into one shader data, merging equal
-   * ones (volume_shader_eval()): at most the stack's entries (all but the terminator) times the
-   * most any volume shader makes. Stock counts every volume closure as MAX_VOLUME_STACK_SIZE
+   * ones (volume_shader_eval()): at most the sum of what the shaders of the volumes on the stack
+   * make. The stack holds the world's volume and those of the objects a point is inside: bounded
+   * here by every volume object of the scene and the world, at most MAX_VOLUME_STACK_SIZE - 1
+   * entries. That reads only the shaders' flags, which are current here (set by
+   * ShaderManager::device_update_pre()); the geometry's has_volume and the objects'
+   * intersects_volume, which get_volume_stack_size() reads, are set later in the same update, so on
+   * a scene's first update (every final render) it would see no volume. Many volume objects that
+   * don't overlap thus count in full. Stock counts every volume closure as MAX_VOLUME_STACK_SIZE
    * closures, which would put every scene with a volume on the full trace. */
   int surface = 0;
-  int volume_phases = 0;
+  unordered_map<const Shader *, int> shader_phases;
   for (Shader *shader : shaders) {
     if (shader->reference_count()) {
-      int shader_surface = 0;
-      int shader_phases = 0;
-      shader->graph->get_num_closures_photon(shader_surface, shader_phases);
-      surface = max(surface, shader_surface);
-      volume_phases = max(volume_phases, shader_phases);
+      int num_surface = 0;
+      int num_phases = 0;
+      shader->graph->get_num_closures_photon(num_surface, num_phases);
+      surface = max(surface, num_surface);
+      if (shader->has_volume) {
+        shader_phases[shader] = num_phases;
+      }
     }
   }
-  const int volume = volume_phases * max(get_volume_stack_size() - 1, 1);
-  return max(surface, volume);
+  if (shader_phases.empty()) {
+    return surface;
+  }
+  /* The phase functions a volume entry of `node`'s shaders makes at most. */
+  const auto phases_of = [&shader_phases](const Node *node) {
+    const auto it = shader_phases.find(static_cast<const Shader *>(node));
+    return (it != shader_phases.end()) ? it->second : 0;
+  };
+  /* Per entry at most the most any volume shader makes, so the sum is capped by that many
+   * entries. */
+  int most = 0;
+  for (const auto &item : shader_phases) {
+    most = max(most, item.second);
+  }
+  const int cap = most * (MAX_VOLUME_STACK_SIZE - 1);
+  int volume = phases_of(background->get_shader(this));
+  unordered_map<const Geometry *, int> geometry_phases;
+  for (const Object *object : objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (geometry == nullptr || geometry->is_light()) {
+      /* The world's volume is the background shader's, counted above. */
+      continue;
+    }
+    auto it = geometry_phases.find(geometry);
+    if (it == geometry_phases.end()) {
+      /* An object enters the stack once per shader it is inside (VolumeStack). */
+      int sum = 0;
+      for (const Node *node : geometry->get_used_shaders()) {
+        sum += phases_of(node);
+      }
+      it = geometry_phases.emplace(geometry, sum).first;
+    }
+    volume += it->second;
+    if (volume >= cap) {
+      break;
+    }
+  }
+  return max(surface, min(volume, cap));
 }
 
 int Scene::get_volume_stack_size() const

@@ -613,6 +613,13 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
    * photons, as without the setting. So they do in a scene where no volume can scatter: there is
    * then no volume light to add, and photons and camera paths stay as without the setting. */
   params.use_volume = photon_caustics_volume && !volume_ray_marching && scene_has_volume_scatter_;
+  /* On the GPU they also need the photon volume module: without it volumes only dim photons there,
+   * as without the setting, and the device logs why. */
+  if (params.use && params.use_volume && device->info.type == DEVICE_OPTIX &&
+      !device->has_photon_volume_kernels())
+  {
+    params.use_volume = false;
+  }
   return params;
 }
 

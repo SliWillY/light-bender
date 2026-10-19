@@ -157,6 +157,9 @@ class OptiXDevice : public CUDADevice {
    * (has_photon_caustics_kernels()). */
   mutable std::once_flag photon_kernels_once_;
   mutable bool photon_kernels_available_ = false;
+  /* The same for the photon volume module (has_photon_volume_kernels()). */
+  mutable std::once_flag photon_volume_kernels_once_;
+  mutable bool photon_volume_kernels_available_ = false;
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
@@ -177,6 +180,7 @@ class OptiXDevice : public CUDADevice {
   bool load_osl_kernels() override;
 
   bool has_photon_caustics_kernels() const override;
+  bool has_photon_volume_kernels() const override;
 
   bool photon_accel_sizes(bool instances, int num, size_t &r_output, size_t &r_temp) override;
   bool photon_accel_build(DeviceQueue *queue,
