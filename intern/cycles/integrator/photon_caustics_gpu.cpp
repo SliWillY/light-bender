@@ -179,13 +179,21 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
-  /* Keep a tenth of the device free, as the integrator states do (ConcurrentStatesParams). */
-  const size_t reserve = total / 10;
+  /* Keep a tenth of the device free, as the integrator states do (ConcurrentStatesParams), and
+   * from the first trace on also the room of the OptiX launches' stack: a driver that gives it
+   * back when a CUDA kernel runs takes it anew at the next OptiX launch (reserve_launch_memory()),
+   * so photon memory allocated in between must leave it free, or that launch pages (Windows) or
+   * fails (Linux). Where the room is still taken, right after an OptiX launch or with a driver
+   * that keeps it (an RTX 4070 Ti with CUDA 13.4 on Windows: free memory is the same before and
+   * after every photon trace launch, measured in M4core GF), this is conservative. */
+  const size_t room = launch_room_released_ ? launch_room_bytes_ : 0;
+  const size_t reserve = total / 10 + room;
   const bool has_memory = free > reserve && free - reserve >= bytes;
   LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes) << " more photon "
             << "memory " << (has_memory ? "fits" : "doesn't fit") << " (free "
             << string_human_readable_size(free) << ", kept free "
-            << string_human_readable_size(reserve) << ")";
+            << string_human_readable_size(reserve) << ", of it "
+            << string_human_readable_size(room) << " for the OptiX launches)";
   return has_memory;
 }
 
@@ -312,7 +320,8 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
    * over a gigabyte on large cards, and the next CUDA kernel shrinks it again (measured, M4core
    * T3R): every photon trace takes that memory anew, while the integrator states are allocated.
    * So the states must leave it free: launch_room_ holds it while they are sized, and gives it
-   * back before the first trace (trace_pass()). The launches below have no work: the photon trace
+   * back before the first trace (trace_pass()); from then on photon memory leaves it free
+   * (device_has_memory(), launch_room_bytes_). The launches below have no work: the photon trace
    * returns at once without a batch (no photon_batch launch parameter yet), the shading kernels
    * without work or a render buffer. */
   size_t total = 0;
@@ -334,13 +343,17 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
   /* The CUDA kernels' local memory, which stays. */
   const size_t free_cuda = free_after_launch(DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON,
                                              shade_args);
-  /* What the OptiX launches take beyond it. */
+  /* What the OptiX launches take beyond it. Once the trace's launch parameters are set, a launch
+   * of it would trace (trace_pass()): a measurement again then keeps the earlier trace's room. */
   size_t room = 0;
   if (!trace_pointers_set_) {
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
     const size_t free_trace = free_after_launch(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, args);
     room = (free_cuda > free_trace) ? free_cuda - free_trace : 0;
+  }
+  else {
+    room = launch_room_bytes_;
   }
   if (shade_raytrace) {
     /* OptiXDeviceQueue::enqueue() runs the photon module's shading for it. */
@@ -363,6 +376,9 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
   const size_t kept = (free_cuda > free_now) ? min(free_cuda - free_now, room) : 0;
   const size_t hold = room - kept;
   launch_memory_ = ((free_before > free_cuda) ? free_before - free_cuda : 0) + room;
+  /* Kept free for the launches once the states are allocated, measured anew on every reserve. */
+  launch_room_bytes_ = room;
+  launch_room_released_ = false;
   /* Held if the device has it beside the tenth that stays free. */
   const bool held = hold > 0 && free_now > total / 10 && free_now - total / 10 >= hold;
   if (held) {
@@ -376,7 +392,8 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
            << " held until the integrator states are allocated"
            << ((hold > 0 && !held) ? ", too little free memory to hold the rest" : "")
            << "; free memory " << string_human_readable_size(free_before) << " of "
-           << string_human_readable_size(total) << ")";
+           << string_human_readable_size(total) << "); photon memory leaves "
+           << string_human_readable_size(room) << " free for them from the first trace on";
 }
 
 bool PhotonCausticsGPU::alloc_batch_output(const size_t capacity)
@@ -717,10 +734,13 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   pending_num_paths_ = num_paths;
   pending_max_batch_paths_ = max_batch_paths;
   pending_map_params_ = map;
-  /* The integrator states are allocated: the room the trace's stack takes is free from here on
-   * (reserve_launch_memory()). */
-  if (launch_room_.device_pointer != 0) {
-    launch_room_.free();
+  /* The integrator states are allocated: the room the trace's stack takes is free from here on,
+   * and photon memory leaves it free (reserve_launch_memory(), device_has_memory()). */
+  if (!launch_room_released_) {
+    if (launch_room_.device_pointer != 0) {
+      launch_room_.free();
+    }
+    launch_room_released_ = true;
   }
   if (emit.num_lights == 0 || num_paths <= 0 || max_batch_paths <= 0) {
     return !device_->have_error();
@@ -1579,7 +1599,8 @@ void PhotonCausticsGPU::clear_map()
 /* CYCLES_PHOTON_DUMP=PREFIX: each pass's photons in path order to PREFIX_pass{k}.bin, as the CPU
  * writes them (raw KernelPhoton records, 60 bytes each), decoded from the GPU's records: for
  * comparing the GPU's photons with the CPU's. Volume photons differ as their records do: power
- * times the scattering coefficient, and the phase's mean cosine in N.x. */
+ * times the scattering coefficient, and in N.x the g of the photon's phase where it was one
+ * Henyey-Greenstein lobe, else 0. */
 void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num_photons)
 {
   const char *prefix = getenv("CYCLES_PHOTON_DUMP");

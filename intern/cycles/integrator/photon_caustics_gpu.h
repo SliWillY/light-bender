@@ -222,6 +222,12 @@ class PhotonCausticsGPU {
   size_t memory_budget_ = 0;
   /* The memory the photon kernels' stack and local memory took (reserve_launch_memory()). */
   size_t launch_memory_ = 0;
+  /* The part of it that OptiX's launches take beyond the CUDA kernels' local memory, measured at
+   * reserve_launch_memory(): a driver may give it back when a CUDA kernel runs and take it anew
+   * at the next OptiX launch. From the first trace on (launch_room_ released) the photon memory
+   * leaves it free (device_has_memory()). */
+  size_t launch_room_bytes_ = 0;
+  bool launch_room_released_ = false;
   /* The map memory's share of the budget (reserve()). */
   size_t map_budget_ = 0;
 
@@ -292,7 +298,7 @@ class PhotonCausticsGPU {
 
   /* Holds the memory that OptiX's launches of the photon kernels take beyond the CUDA kernels'
    * local memory, from reserve() until the first trace, so that the integrator states leave it
-   * free (reserve_launch_memory()). */
+   * free (reserve_launch_memory()); from then on device_has_memory() keeps it free. */
   device_only_memory<uchar> launch_room_;
 };
 
