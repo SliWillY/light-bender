@@ -181,7 +181,12 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
   queue_->memory_info(total, free);
   /* Keep a tenth of the device free, as the integrator states do (ConcurrentStatesParams). */
   const size_t reserve = total / 10;
-  return free > reserve && free - reserve >= bytes;
+  const bool has_memory = free > reserve && free - reserve >= bytes;
+  LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes) << " more photon "
+            << "memory " << (has_memory ? "fits" : "doesn't fit") << " (free "
+            << string_human_readable_size(free) << ", kept free "
+            << string_human_readable_size(reserve) << ")";
+  return has_memory;
 }
 
 bool PhotonCausticsGPU::alloc_pass_arrays(const size_t capacity)
@@ -583,6 +588,15 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
 
+    /* Trace log: the free device memory around the launch, which shows whether it took the room
+     * of its stack's local memory anew (reserve_launch_memory()). */
+    const bool log_memory = LOG_IS_ON(LOG_LEVEL_TRACE);
+    size_t total = 0;
+    size_t free_before_launch = 0;
+    if (log_memory) {
+      queue_->memory_info(total, free_before_launch);
+    }
+
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, num_paths, args);
@@ -590,6 +604,15 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     queue_->copy_from_device(counters_);
     if (!queue_->synchronize()) {
       return false;
+    }
+    if (log_memory) {
+      size_t free_after_launch = 0;
+      queue_->memory_info(total, free_after_launch);
+      LOG_TRACE << "Caustic photons (GPU): free memory "
+                << string_human_readable_size(free_before_launch)
+                << " before the photon trace launch of paths " << path_offset << " to "
+                << path_offset + uint(num_paths) << ", "
+                << string_human_readable_size(free_after_launch) << " after it";
     }
     const uint *counters = counters_.data();
     if (counters[PHOTON_GPU_COUNTER_CACHE_MISS] != 0 && attempt < PHOTON_GPU_MAX_CACHE_RETRIES) {
