@@ -640,9 +640,8 @@ void ShaderManager::device_update_pre(Device * /*device*/,
 
   /* Caustic photon pass: Volume Caustics act only in a scene with a volume that can scatter. */
   Integrator *integrator = scene->integrator;
-  /* And on the GPU, photons need a scene without volumes and SVM shading for now. */
-  if (integrator->scene_has_volume_ != has_volumes || integrator->scene_uses_osl_ != use_osl()) {
-    integrator->scene_has_volume_ = has_volumes;
+  /* And on the GPU, photons need SVM shading for now. */
+  if (integrator->scene_uses_osl_ != use_osl()) {
     integrator->scene_uses_osl_ = use_osl();
     if (integrator->get_use_photon_caustics()) {
       integrator->tag_modified();

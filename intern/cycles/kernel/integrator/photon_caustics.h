@@ -912,6 +912,25 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
     return zero_spectrum();
   }
 
+#  ifdef __KERNEL_OPTIX__
+  /* On the GPU the beam is a ray through the volume photons' acceleration structure
+   * (photon_beam_trace()), from the part within r of them on, counting the photons with t in
+   * [tmin, tmax] as below. The scattering coefficient is in their power: the photon's own where it
+   * scattered, which is the segment's in one homogeneous medium (photon_volume_record_encode()). */
+  (void)sigma_s;
+  (void)L;
+  PhotonBeamQuery q;
+  photon_beam_query_init(&q, map);
+  q.t_start = ray->tmin;
+  q.sigma_t = sigma_t;
+  q.sd = sd;
+  q.phases = &phases;
+  q.camera = camera;
+  q.passes = use_passes ? passes : nullptr;
+  photon_beam_trace(
+      map, &q, ray->P, ray->D, ray->tmin, ray->tmax, false, t_range.min, t_range.max);
+  return photon_gather_sum_get(&q.L) * map->inv_kernel_area;
+#  else
   const float3 aD = fabs(ray->D);
   const int axis = (aD.x >= aD.y && aD.x >= aD.z) ? 0 : (aD.y >= aD.z ? 1 : 2);
   const float3 P = photon_axis_first(ray->P, axis);
@@ -976,6 +995,7 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
     }
   }
   return photon_gather_sum_get(&L) * map->inv_kernel_area;
+#  endif
 }
 
 /* The beam estimate on a camera segment through a homogeneous medium that scatters (from
@@ -995,6 +1015,11 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
 {
   const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
   if (map == nullptr || map->num_volume_photons == 0) {
+    return;
+  }
+  /* On the GPU a segment whose shader evaluation missed the image cache is shaded again
+   * (integrator_path_cache_miss()): it gathers then, once. */
+  if (sd->runtime_flag & SR_CACHE_MISS) {
     return;
   }
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
@@ -1028,12 +1053,14 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
 }
 
 /* The beam estimate on a camera segment through a stack with a heterogeneous volume (from
- * volume_integrate_null_scattering()). Defined in photon_trace.h, after stock's volume
+ * volume_integrate_null_scattering(), after stock's integration of the segment with `sd`, whose
+ * image cache misses it takes into account). Defined in photon_trace.h, after stock's volume
  * integration, whose octree walk it takes. */
 ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private Ray *ray,
+    ccl_private ShaderData *sd,
     const ccl_private RNGState *rng_state,
     ccl_global float *ccl_restrict render_buffer);
 #endif

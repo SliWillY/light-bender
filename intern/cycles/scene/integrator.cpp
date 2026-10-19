@@ -25,7 +25,6 @@
 #include "util/time.h"
 
 #include <atomic>
-#include <cstdlib>
 
 CCL_NAMESPACE_BEGIN
 
@@ -586,23 +585,17 @@ DenoiseParams Integrator::get_denoise_params() const
 PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device) const
 {
   PhotonCausticsParams params;
-  /* The CPU, and OptiX for scenes without volumes and with SVM shading (M4core T1). Elsewhere the
-   * setting has no effect and Cycles renders as usual. CYCLES_PHOTON_GPU_VOLUMES lets photons run
-   * on OptiX in scenes with volumes, for tests of the GPU's photon trace in volumes while the
-   * camera side isn't there yet (M4core T2, a debug setting). */
-  static const bool gpu_volumes_debug = getenv("CYCLES_PHOTON_GPU_VOLUMES") != nullptr;
-  const bool use_gpu = device->info.type == DEVICE_OPTIX &&
-                       (!scene_has_volume_ || gpu_volumes_debug) && !scene_uses_osl_;
+  /* The CPU, and OptiX with SVM shading (M4core). Elsewhere the setting has no effect and Cycles
+   * renders as usual. */
+  const bool use_gpu = device->info.type == DEVICE_OPTIX && !scene_uses_osl_;
   params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
                photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {
-    /* Logged once per reason; scene updates of several sessions can get here at once. */
-    static std::atomic<int> logged_reason{0};
-    const int reason = scene_uses_osl_ ? 1 : 2;
-    if (logged_reason.exchange(reason) != reason) {
-      LOG_WARNING << "Caustic photons: off on the GPU in a scene "
-                  << (scene_uses_osl_ ? "with Open Shading Language" : "with a volume shader")
-                  << " (not supported there yet); the scene renders as without them";
+    /* Logged once; scene updates of several sessions can get here at once. */
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+      LOG_WARNING << "Caustic photons: off on the GPU in a scene with Open Shading Language (not "
+                     "supported there yet); the scene renders as without them";
     }
   }
   /* On the GPU the card and the build must also have the photon pass's kernels: Turing and newer

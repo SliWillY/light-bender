@@ -420,6 +420,20 @@
  *   longest side), and every photon in them. Through X it also walks the segment (one shader
  *   evaluation per tentative collision) and evaluates the volume shader once per photon within r.
  *
+ * On the GPU (OptiX, M4core T2) volume photons are compact records that carry, in their power, the
+ * scattering coefficient where they scattered, and the mean cosine of the phase functions there
+ * (photon_volume_record_encode()). The beam finds them by a ray through an acceleration structure
+ * over them, built per pass, instead of the volume grid (photon_beam_trace(),
+ * kernel_photon_volume.cu), and each photon counts once (checked against a brute-force count with
+ * CYCLES_PHOTON_BEAM_CHECK). Through H the result is the CPU's: the segment's transmittance and
+ * phase functions, the photon's scattering coefficient being the segment's own in one medium.
+ * Through X the transmittance comes from the same walk, but each photon brings its own scattering
+ * coefficient, and its phase as Henyey-Greenstein with that mean cosine, where the CPU evaluates the
+ * camera's stack at the photon's projection (no shader evaluation per photon). The two agree as the
+ * radius shrinks; they differ for phase functions that aren't Henyey-Greenstein (Mie, Draine,
+ * Rayleigh, Fournier-Forand: their mean cosine, as volume guiding takes it), and within r of a
+ * boundary between volumes (on both kinds of segment).
+ *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
  * that one ray kind entered on its stack when a later ray of another kind leaves it unseen, and
@@ -3282,11 +3296,17 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     KernelGlobals kg,
     IntegratorState state,
     const ccl_private Ray *ray,
+    ccl_private ShaderData *segment_sd,
     const ccl_private RNGState *rng_state,
     ccl_global float *ccl_restrict render_buffer)
 {
   const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
   if (map == nullptr || map->num_volume_photons == 0) {
+    return;
+  }
+  /* On the GPU a segment whose integration missed the image cache is shaded again
+   * (integrator_path_cache_miss()): it gathers then, once. */
+  if (segment_sd->runtime_flag & SR_CACHE_MISS) {
     return;
   }
   /* A path that can't scatter here (PATH_RAY_TERMINATE) gets no light scattered in from path
@@ -3314,7 +3334,15 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     return;
   }
 
+#  ifdef __KERNEL_OPTIX__
+  /* The walk evaluates extinction only (volume_shader_eval_extinction()), without closures: on the
+   * GPU the volume photons carry their scattering coefficient and phase
+   * (photon_volume_record_encode()), so no shader is evaluated per photon. */
+  ShaderDataTinyStorage sd_storage;
+  ccl_private ShaderData &sd = *AS_SHADER_DATA(&sd_storage);
+#  else
   ShaderData sd;
+#  endif
   Ray segment = *ray;
   segment.tmax = t_range.max;
   shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
@@ -3340,6 +3368,13 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
       kg, map, path_flag, buffer, throughput, &passes);
   passes.split = false;
 
+#  ifdef __KERNEL_OPTIX__
+  /* The beam on RT cores: one query for every chunk of the walk (photon_beam_trace()). */
+  PhotonBeamQuery q;
+  photon_beam_query_init(&q, map);
+  q.camera = &camera;
+  q.passes = use_passes ? &passes : nullptr;
+#  else
   /* The grid's slabs along the ray's major axis, as photon_volume_gather() visits them. */
   const float3 aD = fabs(ray->D);
   const int axis = (aD.x >= aD.y && aD.x >= aD.z) ? 0 : (aD.y >= aD.z ? 1 : 2);
@@ -3349,6 +3384,7 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
 
   PhotonGatherSum L;
   photon_gather_sum_init(&L);
+#  endif
   float walk_t[PHOTON_BEAM_WALK_SIZE];
   Spectrum walk_T[PHOTON_BEAM_WALK_SIZE];
   /* The transmittance from the segment's start to lo, where the chunk starts. */
@@ -3409,6 +3445,13 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     }
     /* The photons with t in [lo, hi), or to the walk's end in the last chunk. */
     const float hi = walk_end ? t_end : walk_t[n - 1];
+#  ifdef __KERNEL_OPTIX__
+    q.walk_t = walk_t;
+    q.walk_T = walk_T;
+    q.walk_n = n;
+    q.T_lo = T_lo;
+    photon_beam_trace(map, &q, ray->P, ray->D, lo, hi, !walk_end, lo, hi);
+#  else
     const float3 A = P + D * lo;
     const float3 B = P + D * hi;
     const int k_begin = photon_grid_coord((fminf(A.x, B.x) - r) * inv);
@@ -3487,12 +3530,21 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
         }
       }
     }
+#  endif
     lo = hi;
     if (n > 0) {
       T_lo = walk_T[n - 1];
     }
   }
 
+#  ifdef __KERNEL_OPTIX__
+  if (sd.runtime_flag & SR_CACHE_MISS) {
+    /* The walk missed the image cache: nothing written, and the segment is shaded again. */
+    segment_sd->runtime_flag |= SR_CACHE_MISS;
+    return;
+  }
+  const PhotonGatherSum L = q.L;
+#  endif
   const uint32_t pass_flag = (path_flag & PATH_RAY_ANY_PASS) ? path_flag :
                                                                (path_flag | PATH_RAY_VOLUME_PASS);
   photon_gather_write(kg,

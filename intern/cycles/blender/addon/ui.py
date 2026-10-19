@@ -739,35 +739,6 @@ def photon_caustics_selected_ticked(context):
     return False
 
 
-def photon_caustics_scene_has_volume(context):
-    """Whether the world or a material of the view layer's objects seems to have a volume shader:
-    its Cycles output's Volume socket is linked (node groups and collection instances aren't looked
-    into). None if the file is too large to check on every redraw."""
-    objects = context.view_layer.objects
-    if len(objects) + len(bpy.data.materials) > 1000:
-        return None
-
-    def has_volume(node_tree):
-        if node_tree is None:
-            return False
-        output = node_tree.get_output_node('CYCLES')
-        volume = output.inputs.get("Volume") if output else None
-        return volume is not None and volume.is_linked
-
-    world = context.scene.world
-    if world is not None and has_volume(world.node_tree):
-        return True
-    checked = set()
-    for ob in objects:
-        for slot in ob.material_slots:
-            mat = slot.material
-            if mat is not None and mat.name_full not in checked:
-                checked.add(mat.name_full)
-                if has_volume(mat.node_tree):
-                    return True
-    return False
-
-
 class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
     bl_label = "Caustics"
     bl_parent_id = "CYCLES_RENDER_PT_light_paths"
@@ -783,10 +754,9 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         col.prop(cscene, "blur_glossy")
         # While photons render, camera paths run with both switches off and photons supply that light.
-        # With OptiX they don't render yet in a scene with Open Shading Language or a volume shader.
+        # With OptiX they don't render yet with Open Shading Language.
         photons_device = use_cpu(context) or use_optix(context)
-        photons_off_gpu = (cscene.use_photon_caustics and use_optix(context) and
-                           (cscene.shading_system or photon_caustics_scene_has_volume(context) is True))
+        photons_off_gpu = cscene.use_photon_caustics and use_optix(context) and cscene.shading_system
         photons_render = cscene.use_photon_caustics and photons_device and not photons_off_gpu
         col = layout.column(heading="Caustics", align=True)
         col.active = not photons_render
@@ -814,8 +784,8 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
             return
         if photons_off_gpu:
             col.label_multiline(
-                text="With OptiX, a scene with a volume shader or Open Shading Language renders without "
-                "photons for now: Reflective and Refractive apply",
+                text="With OptiX, Open Shading Language renders without photons for now: Reflective and "
+                "Refractive apply",
                 icon='STATUS_INFO')
             return
         if cscene.photon_caustics_casters == 'SELECTED':

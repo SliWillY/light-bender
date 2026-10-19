@@ -2005,13 +2005,15 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
         kg, state, ray, sd, rng_state, render_buffer, vstate, equiangular_coeffs.t_range, result);
   }
   else {
+    volume_integrate_heterogeneous(kg, state, ray, sd, *rng_state, render_buffer, vstate, result);
 #  ifdef __PHOTON_CAUSTICS__
     if (kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_USE_VOLUME) {
-      /* Volume Caustics: the photon light that this segment scatters toward the camera. */
-      integrate_volume_photon_gather_heterogeneous(kg, state, ray, rng_state, render_buffer);
+      /* Volume Caustics: the photon light that this segment scatters toward the camera. After the
+       * segment's integration, which doesn't change the path's state, so that on the GPU a segment
+       * that missed the image cache gathers only when it is shaded again. */
+      integrate_volume_photon_gather_heterogeneous(kg, state, ray, sd, rng_state, render_buffer);
     }
 #  endif
-    volume_integrate_heterogeneous(kg, state, ray, sd, *rng_state, render_buffer, vstate, result);
   }
 
   volume_direct_scatter_mis(ray, vstate, equiangular_coeffs, result);

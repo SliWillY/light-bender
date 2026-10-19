@@ -24,16 +24,21 @@ void OptiXDeviceQueue::init_execution()
 static bool is_optix_specific_kernel(DeviceKernel kernel,
                                      bool osl_shading,
                                      bool osl_camera,
-                                     bool photon_shading)
+                                     bool photon_shading,
+                                     bool photon_volume_shading)
 {
   /* The caustic photon pass: the photon trace, and surface shading with the gather and shader
-   * ray-tracing nodes, run in the photon module (kernel_photon.cu). */
+   * ray-tracing nodes, run in the photon module (kernel_photon.cu); with Volume Caustics volume
+   * shading and the beam check run in the photon volume module (kernel_photon_volume.cu). */
   if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE ||
       kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK)
   {
     return true;
   }
   if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE) {
+    return true;
+  }
+  if (photon_volume_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME) {
     return true;
   }
 #  ifdef WITH_OSL
@@ -68,13 +73,16 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 #  endif
 
   const bool photon_shading = optix_device->use_photon_shading;
+  const bool photon_volume_shading = optix_device->use_photon_volume_shading;
   if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
     /* The caustic photon pass: surface shading with the gather, a CUDA kernel of the photon
      * binary (kernel/device/cuda/kernel_photon.cu), compiled as the main binary's. */
     return CUDADeviceQueue::enqueue(
         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON, work_size, args);
   }
-  if (!is_optix_specific_kernel(kernel, osl_shading, osl_camera, photon_shading)) {
+  if (!is_optix_specific_kernel(
+          kernel, osl_shading, osl_camera, photon_shading, photon_volume_shading))
+  {
     return CUDADeviceQueue::enqueue(kernel, work_size, args);
   }
 
@@ -164,6 +172,13 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_INTERSECT_MNEE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME:
+      if (photon_volume_shading) {
+        /* Volume Caustics: volume shading with the beam estimate and the cut after a volume
+         * scatter (kernel_photon_volume.cu). */
+        pipeline = optix_device->pipelines[PIP_PHOTON_VOLUME];
+        sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_VOLUME_PHOTON * sizeof(SbtRecord);
+        break;
+      }
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_VOLUME * sizeof(SbtRecord);
       break;
