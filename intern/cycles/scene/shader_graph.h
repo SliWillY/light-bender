@@ -362,6 +362,11 @@ class ShaderGraph : public NodeOwner {
   void finalize(Scene *scene, bool do_bump = false, bool bump_in_object_space = false);
 
   int get_num_closures();
+  /* Caustic photon pass on the GPU: the closures the graph can make as get_num_closures() counts
+   * them, but volume closures apart: two phase functions for each scattering one (Mie makes a
+   * Henyey-Greenstein and a Draine), none for absorption. A volume shader evaluation sums these
+   * over the volumes it is inside (Scene::get_photon_trace_closure_count()). */
+  void get_num_closures_photon(int &r_surface, int &r_volume_phases);
 
   void dump_graph(const char *filename);
 

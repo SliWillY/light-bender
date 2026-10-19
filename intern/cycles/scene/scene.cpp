@@ -616,11 +616,21 @@ void Scene::update_kernel_features()
   const bool use_photon_caustics = integrator->get_photon_caustics_params(device).use;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
-    /* The lean photon trace only if it holds every closure the scene's shaders can make, so that
-     * photons never lose closures that camera paths keep (kernel_photon_lean.cu). */
-    if (get_max_closure_count() > PHOTON_GPU_LEAN_MAX_CLOSURE) {
+    /* The lean photon trace only if it holds every closure a shader evaluation of the trace can
+     * make, so that photons never lose closures that camera paths keep (kernel_photon_lean.cu).
+     * CYCLES_PHOTON_GPU_FULL_TRACE=1 takes the full one anyway (a debug setting, for
+     * measurements). */
+    static const bool full_trace_debug = []() {
+      const char *full = getenv("CYCLES_PHOTON_GPU_FULL_TRACE");
+      return full && atoi(full) != 0;
+    }();
+    const int photon_closures = get_photon_trace_closure_count();
+    if (full_trace_debug || photon_closures > PHOTON_GPU_LEAN_MAX_CLOSURE) {
       kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES;
     }
+    LOG_DEBUG << "Caustic photons (GPU): a shader evaluation of the photon trace makes at most "
+              << photon_closures << " closures, the lean trace holds "
+              << PHOTON_GPU_LEAN_MAX_CLOSURE << (full_trace_debug ? " (full trace forced)" : "");
   }
 
   dscene.data.integrator.use_caustics = false;
@@ -783,6 +793,32 @@ int Scene::get_max_closure_count()
   }
 
   return max_closure_global;
+}
+
+int Scene::get_photon_trace_closure_count()
+{
+  if (shader_manager->use_osl()) {
+    /* As get_max_closure_count(); the photon pass is off on the GPU with OSL anyway. */
+    return MAX_CLOSURE;
+  }
+  /* A surface's closures as get_max_closure_count() counts them. A volume shader evaluation
+   * gathers the phase functions of every volume on the stack into one shader data, merging equal
+   * ones (volume_shader_eval()): at most the stack's entries (all but the terminator) times the
+   * most any volume shader makes. Stock counts every volume closure as MAX_VOLUME_STACK_SIZE
+   * closures, which would put every scene with a volume on the full trace. */
+  int surface = 0;
+  int volume_phases = 0;
+  for (Shader *shader : shaders) {
+    if (shader->reference_count()) {
+      int shader_surface = 0;
+      int shader_phases = 0;
+      shader->graph->get_num_closures_photon(shader_surface, shader_phases);
+      surface = max(surface, shader_surface);
+      volume_phases = max(volume_phases, shader_phases);
+    }
+  }
+  const int volume = volume_phases * max(get_volume_stack_size() - 1, 1);
+  return max(surface, volume);
 }
 
 int Scene::get_volume_stack_size() const

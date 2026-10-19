@@ -1226,6 +1226,45 @@ int ShaderGraph::get_num_closures()
   return num_closures;
 }
 
+void ShaderGraph::get_num_closures_photon(int &r_surface, int &r_volume_phases)
+{
+  r_surface = 0;
+  r_volume_phases = 0;
+  for (ShaderNode *node : nodes) {
+    const ClosureType closure_type = node->get_closure_type();
+    if (closure_type == CLOSURE_NONE_ID) {
+      continue;
+    }
+    if (CLOSURE_IS_VOLUME(closure_type)) {
+      if (CLOSURE_IS_VOLUME_SCATTER(closure_type)) {
+        r_volume_phases += 2;
+      }
+      continue;
+    }
+    if (CLOSURE_IS_BSSRDF(closure_type)) {
+      r_surface += 3;
+    }
+    else if (CLOSURE_IS_BSDF_MULTISCATTER(closure_type)) {
+      r_surface += 2;
+    }
+    else if (CLOSURE_IS_PRINCIPLED(closure_type)) {
+      r_surface += 12;
+    }
+    else if (closure_type == CLOSURE_BSDF_PHYSICAL_CONDUCTOR ||
+             closure_type == CLOSURE_BSDF_F82_CONDUCTOR ||
+             closure_type == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+             closure_type == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID ||
+             closure_type == CLOSURE_BSDF_HAIR_CHIANG_ID ||
+             closure_type == CLOSURE_BSDF_HAIR_HUANG_ID)
+    {
+      r_surface += 2;
+    }
+    else {
+      ++r_surface;
+    }
+  }
+}
+
 void ShaderGraph::dump_graph(const char *filename)
 {
   FILE *fd = fopen(filename, "w");
