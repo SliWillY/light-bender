@@ -807,7 +807,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
              << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
   }
 
-  render_scheduler_.report_path_trace_occupancy(render_work, statistics.occupancy);
+  /* A device photon work renders its samples in render calls of at most max_device_maps()
+   * samples, so the occupancy measured in them is tiny whatever the work's size, and the
+   * scheduler would grow the next work by 0.7 / occupancy and predict its time divided by that
+   * factor, while the photon passes keep their cost per sample however many samples a work has.
+   * So report full occupancy, as the CPU does (PathTraceWorkCPU): works are then sized by the
+   * measured time per sample, photons included, for Time Limit and the update interval. */
+  render_scheduler_.report_path_trace_occupancy(render_work,
+                                                map_on_device ? 1.0f : statistics.occupancy);
   render_scheduler_.report_path_trace_time(render_work, work_time, is_cancel_requested());
 }
 
