@@ -479,6 +479,15 @@
  *   a sun of angle 0 can't be hit either, but photons do give its caustics (the limit of a small
  *   light), so as the radius or angle goes to 0 such caustics appear suddenly for lights with
  *   Multiple Importance off.
+ * - Sharp lobes next to other closures at the first scattering vertex, where the light's ray
+ *   visibility or the kinds on the light segment leave camera paths only part of the light (a
+ *   light with Glossy or Diffuse visibility off): the sharp lobe's share and the other closures'
+ *   share each weight light sampling against BSDF sampling with sums that leave out the other's
+ *   closures (photon_camera_side_sums() with PHOTON_SHARP_ONLY or PHOTON_SHARP_SKIP). A camera
+ *   path's one-sample cross terms are dropped: a ray sampled from the other closures that reaches
+ *   the light with the sharp lobe's value, and the sharp lobe's pdf in such a hit's weight. Of the
+ *   order of the lobe's solid angle: about 0.2% of that vertex's light near roughness 0.14, less
+ *   below.
  * - A photon path ends at the first photon it can't store, having stored
  *   PHOTON_MAX_STORED_PER_PATH (64) surface photons, or PHOTON_MAX_VOLUME_STORED_PER_PATH (64)
  *   volume photons, and after PHOTON_MAX_PATH_STEPS (1024) steps: the light it would store further
