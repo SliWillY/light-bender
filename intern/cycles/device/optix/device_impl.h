@@ -43,9 +43,11 @@ enum {
   PG_RGEN_EVAL_CURVE_SHADOW_TRANSPARENCY,
   PG_RGEN_INIT_FROM_CAMERA,
   PG_RGEN_EVAL_VOLUME_DENSITY,
-  /* Caustic photon pass (kernel_photon.cu). */
+  /* Caustic photon pass (kernel_photon.cu, kernel_photon_volume.cu). */
   PG_RGEN_PHOTON_TRACE,
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
+  PG_RGEN_SHADE_VOLUME_PHOTON,
+  PG_RGEN_PHOTON_BEAM_CHECK,
 
   /* Miss */
   PG_MISS,
@@ -75,6 +77,9 @@ enum {
   PG_HITS_POINTCLOUD,
   PG_HITV_POINTCLOUD,
   PG_HITL_POINTCLOUD,
+  /* The caustic photon pass's beam estimate (kernel_photon_volume.cu): after the scene's hit
+   * groups, in the SBT only of the launches of PIP_PHOTON_VOLUME (PHOTON_BEAM_SBT_OFFSET). */
+  PG_HIT_PHOTON_BEAM,
 
   /* Callable */
   PG_CALL_SVM_AO,
@@ -92,8 +97,16 @@ static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 
 /* List of OptiX pipelines. */
 /* PIP_PHOTON_TRACE: the caustic photon pass's photon trace, in a pipeline of its own so that its
- * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes. */
-enum { PIP_SHADE, PIP_INTERSECT, PIP_PHOTON_TRACE, PIP_PHOTON_SHADE, NUM_PIPELINES };
+ * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes;
+ * PIP_PHOTON_VOLUME: volume shading with its beam estimate (Volume Caustics). */
+enum {
+  PIP_SHADE,
+  PIP_INTERSECT,
+  PIP_PHOTON_TRACE,
+  PIP_PHOTON_SHADE,
+  PIP_PHOTON_VOLUME,
+  NUM_PIPELINES
+};
 
 /* A single shader binding table entry. */
 struct SbtRecord {
@@ -112,6 +125,9 @@ class OptiXDevice : public CUDADevice {
   OptixModule photon_module = nullptr;
   OptixModule photon_lean_module = nullptr;
   bool use_photon_shading = false;
+  /* Volume Caustics: the module with the beam estimate, and whether volume shading runs there. */
+  OptixModule photon_volume_module = nullptr;
+  bool use_photon_volume_shading = false;
   /* The photon pass's launch parameters have their first values (load_kernels()). */
   bool photon_launch_params_set = false;
   OptixModule builtin_modules[4] = {};
@@ -161,6 +177,17 @@ class OptiXDevice : public CUDADevice {
   bool load_osl_kernels() override;
 
   bool has_photon_caustics_kernels() const override;
+
+  bool photon_accel_sizes(bool instances, int num, size_t &r_output, size_t &r_temp) override;
+  bool photon_accel_build(DeviceQueue *queue,
+                          bool instances,
+                          device_ptr input,
+                          int num,
+                          device_ptr temp,
+                          size_t temp_size,
+                          device_ptr output,
+                          size_t output_size,
+                          uint64_t &r_handle) override;
 
   bool build_optix_bvh(BVHOptiX *bvh,
                        OptixBuildOperation operation,

@@ -1917,6 +1917,9 @@ enum DeviceKernel : int {
    * the photon grid and shade surfaces with the gather (kernel/device/cuda/kernel_photon.cu, a
    * binary of their own). */
   DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE,
+  /* The beam estimate's exactly-once check, an OptiX ray generation program
+   * (kernel/device/optix/kernel_photon_volume.cu). */
+  DEVICE_KERNEL_PHOTON_BEAM_CHECK,
   DEVICE_KERNEL_PHOTON_SCAN_TILES,
   DEVICE_KERNEL_PHOTON_SCAN_ADD,
   DEVICE_KERNEL_PHOTON_SORT_HISTOGRAM,
@@ -1928,6 +1931,8 @@ enum DeviceKernel : int {
   DEVICE_KERNEL_PHOTON_VOLUME_COUNT,
   DEVICE_KERNEL_PHOTON_VOLUME_BOUNDS,
   DEVICE_KERNEL_PHOTON_VOLUME_MORTON,
+  DEVICE_KERNEL_PHOTON_VOLUME_AABBS,
+  DEVICE_KERNEL_PHOTON_BEAM_CHECK_BRUTE,
   DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON,
 
   DEVICE_KERNEL_NUM,

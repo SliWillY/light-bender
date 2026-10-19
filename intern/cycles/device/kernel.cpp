@@ -44,7 +44,7 @@ bool device_kernel_has_gpu_function(DeviceKernel kernel)
            kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING ||
            /* Not in the main GPU binaries: the photon pass's are loaded on their own. */
            kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE ||
-           device_kernel_is_photon_cuda(kernel));
+           kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK || device_kernel_is_photon_cuda(kernel));
 }
 
 bool device_kernel_is_photon_cuda(DeviceKernel kernel)
@@ -225,6 +225,12 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_volume_bounds";
     case DEVICE_KERNEL_PHOTON_VOLUME_MORTON:
       return "photon_volume_morton";
+    case DEVICE_KERNEL_PHOTON_VOLUME_AABBS:
+      return "photon_volume_aabbs";
+    case DEVICE_KERNEL_PHOTON_BEAM_CHECK_BRUTE:
+      return "photon_beam_check_brute";
+    case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
+      return "photon_beam_check";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:
       return "integrator_shade_surface_photon";
 

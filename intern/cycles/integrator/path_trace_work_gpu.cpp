@@ -1403,7 +1403,9 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
     photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
   }
   photon_caustics_->reserve(
-      num_paths, (device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0);
+      num_paths,
+      (device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0,
+      (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
 }
 
 bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,

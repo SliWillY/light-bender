@@ -215,6 +215,32 @@ class Device {
     return false;
   }
 
+  /* The caustic photon pass's beam estimate on OptiX (PhotonCausticsGPU): acceleration structures
+   * over the volume photons. Without `instances` a GAS of `num` custom primitives whose boxes (six
+   * floats each, as OptixAabb) are at `input`, with any-hit called once per primitive; with
+   * `instances` an IAS over `num` instances (KernelPhotonAccelInstance) at `input`.
+   * photon_accel_sizes() gives the output and temporary sizes, photon_accel_build() builds into
+   * `output` on `queue`'s stream and returns the traversable handle. False where the device can't. */
+  virtual bool photon_accel_sizes(bool /*instances*/,
+                                  int /*num*/,
+                                  size_t & /*r_output*/,
+                                  size_t & /*r_temp*/)
+  {
+    return false;
+  }
+  virtual bool photon_accel_build(DeviceQueue * /*queue*/,
+                                  bool /*instances*/,
+                                  device_ptr /*input*/,
+                                  int /*num*/,
+                                  device_ptr /*temp*/,
+                                  size_t /*temp_size*/,
+                                  device_ptr /*output*/,
+                                  size_t /*output_size*/,
+                                  uint64_t & /*r_handle*/)
+  {
+    return false;
+  }
+
   /* Request cancellation of any long-running work. */
   virtual void cancel() {}
 

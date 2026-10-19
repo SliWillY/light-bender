@@ -624,7 +624,244 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
 }
 
+/* The beam estimate on the GPU (Volume Caustics on OptiX). The volume photons near a camera
+ * segment are found by a ray through an acceleration structure over them, built per pass
+ * (PhotonCausticsGPU::build_volume_accel(), kernel/device/optix/kernel_photon_volume.cu); its
+ * any-hit program adds each photon that counts to the query the ray's payload points to
+ * (photon_beam_cluster()). One query serves a homogeneous segment, or the chunks of a
+ * heterogeneous segment's walk (integrate_volume_photon_gather_heterogeneous()). */
+
+/* The part of a camera ray whose volume photons count: those at distance t along it in [t_lo,
+ * t_hi], or [t_lo, t_hi) with open_hi, and within the gather radius of it, as on the CPU. The ray
+ * traced starts at S, at t0 along the camera ray, and photons are measured from there, so that
+ * their rounding follows the traced part's extent, not the camera's distance. */
+struct PhotonBeamRay {
+  float3 S;
+  float3 D;
+  float t0;
+  float t_lo;
+  float t_hi;
+  bool open_hi;
+};
+
+/* S = P + D t0, with explicit rounding on the GPU, so that the trace and the exactly-once check's
+ * brute-force count (photon_beam_check_brute) get the same floats. */
+ccl_device_inline void photon_beam_ray_init(ccl_private PhotonBeamRay *ray,
+                                            const float3 P,
+                                            const float3 D,
+                                            const float t_lo,
+                                            const float t_hi,
+                                            const bool open_hi,
+                                            const float t0)
+{
+#ifdef __KERNEL_GPU__
+  ray->S = make_float3(__fadd_rn(P.x, __fmul_rn(D.x, t0)),
+                       __fadd_rn(P.y, __fmul_rn(D.y, t0)),
+                       __fadd_rn(P.z, __fmul_rn(D.z, t0)));
+#else
+  ray->S = P + D * t0;
+#endif
+  ray->D = D;
+  ray->t0 = t0;
+  ray->t_lo = t_lo;
+  ray->t_hi = t_hi;
+  ray->open_hi = open_hi;
+}
+
+/* Whether a volume photon at photon_P counts for `ray`, and its distance t along the camera ray.
+ * The same floats wherever it runs on the GPU (explicit rounding, no fused multiply-adds), so the
+ * any-hit program and the brute-force check agree photon by photon. */
+ccl_device_inline bool photon_beam_photon_counts(const ccl_private PhotonBeamRay *ray,
+                                                 const float3 photon_P,
+                                                 const float radius_sq,
+                                                 ccl_private float *r_t)
+{
+#ifdef __KERNEL_GPU__
+  const float dx = __fsub_rn(photon_P.x, ray->S.x);
+  const float dy = __fsub_rn(photon_P.y, ray->S.y);
+  const float dz = __fsub_rn(photon_P.z, ray->S.z);
+  const float s = __fadd_rn(__fadd_rn(__fmul_rn(dx, ray->D.x), __fmul_rn(dy, ray->D.y)),
+                            __fmul_rn(dz, ray->D.z));
+  const float ex = __fsub_rn(dx, __fmul_rn(ray->D.x, s));
+  const float ey = __fsub_rn(dy, __fmul_rn(ray->D.y, s));
+  const float ez = __fsub_rn(dz, __fmul_rn(ray->D.z, s));
+  const float dist_sq = __fadd_rn(__fadd_rn(__fmul_rn(ex, ex), __fmul_rn(ey, ey)),
+                                  __fmul_rn(ez, ez));
+  const float t = __fadd_rn(ray->t0, s);
+#else
+  const float3 d = photon_P - ray->S;
+  const float s = dot(d, ray->D);
+  const float dist_sq = len_squared(d - ray->D * s);
+  const float t = ray->t0 + s;
+#endif
+  if (t < ray->t_lo || (ray->open_hi ? t >= ray->t_hi : t > ray->t_hi) || dist_sq > radius_sq) {
+    return false;
+  }
+  *r_t = t;
+  return true;
+}
+
 #ifdef __VOLUME__
+struct PhotonBeamQuery {
+  PhotonBeamRay ray;
+  /* Exactly-once check (photon_beam_check, kernel_photon_volume.cu): count the photons that count
+   * and sum two hashes of their indices, instead of their light. */
+  bool check;
+  uint check_count;
+  uint64_t check_hash[2];
+  /* A homogeneous segment: the camera's transmittance from t_start with sigma_t and its phase
+   * functions (sd's wi points to the camera). With phases null, a chunk of a heterogeneous
+   * segment's walk: the transmittance after each of its walk_n collisions at walk_t
+   * (ascending), T_lo before the first, and each photon's phase from its record
+   * (photon_volume_record_g()). */
+  float t_start;
+  Spectrum sigma_t;
+  const ccl_private ShaderData *sd;
+  const ccl_private ShaderVolumePhases *phases;
+  const ccl_private float *walk_t;
+  const ccl_private Spectrum *walk_T;
+  int walk_n;
+  Spectrum T_lo;
+  /* The map, the camera path's bounce counts, the light passes and light groups (null for none),
+   * and the sum. */
+  const ccl_global KernelPhotonMap *map;
+  const ccl_private PhotonGatherBounces *camera;
+  ccl_private PhotonGatherPasses *passes;
+  PhotonGatherSum L;
+};
+
+ccl_device_inline void photon_beam_query_init(ccl_private PhotonBeamQuery *q,
+                                              const ccl_global KernelPhotonMap *map)
+{
+  q->check = false;
+  q->check_count = 0;
+  q->check_hash[0] = 0;
+  q->check_hash[1] = 0;
+  q->t_start = 0.0f;
+  q->sigma_t = zero_spectrum();
+  q->sd = nullptr;
+  q->phases = nullptr;
+  q->walk_t = nullptr;
+  q->walk_T = nullptr;
+  q->walk_n = 0;
+  q->T_lo = one_spectrum();
+  q->map = map;
+  q->camera = nullptr;
+  q->passes = nullptr;
+  photon_gather_sum_init(&q->L);
+}
+
+/* Add volume photon k of the map to the query if it counts: the camera's in-scattering of its
+ * light toward the camera, as photon_volume_gather() and the heterogeneous gather add a photon on
+ * the CPU, with the record's power, which includes the scattering coefficient where the photon
+ * scattered (photon_volume_record_encode()). */
+ccl_device_inline void photon_beam_accumulate(KernelGlobals kg,
+                                              ccl_private PhotonBeamQuery *q,
+                                              const ccl_global KernelPhotonGPU &record,
+                                              const uint k)
+{
+  const ccl_global KernelPhotonMap *map = q->map;
+  float t;
+  if (!photon_beam_photon_counts(&q->ray, photon_record_P(record), map->radius_sq, &t)) {
+    return;
+  }
+  if (q->check) {
+    q->check_count++;
+    q->check_hash[0] += uint64_t(hash_uint(k));
+    q->check_hash[1] += uint64_t(hash_uint2(k, 0x9e3779b9u));
+    return;
+  }
+  if (!photon_gather_bounces_allow(
+          kg, map, q->camera, photon_record_meta(record), PHOTON_RECEIVER_VOLUME))
+  {
+    return;
+  }
+  const float3 wi = photon_record_wi(record);
+  const Spectrum power = rgb_to_spectrum(photon_record_power(record));
+  Spectrum term;
+  if (q->phases) {
+    /* A homogeneous segment: the camera's transmittance and phase functions. */
+    BsdfEval phase_eval;
+    bsdf_eval_init(&phase_eval, zero_spectrum());
+    _volume_shader_phase_eval_mis(q->sd, q->phases, wi, nullptr, &phase_eval, 0.0f, 0.0f);
+    term = volume_color_transmittance(q->sigma_t, t - q->t_start) * bsdf_eval_sum(&phase_eval) *
+           power;
+  }
+  else {
+    /* A heterogeneous segment: the walk's transmittance at t, looked up as on the CPU, and the
+     * photon's phase as Henyey-Greenstein (the camera ray points away from the camera, so the
+     * scattering angle's cosine is D.wi). */
+    Spectrum T = q->T_lo;
+    for (int j = 0; j < q->walk_n && q->walk_t[j] < t; j++) {
+      T = q->walk_T[j];
+    }
+    if (is_zero(T)) {
+      return;
+    }
+    term = T * phase_henyey_greenstein(dot(q->ray.D, wi), photon_volume_record_g(record)) *
+           power;
+  }
+  photon_gather_sum_add(&q->L, term);
+  if (q->passes && q->passes->lightgroups) {
+    photon_gather_lightgroup_add(kg, q->passes, map, record.light_flags, term);
+  }
+}
+
+/* The photons of cluster `prim` of chunk `instance` (KernelPhotonMap::gpu_volume_photons) into
+ * the query: from the beam's any-hit program, once per cluster the ray reaches. */
+ccl_device_inline void photon_beam_cluster(KernelGlobals kg,
+                                           ccl_private PhotonBeamQuery *q,
+                                           const uint instance,
+                                           const uint prim)
+{
+  const ccl_global KernelPhotonMap *map = q->map;
+  const uint cluster = instance * map->volume_chunk_clusters + prim;
+  const uint begin = cluster * map->volume_cluster_size;
+  const uint end = min(begin + map->volume_cluster_size, map->num_volume_photons);
+  for (uint k = begin; k < end; k++) {
+    photon_beam_accumulate(kg, q, map->gpu_volume_photons[k], k);
+  }
+}
+
+#  ifdef __KERNEL_OPTIX__
+/* Every volume photon of the map that counts for the camera ray P + D t, t in [t_lo, t_hi] (or
+ * [t_lo, t_hi) with open_hi), into the query: a ray from t0 to t1 along it through the
+ * acceleration structure over them, whose any-hit program sums them. */
+ccl_device_inline void photon_beam_trace(const ccl_global KernelPhotonMap *map,
+                                         ccl_private PhotonBeamQuery *q,
+                                         const float3 P,
+                                         const float3 D,
+                                         const float t_lo,
+                                         const float t_hi,
+                                         const bool open_hi,
+                                         const float t0,
+                                         const float t1)
+{
+  photon_beam_ray_init(&q->ray, P, D, t_lo, t_hi, open_hi, t0);
+  if (map->volume_traversable == 0 || !(t0 <= t1)) {
+    return;
+  }
+  uint p0 = pointer_pack_to_uint_0(q);
+  uint p1 = pointer_pack_to_uint_1(q);
+  /* optixTraverse() runs only the intersection and any-hit programs: no closest-hit or miss
+   * program reads payload values this ray doesn't have. The hit group is the instances' SBT
+   * offset (PHOTON_BEAM_SBT_OFFSET); the ray's own is 0. */
+  optixTraverse((OptixTraversableHandle)map->volume_traversable,
+                q->ray.S,
+                D,
+                0.0f,
+                t1 - t0,
+                0.0f,
+                0xFF,
+                OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
+                0,
+                0,
+                0,
+                p0,
+                p1);
+}
+#  endif
+
 /* Swizzle a vector so that component `axis` comes first, and back for cell coordinates. */
 ccl_device_inline float3 photon_axis_first(const float3 v, const int axis)
 {

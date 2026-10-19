@@ -99,6 +99,8 @@ struct PhotonPassGPUStats {
   int num_retraced = 0;
   double trace_time = 0.0;
   double build_time = 0.0;
+  /* Of build_time, the beam estimate's acceleration structure (Volume Caustics). */
+  double accel_time = 0.0;
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device

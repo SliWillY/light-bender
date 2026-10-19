@@ -401,6 +401,33 @@ ccl_device_inline const ccl_global KernelPhotonMap *photon_gpu_map(
 #  define photon_kernel_map(kg, state) ((kg)->photon_map)
 #endif
 
+/* The beam estimate on the GPU (photon_beam_trace()): the SBT offset of the photon beam's hit group
+ * from OptiX's first hit group (PG_HIT_PHOTON_BEAM - PG_HITD, checked in device/optix). The beam's
+ * instances carry it (KernelPhotonAccelInstance::sbt_offset): a ray's own SBT offset has only 4
+ * bits in OptiX, so a beam ray passes 0. */
+#define PHOTON_BEAM_SBT_OFFSET 24
+
+/* An instance of the beam's instance acceleration structure, laid out as OptixInstance (checked in
+ * device/optix): one chunk of the volume photons' clusters. */
+struct ccl_align(16) KernelPhotonAccelInstance {
+  float transform[12] = {};
+  uint instance_id = 0;
+  uint sbt_offset = 0;
+  uint visibility_mask = 0;
+  uint flags = 0;
+  uint64_t traversable = 0;
+  uint pad[2] = {};
+};
+
+/* The beam estimate's exactly-once check (CYCLES_PHOTON_BEAM_CHECK, PhotonCausticsGPU): segment i
+ * is the camera ray P + D t for t from segments[2 i].w to segments[2 i + 1].w, with P in
+ * segments[2 i] and D in segments[2 i + 1]. */
+struct KernelPhotonBeamCheck {
+  const KernelPhotonMap *map = nullptr;
+  const float4 *segments = nullptr;
+  uint num_segments = 0;
+};
+
 /* Key of photon k of batch path i in a GPU batch's output: i * PHOTON_GPU_KEY_STRIDE + k. A path
  * stores at most PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH photons, and a
  * batch has at most PHOTON_GPU_MAX_BATCH_KEY_PATHS paths, so keys fit 32 bits. */

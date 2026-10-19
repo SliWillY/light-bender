@@ -649,6 +649,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       device_totals.num_retraced += stats.num_retraced;
       device_totals.trace_time += stats.trace_time;
       device_totals.build_time += stats.build_time;
+      device_totals.accel_time += stats.accel_time;
       LOG_TRACE << "Caustic photon pass " << pass << " (GPU): " << stats.num_paths
                 << " photon paths traced in " << stats.trace_time << " s, " << stats.num_stored
                 << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
@@ -769,7 +770,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   if (map_on_device) {
     path_trace_work->photon_clear_device_map();
     LOG_INFO << "Caustic photons (GPU): " << device_totals.trace_time << " s tracing, "
-             << device_totals.build_time << " s building grids, at most " << device_totals.path_max
+             << device_totals.build_time << " s building grids (of it "
+             << device_totals.accel_time << " s the beam's acceleration structures), at most "
+             << device_totals.path_max
              << " photons per path, " << device_totals.num_retraced
              << " batches or passes traced again, " << device_totals.num_dropped
              << " photons beyond the photon memory; " << num_calls

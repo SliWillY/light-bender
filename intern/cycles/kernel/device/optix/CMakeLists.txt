@@ -15,6 +15,7 @@ set(SRC_KERNEL_DEVICE_OPTIX
   kernel_mnee.cu
   kernel_photon.cu
   kernel_photon_lean.cu
+  kernel_photon_volume.cu
   kernel_shader_raytrace.cu
 )
 
@@ -128,6 +129,12 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "kernel_photon_lean.cu"
     ""
     "kernel_photon.cu")
+  # Volume Caustics: the beam estimate and volume shading with it.
+  cycles_optix_kernel_add(
+    kernel_optix_photon_volume
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_volume.cu"
+    "")
   cycles_optix_kernel_add(
     kernel_optix_shader_raytrace
     "${cuda_nvcc_executable}" "${cuda_version}"

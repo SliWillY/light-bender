@@ -44,11 +44,11 @@ class PhotonCausticsGPU {
   ~PhotonCausticsGPU();
 
   /* Claim the memory of passes of `num_paths` photon paths: the photon kernels' stack and local
-   * memory (with `shade_raytrace`, also that of shading with shader ray-tracing nodes), the batch
-   * output, the photon arrays for a first estimate of the stored photons, and the map memory. Call
-   * before the integrator states are allocated; later calls do nothing (the arrays grow by need
-   * while passes are traced). */
-  void reserve(int num_paths, bool shade_raytrace);
+   * memory (with `shade_raytrace`, also that of shading with shader ray-tracing nodes; with
+   * `volume`, Volume Caustics, that of volume shading), the batch output, the photon arrays for a
+   * first estimate of the stored photons, and the map memory. Call before the integrator states
+   * are allocated; later calls do nothing (the arrays grow by need while passes are traced). */
+  void reserve(int num_paths, bool shade_raytrace, bool volume);
 
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
@@ -113,9 +113,33 @@ class PhotonCausticsGPU {
   /* The number of volume photons among the pass's num_photons photons. */
   size_t count_volume(size_t num_photons);
   /* Grow the volume map memory for the volume photons of the maps of one render call of
-   * `num_volume` volume photons each: as many maps as its share of the budget holds, at least one
-   * if the device has the memory. Only while it holds no map. */
+   * `num_volume` volume photons each, and their beam acceleration structures: as many maps as its
+   * share of the budget holds, at least one if the device has the memory. Only while it holds no
+   * map. */
   bool alloc_volume_map_memory_for(size_t num_volume);
+
+  /* The beam estimate's acceleration structure over a map's volume photons (Volume Caustics):
+   * records per cluster (a custom primitive) and clusters per GAS; the output and temporary memory
+   * of the structures over num_volume photons in GASes of chunk_clusters clusters; the output alone
+   * with the default chunks. */
+  static int beam_cluster_size();
+  static int beam_chunk_clusters();
+  bool volume_accel_sizes(size_t num_volume,
+                          int chunk_clusters,
+                          size_t &r_output,
+                          size_t &r_temp);
+  size_t volume_accel_bytes(size_t num_volume);
+  /* The scratch of a build over num_volume volume photons, in chunks of the default size or as
+   * large as the device has the memory for, at least PHOTON_GPU_BEAM_MIN_CHUNK clusters: the
+   * chunk size in r_chunk_clusters. False if not even the smallest chunks get the memory. */
+  bool alloc_volume_accel_scratch(size_t num_volume, int &r_chunk_clusters);
+  /* Build it over the num_volume volume photons just put in the volume map memory
+   * (build_volume()) into the accel map memory, its traversable into `map`. False if the device
+   * lacks the memory for a chunk's build even in the smallest chunks. */
+  bool build_volume_accel(size_t num_volume, KernelPhotonMap &map, PhotonPassGPUStats &stats);
+  /* The exactly-once check of the map just built (CYCLES_PHOTON_BEAM_CHECK=N, a debug setting):
+   * N segments through its volume photons, traced against the brute-force count (logged). */
+  void check_volume_accel(const KernelPhotonMap &map);
   /* Grow the map memory to hold `num_photons` photons and `num_cells` slot entries. Only while it
    * holds no map. */
   bool alloc_map_memory(size_t num_photons, size_t num_cells);
@@ -128,8 +152,9 @@ class PhotonCausticsGPU {
   size_t map_photons_fitting() const;
   /* Launch the photon kernels once with no work, so that their stack and local memory are
    * committed now, before the integrator states are sized (reserve()); with `shade_raytrace` also
-   * the shading with shader ray-tracing nodes. Records what they took in launch_memory_. */
-  void reserve_launch_memory(bool shade_raytrace);
+   * the shading with shader ray-tracing nodes, with `volume` the photon volume module's pipeline.
+   * Records what they took in launch_memory_. */
+  void reserve_launch_memory(bool shade_raytrace, bool volume);
 
   /* Exclusive scan of n uints from `in` to `out` (in place allowed). */
   void scan(device_ptr in, device_ptr out, int n, int level = 0);
@@ -214,9 +239,23 @@ class PhotonCausticsGPU {
   size_t map_photons_used_ = 0;
   size_t map_cells_used_ = 0;
   int num_maps_ = 0;
-  /* The volume photons of the render call's maps side by side, each map's in Morton order. */
+  /* The volume photons of the render call's maps side by side, each map's in Morton order, and
+   * their beam acceleration structures (bytes; a GAS per chunk and the IAS each map). */
   device_only_memory<KernelPhotonGPU> map_volume_photons_;
   size_t map_volume_used_ = 0;
+  device_only_memory<uchar> map_volume_accel_;
+  size_t map_volume_accel_used_ = 0;
+  /* Scratch of a beam acceleration structure's build: a chunk's boxes, the temporary memory, the
+   * instances; and of the exactly-once check. */
+  device_only_memory<float> volume_aabbs_;
+  device_only_memory<uchar> volume_accel_temp_;
+  device_vector<KernelPhotonAccelInstance> volume_instances_;
+  device_vector<KernelPhotonBeamCheck> check_;
+  device_vector<float4> check_segments_;
+  device_vector<uint64_t> check_results_;
+  device_vector<uint64_t> check_brute_;
+  /* A beam acceleration structure couldn't get the memory (logged once). */
+  bool logged_no_accel_ = false;
   /* Counts and bounds read back by build_map(), and the bounds reduction's scratch. */
   device_vector<uint> volume_count_;
   device_vector<float> volume_bounds_;

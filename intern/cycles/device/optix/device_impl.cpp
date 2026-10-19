@@ -27,6 +27,7 @@
 
 #  define __KERNEL_OPTIX__
 #  include "kernel/device/optix/globals.h"
+#  include "kernel/integrator/photon_caustics_types.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -127,6 +128,9 @@ OptiXDevice::~OptiXDevice()
   }
   if (photon_lean_module != nullptr) {
     optixModuleDestroy(photon_lean_module);
+  }
+  if (photon_volume_module != nullptr) {
+    optixModuleDestroy(photon_volume_module);
   }
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
@@ -297,6 +301,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
                                (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
   const bool use_photon_module = use_photons && (use_photon_full || use_shader_raytrace);
   const bool use_photon_lean_module = use_photons && !use_photon_full;
+  /* Volume Caustics: the beam estimate's module, with volume shading for camera paths. */
+  const bool use_photon_volume = use_photons &&
+                                 (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
 
   /* Skip creating OptiX module if only doing denoising. */
   const bool need_optix_kernels = (kernel_features &
@@ -356,7 +363,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     optixModuleDestroy(photon_lean_module);
     photon_lean_module = nullptr;
   }
+  if (photon_volume_module != nullptr) {
+    optixModuleDestroy(photon_volume_module);
+    photon_volume_module = nullptr;
+  }
   use_photon_shading = false;
+  use_photon_volume_shading = false;
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
     shader_raytrace_module = nullptr;
@@ -448,6 +460,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   if (kernel_features & (KERNEL_FEATURE_HAIR_RIBBON | KERNEL_FEATURE_POINTCLOUD)) {
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
   }
+  if (use_photon_volume) {
+    /* The caustic photon pass's volume photons are custom primitives of the beam estimate's
+     * acceleration structures (kernel_photon_volume.cu). */
+    pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
+  }
 
   /* Keep track of whether motion blur is enabled, so to enable/disable motion in BVH builds
    * This is necessary since objects may be reported to have motion if the Vector pass is
@@ -513,6 +530,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     {
       return false;
     }
+    string photon_volume_ptx_data;
+    if (use_photon_volume &&
+        !load_optional_module("kernel_optix_photon_volume", photon_volume_ptx_data))
+    {
+      return false;
+    }
     string shader_raytrace_ptx_data;
     if (use_shader_raytrace &&
         !load_optional_module(use_osl_shading ? "kernel_optix_osl_shader_raytrace" :
@@ -548,6 +571,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     OptixResult shader_raytrace_result = OPTIX_SUCCESS;
     OptixResult photon_result = OPTIX_SUCCESS;
     OptixResult photon_lean_result = OPTIX_SUCCESS;
+    OptixResult photon_volume_result = OPTIX_SUCCESS;
 #  ifdef WITH_OSL
     OptixResult osl_camera_result = OPTIX_SUCCESS;
     OptixResult osl_shadow_result = OPTIX_SUCCESS;
@@ -582,6 +606,13 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
                           photon_lean_ptx_data,
                           photon_lean_module,
                           photon_lean_result);
+    }
+    if (use_photon_volume) {
+      create_optix_module(pool,
+                          photon_module_options,
+                          photon_volume_ptx_data,
+                          photon_volume_module,
+                          photon_volume_result);
     }
     if (use_shader_raytrace) {
       create_optix_module(pool,
@@ -623,11 +654,14 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
           string_printf("Failed to load OptiX MNEE kernel (%s)", optixGetErrorName(mnee_result)));
       return false;
     }
-    if (photon_result != OPTIX_SUCCESS || photon_lean_result != OPTIX_SUCCESS) {
+    if (photon_result != OPTIX_SUCCESS || photon_lean_result != OPTIX_SUCCESS ||
+        photon_volume_result != OPTIX_SUCCESS)
+    {
+      const OptixResult result = (photon_result != OPTIX_SUCCESS)      ? photon_result :
+                                 (photon_lean_result != OPTIX_SUCCESS) ? photon_lean_result :
+                                                                         photon_volume_result;
       set_error(
-          string_printf("Failed to load OptiX photon kernel (%s)",
-                        optixGetErrorName((photon_result != OPTIX_SUCCESS) ? photon_result :
-                                                                             photon_lean_result)));
+          string_printf("Failed to load OptiX photon kernel (%s)", optixGetErrorName(result)));
       return false;
     }
     if (shader_raytrace_result != OPTIX_SUCCESS) {
@@ -829,6 +863,23 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.entryFunctionName =
           "__raygen__kernel_optix_integrator_shade_surface_raytrace_photon";
+    }
+    if (use_photon_volume) {
+      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].raygen.module = photon_volume_module;
+      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].raygen.entryFunctionName =
+          "__raygen__kernel_optix_integrator_shade_volume_photon";
+      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].raygen.module = photon_volume_module;
+      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].raygen.entryFunctionName =
+          "__raygen__kernel_optix_photon_beam_check";
+      group_descs[PG_HIT_PHOTON_BEAM].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.moduleIS = photon_volume_module;
+      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.entryFunctionNameIS =
+          "__intersection__kernel_optix_photon_beam";
+      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.moduleAH = photon_volume_module;
+      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.entryFunctionNameAH =
+          "__anyhit__kernel_optix_photon_beam";
     }
   }
 
@@ -1035,6 +1086,39 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
           pipelines[pipeline], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
     }
 
+    if (use_photon_volume) {
+      /* Volume Caustics: volume shading with the beam estimate and the beam's exactly-once check,
+       * whose only rays are beam rays through the volume photons' acceleration structures
+       * (PG_HIT_PHOTON_BEAM; optixTraverse() calls no miss program, which is here for the SBT). */
+      vector<OptixProgramGroup> pipeline_groups;
+      pipeline_groups.push_back(groups[PG_RGEN_SHADE_VOLUME_PHOTON]);
+      pipeline_groups.push_back(groups[PG_RGEN_PHOTON_BEAM_CHECK]);
+      pipeline_groups.push_back(groups[PG_MISS]);
+      pipeline_groups.push_back(groups[PG_HIT_PHOTON_BEAM]);
+      optix_assert(optixPipelineCreate(context,
+                                       &pipeline_options,
+                                       &link_options,
+                                       pipeline_groups.data(),
+                                       pipeline_groups.size(),
+                                       nullptr,
+                                       nullptr,
+                                       &pipelines[PIP_PHOTON_VOLUME]));
+      unsigned int scene_trace_css;
+      vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
+          pipelines[PIP_PHOTON_VOLUME], pipeline_groups, scene_trace_css);
+      const unsigned int trace_css = stack_size[PG_HIT_PHOTON_BEAM].cssIS +
+                                     stack_size[PG_HIT_PHOTON_BEAM].cssAH;
+      const unsigned int css = std::max(stack_size[PG_RGEN_SHADE_VOLUME_PHOTON].cssRG,
+                                        stack_size[PG_RGEN_PHOTON_BEAM_CHECK].cssRG) +
+                               link_options.maxTraceDepth * trace_css;
+      LOG_INFO << "OptiX: photon volume pipeline, continuation stack " << css
+               << " bytes (volume shading " << stack_size[PG_RGEN_SHADE_VOLUME_PHOTON].cssRG
+               << ", beam any-hit " << stack_size[PG_HIT_PHOTON_BEAM].cssAH << ")";
+      optix_assert(optixPipelineSetStackSize(
+          pipelines[PIP_PHOTON_VOLUME], 0, 0, css, pipeline_options.usesMotionBlur ? 3 : 2));
+      use_photon_volume_shading = true;
+    }
+
     /* The CUDA kernels that order the photon trace's output, build the grid and shade. */
     if (!load_photon_kernels(kernel_features)) {
       return false;
@@ -1156,7 +1240,8 @@ bool OptiXDevice::has_photon_caustics_kernels() const
             "the build has no photon kernels for compute capability %d.%d", major, minor);
       }
       else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
+               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1 ||
+               path_file_size(path_get("lib/kernel_optix_photon_volume.ptx.zst")) == -1)
       {
         reason = "the build has no OptiX photon modules";
       }
@@ -1169,6 +1254,107 @@ bool OptiXDevice::has_photon_caustics_kernels() const
     }
   });
   return photon_kernels_available_;
+}
+
+/* The caustic photon pass's beam estimate (PhotonCausticsGPU::build_volume_accel()). */
+static_assert(sizeof(KernelPhotonAccelInstance) == sizeof(OptixInstance) &&
+                  offsetof(KernelPhotonAccelInstance, instance_id) ==
+                      offsetof(OptixInstance, instanceId) &&
+                  offsetof(KernelPhotonAccelInstance, visibility_mask) ==
+                      offsetof(OptixInstance, visibilityMask) &&
+                  offsetof(KernelPhotonAccelInstance, traversable) ==
+                      offsetof(OptixInstance, traversableHandle),
+              "photon beam instances are OptiX instances");
+static_assert(PG_HIT_PHOTON_BEAM - PG_HITD == PHOTON_BEAM_SBT_OFFSET,
+              "the beam instances' SBT offset selects the photon beam's hit group");
+
+/* The build input of a GAS over `num` custom primitives whose boxes are at *input, with any-hit
+ * called once per primitive (the beam's exactly-once rule), or of an IAS over `num` instances. */
+static OptixBuildInput photon_accel_input(const bool instances,
+                                          const CUdeviceptr *input,
+                                          const int num,
+                                          const unsigned int *flags)
+{
+  OptixBuildInput build_input = {};
+  if (instances) {
+    build_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    build_input.instanceArray.instances = *input;
+    build_input.instanceArray.numInstances = num;
+  }
+  else {
+    build_input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    build_input.customPrimitiveArray.aabbBuffers = input;
+    build_input.customPrimitiveArray.numPrimitives = num;
+    build_input.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
+    build_input.customPrimitiveArray.flags = flags;
+    build_input.customPrimitiveArray.numSbtRecords = 1;
+  }
+  return build_input;
+}
+
+static OptixAccelBuildOptions photon_accel_options(const bool instances)
+{
+  OptixAccelBuildOptions options = {};
+  options.operation = OPTIX_BUILD_OPERATION_BUILD;
+  /* A pass's structures are built once and traced by that pass's sample: the faster trace, unless
+   * CYCLES_PHOTON_BEAM_FAST_BUILD=1 (a debug setting, for measurements). The instance AS is
+   * small. */
+  static const bool fast_build = []() {
+    const char *value = getenv("CYCLES_PHOTON_BEAM_FAST_BUILD");
+    return value && atoi(value) != 0;
+  }();
+  options.buildFlags = (instances || fast_build) ? OPTIX_BUILD_FLAG_PREFER_FAST_BUILD :
+                                                   OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+  return options;
+}
+
+bool OptiXDevice::photon_accel_sizes(const bool instances,
+                                     const int num,
+                                     size_t &r_output,
+                                     size_t &r_temp)
+{
+  const CUDAContextScope scope(this);
+  const CUdeviceptr input = 0;
+  const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+  const OptixBuildInput build_input = photon_accel_input(instances, &input, num, &flags);
+  const OptixAccelBuildOptions options = photon_accel_options(instances);
+  OptixAccelBufferSizes sizes = {};
+  optix_assert(optixAccelComputeMemoryUsage(context, &options, &build_input, 1, &sizes));
+  r_output = sizes.outputSizeInBytes;
+  r_temp = sizes.tempSizeInBytes;
+  return !have_error();
+}
+
+bool OptiXDevice::photon_accel_build(DeviceQueue *queue,
+                                     const bool instances,
+                                     const device_ptr input,
+                                     const int num,
+                                     const device_ptr temp,
+                                     const size_t temp_size,
+                                     const device_ptr output,
+                                     const size_t output_size,
+                                     uint64_t &r_handle)
+{
+  const CUDAContextScope scope(this);
+  const CUdeviceptr input_ptr = input;
+  const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+  const OptixBuildInput build_input = photon_accel_input(instances, &input_ptr, num, &flags);
+  const OptixAccelBuildOptions options = photon_accel_options(instances);
+  OptixTraversableHandle handle = 0;
+  optix_assert(optixAccelBuild(context,
+                               static_cast<CUDADeviceQueue *>(queue)->stream(),
+                               &options,
+                               &build_input,
+                               1,
+                               temp,
+                               temp_size,
+                               output,
+                               output_size,
+                               &handle,
+                               nullptr,
+                               0));
+  r_handle = uint64_t(handle);
+  return !have_error();
 }
 
 bool OptiXDevice::load_osl_kernels()

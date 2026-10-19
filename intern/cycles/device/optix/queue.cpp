@@ -28,7 +28,9 @@ static bool is_optix_specific_kernel(DeviceKernel kernel,
 {
   /* The caustic photon pass: the photon trace, and surface shading with the gather and shader
    * ray-tracing nodes, run in the photon module (kernel_photon.cu). */
-  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE) {
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE ||
+      kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK)
+  {
     return true;
   }
   if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE) {
@@ -95,7 +97,11 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 
   set_launch_param(offsetof(KernelParamsOptiX, path_index_array), sizeof(device_ptr), 0);
 
-  if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST || device_kernel_has_shading(kernel)) {
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST || device_kernel_has_shading(kernel) ||
+      kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK)
+  {
+    /* The beam check's data come through the path index and render buffer parameters
+     * (kernel_photon_volume.cu). */
     set_launch_param(offsetof(KernelParamsOptiX, render_buffer), sizeof(device_ptr), 1);
   }
   if (kernel == DEVICE_KERNEL_SHADER_EVAL_DISPLACE ||
@@ -148,6 +154,10 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
       pipeline = optix_device->pipelines[PIP_PHOTON_TRACE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE * sizeof(SbtRecord);
+      break;
+    case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
+      pipeline = optix_device->pipelines[PIP_PHOTON_VOLUME];
+      sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_BEAM_CHECK * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
       pipeline = optix_device->pipelines[PIP_SHADE];
@@ -228,6 +238,10 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   sbt_params.hitgroupRecordBase = sbt_data_ptr + HIT_PROGAM_GROUP_OFFSET * sizeof(SbtRecord);
   sbt_params.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
   sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS;
+  if (pipeline == optix_device->pipelines[PIP_PHOTON_VOLUME]) {
+    /* The caustic photon pass's beam rays use the hit group after the scene's. */
+    sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS + 1;
+  }
   sbt_params.callablesRecordBase = sbt_data_ptr + CALLABLE_PROGRAM_GROUPS_BASE * sizeof(SbtRecord);
   sbt_params.callablesRecordCount = NUM_CALLABLE_PROGRAM_GROUPS;
   sbt_params.callablesRecordStrideInBytes = sizeof(SbtRecord);

@@ -389,4 +389,73 @@ PHOTON_GPU_KERNEL(photon_volume_morton)(const KernelPhotonGPU *photons,
   values[index] = i;
 }
 
+/* The boxes of clusters first .. first + num - 1 of the map's n volume records in Morton order,
+ * the beam's custom primitives (kernel/device/optix/kernel_photon_volume.cu): each cluster's
+ * records' positions grown by the gather radius, and a little more, since the beam's photon test
+ * rounds (photon_beam_photon_counts()) by a few float steps of the coordinates, at most the bounds'
+ * largest: a photon it counts may lie that far beyond the radius. Six floats per box, as
+ * OptixAabb. */
+PHOTON_GPU_KERNEL(photon_volume_aabbs)(const KernelPhotonGPU *records,
+                                       const uint n,
+                                       const uint cluster_size,
+                                       const uint first,
+                                       const uint num,
+                                       const float radius,
+                                       const float *bounds,
+                                       float *aabbs)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= num) {
+    return;
+  }
+  const uint begin = (first + uint(index)) * cluster_size;
+  const uint end = min(begin + cluster_size, n);
+  float3 lo = make_float3(FLT_MAX, FLT_MAX, FLT_MAX);
+  float3 hi = make_float3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+  for (uint k = begin; k < end; k++) {
+    const float3 P = float3(records[k].P);
+    lo = min(lo, P);
+    hi = max(hi, P);
+  }
+  const float extent = fmaxf(
+      fmaxf(fmaxf(fabsf(bounds[0]), fabsf(bounds[1])), fmaxf(fabsf(bounds[2]), fabsf(bounds[3]))),
+      fmaxf(fabsf(bounds[4]), fabsf(bounds[5])));
+  const float pad = radius * 1.0001f + (extent + radius) * 2e-6f;
+  float *box = aabbs + index * 6;
+  box[0] = lo.x - pad;
+  box[1] = lo.y - pad;
+  box[2] = lo.z - pad;
+  box[3] = hi.x + pad;
+  box[4] = hi.y + pad;
+  box[5] = hi.z + pad;
+}
+
+/* The beam estimate's exactly-once check's reference count (KernelPhotonBeamCheck): every volume
+ * photon of the map against every segment, by the beam's own test (photon_beam_photon_counts()),
+ * counted and hashed per segment as the beam's any-hit program does it. Integer atomics: exact. */
+PHOTON_GPU_KERNEL(photon_beam_check_brute)(const KernelPhotonBeamCheck *check,
+                                           unsigned long long *results)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  const KernelPhotonMap *map = check->map;
+  if (index >= map->num_volume_photons) {
+    return;
+  }
+  const uint k = uint(index);
+  const float3 P = float3(map->gpu_volume_photons[k].P);
+  for (uint i = 0; i < check->num_segments; i++) {
+    const float4 a = check->segments[2 * i];
+    const float4 b = check->segments[2 * i + 1];
+    PhotonBeamRay ray;
+    photon_beam_ray_init(
+        &ray, make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), a.w, b.w, false, a.w);
+    float t;
+    if (photon_beam_photon_counts(&ray, P, map->radius_sq, &t)) {
+      atomicAdd(&results[3 * i + 0], 1ull);
+      atomicAdd(&results[3 * i + 1], (unsigned long long)hash_uint(k));
+      atomicAdd(&results[3 * i + 2], (unsigned long long)hash_uint2(k, 0x9e3779b9u));
+    }
+  }
+}
+
 #endif /* __CUDA_ARCH__ */

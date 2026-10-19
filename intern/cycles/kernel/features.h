@@ -92,6 +92,10 @@ CCL_NAMESPACE_BEGIN
  * trace's shader data holds (PHOTON_GPU_LEAN_MAX_CLOSURE), so the trace with the full shader data
  * runs, which needs a larger stack. */
 #define KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES (1ULL << 34ULL)
+/* With the photon pass on the GPU: Volume Caustics. Loads the photon volume module
+ * (kernel/device/optix/kernel_photon_volume.cu) with the beam estimate's programs and routes volume
+ * shading to it. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME (1ULL << 35ULL)
 /* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
  */
 #define PHOTON_GPU_LEAN_MAX_CLOSURE 16

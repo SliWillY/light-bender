@@ -613,9 +613,14 @@ void Scene::update_kernel_features()
   /* The caustic photon pass and MNEE both render refractive caustics, so MNEE is off while the
    * photon pass is active, or those caustics would be counted twice. On OptiX the pass needs its
    * own module (kernel_photon.cu). */
-  const bool use_photon_caustics = integrator->get_photon_caustics_params(device).use;
+  const PhotonCausticsParams photon_params = integrator->get_photon_caustics_params(device);
+  const bool use_photon_caustics = photon_params.use;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
+    /* Volume Caustics: the beam estimate and volume shading with it (kernel_photon_volume.cu). */
+    if (photon_params.use_volume) {
+      kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME;
+    }
     /* The lean photon trace only if it holds every closure a shader evaluation of the trace can
      * make, so that photons never lose closures that camera paths keep (kernel_photon_lean.cu).
      * CYCLES_PHOTON_GPU_FULL_TRACE=1 takes the full one anyway (a debug setting, for
@@ -736,6 +741,8 @@ static void log_kernel_features(const uint64_t features)
            << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS);
   LOG_INFO << "Use Photon Caustics (GPU) with all closures "
            << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
+  LOG_INFO << "Use Photon Caustics (GPU) Volume Caustics "
+           << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
 }
 
 bool Scene::load_kernels(Progress &progress)
