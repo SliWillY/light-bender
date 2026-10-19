@@ -1423,6 +1423,8 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
   }
   /* The trace uses the integrator states as scratch. */
   alloc_work_memory();
+  photon_caustics_->set_use_volume(
+      (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
   return photon_caustics_->trace_pass(
       emit, emitters_changed, num_paths, max_num_paths_, map, stats);
 }

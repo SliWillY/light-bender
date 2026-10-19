@@ -82,6 +82,13 @@ class PhotonCausticsGPU {
   /* No photon map for the next samples. */
   void clear_map();
 
+  /* Whether the next passes have Volume Caustics (KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME): without
+   * them they store no volume photons, which build_map() then doesn't count. */
+  void set_use_volume(const bool use_volume)
+  {
+    use_volume_ = use_volume;
+  }
+
   /* Device memory in use, in bytes, with what the photon kernels' stack and local memory took. */
   size_t memory_size();
 
@@ -113,30 +120,34 @@ class PhotonCausticsGPU {
   /* The number of volume photons among the pass's num_photons photons. */
   size_t count_volume(size_t num_photons);
   /* Grow the volume map memory for the volume photons of the maps of one render call of
-   * `num_volume` volume photons each, and their beam acceleration structures: as many maps as its
-   * share of the budget holds, at least one if the device has the memory. Only while it holds no
-   * map. */
-  bool alloc_volume_map_memory_for(size_t num_volume);
+   * `num_volume` volume photons each, and their beam acceleration structures in chunks of
+   * chunk_clusters clusters: as many maps as its share of the budget holds, at least one if the
+   * device has the memory. Only while it holds no map. */
+  bool alloc_volume_map_memory_for(size_t num_volume, int chunk_clusters);
 
   /* The beam estimate's acceleration structure over a map's volume photons (Volume Caustics):
    * records per cluster (a custom primitive) and clusters per GAS; the output and temporary memory
-   * of the structures over num_volume photons in GASes of chunk_clusters clusters; the output alone
-   * with the default chunks. */
+   * of the structures over num_volume photons in GASes of chunk_clusters clusters; the output
+   * alone. */
   static int beam_cluster_size();
   static int beam_chunk_clusters();
   bool volume_accel_sizes(size_t num_volume,
                           int chunk_clusters,
                           size_t &r_output,
                           size_t &r_temp);
-  size_t volume_accel_bytes(size_t num_volume);
+  size_t volume_accel_bytes(size_t num_volume, int chunk_clusters);
   /* The scratch of a build over num_volume volume photons, in chunks of the default size or as
    * large as the device has the memory for, at least PHOTON_GPU_BEAM_MIN_CHUNK clusters: the
    * chunk size in r_chunk_clusters. False if not even the smallest chunks get the memory. */
   bool alloc_volume_accel_scratch(size_t num_volume, int &r_chunk_clusters);
   /* Build it over the num_volume volume photons just put in the volume map memory
-   * (build_volume()) into the accel map memory, its traversable into `map`. False if the device
-   * lacks the memory for a chunk's build even in the smallest chunks. */
-  bool build_volume_accel(size_t num_volume, KernelPhotonMap &map, PhotonPassGPUStats &stats);
+   * (build_volume()) into the accel map memory, its traversable into `map`, in chunks of `chunk`
+   * clusters, whose scratch and output memory build_map() checked (alloc_volume_accel_scratch()).
+   * False if they don't suffice or on a device error. */
+  bool build_volume_accel(size_t num_volume,
+                          int chunk,
+                          KernelPhotonMap &map,
+                          PhotonPassGPUStats &stats);
   /* The exactly-once check of the map just built (CYCLES_PHOTON_BEAM_CHECK=N, a debug setting):
    * N segments through its volume photons, traced against the brute-force count (logged). */
   void check_volume_accel(const KernelPhotonMap &map);
@@ -254,8 +265,12 @@ class PhotonCausticsGPU {
   device_vector<float4> check_segments_;
   device_vector<uint64_t> check_results_;
   device_vector<uint64_t> check_brute_;
-  /* A beam acceleration structure couldn't get the memory (logged once). */
+  /* A beam acceleration structure couldn't be built, or was built in chunks smaller than the
+   * default for want of memory (each logged once). */
   bool logged_no_accel_ = false;
+  bool logged_small_chunk_ = false;
+  /* Volume Caustics in the passes traced (set_use_volume()): without, no volume photons. */
+  bool use_volume_ = false;
   /* Counts and bounds read back by build_map(), and the bounds reduction's scratch. */
   device_vector<uint> volume_count_;
   device_vector<float> volume_bounds_;

@@ -242,10 +242,11 @@ bool PhotonCausticsGPU::alloc_map_memory_for(const size_t capacity, const bool f
   return false;
 }
 
-bool PhotonCausticsGPU::alloc_volume_map_memory_for(const size_t num_volume)
+bool PhotonCausticsGPU::alloc_volume_map_memory_for(const size_t num_volume,
+                                                    const int chunk_clusters)
 {
   DCHECK(num_maps_ == 0);
-  const size_t accel = volume_accel_bytes(num_volume);
+  const size_t accel = volume_accel_bytes(num_volume, chunk_clusters);
   if (num_volume <= map_volume_photons_.data_size && accel <= map_volume_accel_.data_size) {
     return true;
   }
@@ -270,7 +271,7 @@ bool PhotonCausticsGPU::alloc_volume_map_memory_for(const size_t num_volume)
    * budget holds, fewer where the device lacks the memory, and then one map of exactly this pass.
    */
   const size_t per_map = num_volume + num_volume / 4;
-  const size_t per_map_accel = volume_accel_bytes(per_map);
+  const size_t per_map_accel = volume_accel_bytes(per_map, chunk_clusters);
   const size_t map_bytes = max(per_map * sizeof(KernelPhotonGPU) + per_map_accel, size_t(1));
   for (size_t num_maps = std::clamp(map_budget_ / map_bytes, size_t(1), size_t(max_maps()));
        num_maps > 0;
@@ -433,7 +434,7 @@ void PhotonCausticsGPU::reserve(const int num_paths, const bool shade_raytrace, 
   if (volume) {
     /* Volume Caustics: volume map memory and a beam acceleration structure's build for passes of
      * as many volume photons, claimed with the rest. */
-    alloc_volume_map_memory_for(capacity);
+    alloc_volume_map_memory_for(capacity, beam_chunk_clusters());
     int chunk = 0;
     alloc_volume_accel_scratch(capacity, chunk);
   }
@@ -924,11 +925,11 @@ bool PhotonCausticsGPU::volume_accel_sizes(const size_t num_volume,
   return true;
 }
 
-size_t PhotonCausticsGPU::volume_accel_bytes(const size_t num_volume)
+size_t PhotonCausticsGPU::volume_accel_bytes(const size_t num_volume, const int chunk_clusters)
 {
   size_t output = 0;
   size_t temp = 0;
-  volume_accel_sizes(num_volume, beam_chunk_clusters(), output, temp);
+  volume_accel_sizes(num_volume, chunk_clusters, output, temp);
   return output;
 }
 
@@ -968,23 +969,32 @@ bool PhotonCausticsGPU::alloc_volume_accel_scratch(const size_t num_volume,
 }
 
 bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
+                                           const int chunk,
                                            KernelPhotonMap &map,
                                            PhotonPassGPUStats &stats)
 {
   const double start = time_dt();
-  int chunk = 0;
-  if (!alloc_volume_accel_scratch(num_volume, chunk)) {
-    return false;
-  }
   size_t output = 0;
   size_t temp = 0;
-  if (!volume_accel_sizes(num_volume, chunk, output, temp) ||
+  if (chunk <= 0 || !volume_accel_sizes(num_volume, chunk, output, temp) ||
+      temp > volume_accel_temp_.data_size ||
+      size_t(chunk) * 6 > volume_aabbs_.data_size ||
       map_volume_accel_used_ + output > map_volume_accel_.data_size)
   {
     return false;
   }
   const size_t cluster_size = size_t(beam_cluster_size());
   const size_t clusters = divide_up(num_volume, cluster_size);
+  if (size_t(chunk) < min(size_t(beam_chunk_clusters()), clusters) && !logged_small_chunk_) {
+    /* alloc_volume_accel_scratch() found no memory for the default chunks' build: more, smaller
+     * GASes, a little more memory and a slower beam (decision D52: the beam is kept). */
+    LOG_INFO << "Caustic photons (GPU): the beam's acceleration structure over the " << num_volume
+             << " volume photons of pass " << pending_emit_.pass << " is built in chunks of "
+             << chunk << " clusters instead of "
+             << min(size_t(beam_chunk_clusters()), clusters)
+             << ", as the device's free memory allows";
+    logged_small_chunk_ = true;
+  }
   const size_t chunks = divide_up(clusters, size_t(chunk));
   KernelPhotonAccelInstance *instances = volume_instances_.alloc(chunks);
   device_ptr d_records = map_volume_photons_.device_pointer +
@@ -1179,18 +1189,26 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     return false;
   }
   /* Whether the map memory has room beside the call's other maps for a map of num_surface surface
-   * and num_volume volume photons. */
-  const auto map_fits = [this](const size_t num_surface, const size_t num_volume) {
-    const size_t num_cells = (num_surface > 0) ? photon_grid_table_size(num_surface) + 1 : 0;
-    return map_photons_used_ + num_surface <= map_photons_.data_size &&
-           map_cells_used_ + num_cells <= map_cells_.data_size &&
-           map_volume_used_ + num_volume <= map_volume_photons_.data_size &&
-           map_volume_accel_used_ + volume_accel_bytes(num_volume) <=
-               map_volume_accel_.data_size;
-  };
+   * and num_volume volume photons, the latter's beam acceleration structure built in chunks of
+   * `chunk` clusters (0: not even the smallest chunks' build gets the memory). */
+  const auto map_fits =
+      [this](const size_t num_surface, const size_t num_volume, const int chunk) {
+        const size_t num_cells = (num_surface > 0) ? photon_grid_table_size(num_surface) + 1 : 0;
+        return map_photons_used_ + num_surface <= map_photons_.data_size &&
+               map_cells_used_ + num_cells <= map_cells_.data_size &&
+               map_volume_used_ + num_volume <= map_volume_photons_.data_size &&
+               (num_volume == 0 ||
+                (chunk > 0 && map_volume_accel_used_ + volume_accel_bytes(num_volume, chunk) <=
+                                  map_volume_accel_.data_size));
+      };
+  /* The chunk the beam's acceleration structure will be built in (build_volume_accel()): the
+   * default, or smaller where the device lacks the memory for its build, whose scratch this claims
+   * (alloc_volume_accel_scratch()); smaller chunks make more GASes, so more output memory. */
+  int chunk = 0;
   for (int attempt = 0;; attempt++) {
     if (!pending_counted_) {
-      pending_volume_ = count_volume(pending_photons_);
+      /* Without Volume Caustics a pass has no volume photons. */
+      pending_volume_ = use_volume_ ? count_volume(pending_photons_) : 0;
       pending_counted_ = true;
       if (device_->have_error()) {
         return false;
@@ -1198,7 +1216,14 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     }
     const size_t num_volume = pending_volume_;
     const size_t num_surface = pending_photons_ - num_volume;
-    if (map_fits(num_surface, num_volume)) {
+    chunk = 0;
+    if (num_volume > 0 && !alloc_volume_accel_scratch(num_volume, chunk)) {
+      chunk = 0;
+    }
+    if (device_->have_error()) {
+      return false;
+    }
+    if (map_fits(num_surface, num_volume, chunk)) {
       break;
     }
     if (num_maps_ > 0) {
@@ -1208,8 +1233,8 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     /* A pass larger than the map memory, after its photon arrays grew while the map memory held
      * the last call's maps: grow it for the maps of this call, as many as its budget allows, if
      * the device has the memory. */
-    if ((map_fits(num_surface, 0) || alloc_map_memory_for(num_surface, false)) &&
-        alloc_volume_map_memory_for(num_volume))
+    if ((map_fits(num_surface, 0, 0) || alloc_map_memory_for(num_surface, false)) &&
+        (num_volume == 0 || (chunk > 0 && alloc_volume_map_memory_for(num_volume, chunk))))
     {
       continue;
     }
@@ -1219,23 +1244,49 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     /* Not even one map: the pass keeps the photons of its first paths that the map memory
      * holds, traced again, scaled to the pass (decision D52: cap, and the render goes on). With
      * volume photons, the share of its photons that both kinds' memory holds, a little less, since
-     * the first paths' share of volume photons varies; less again each time it didn't fit. */
+     * the first paths' share of volume photons varies; less again each time it didn't fit. Their
+     * beam's acceleration structure is part of that memory; if not even its smallest chunks' build
+     * gets the memory, half the photons each time. */
     size_t fitting = map_photons_fitting();
+    bool beam_short = false;
+    size_t accel = 0;
     if (num_volume > 0) {
       double fraction = (num_surface > fitting) ? double(fitting) / double(num_surface) : 1.0;
       if (num_volume > map_volume_photons_.data_size) {
         fraction = std::min(fraction,
                             double(map_volume_photons_.data_size) / double(num_volume));
       }
-      const size_t accel = volume_accel_bytes(num_volume);
-      if (accel > map_volume_accel_.data_size) {
-        fraction = std::min(fraction, double(map_volume_accel_.data_size) / double(accel));
+      if (chunk == 0) {
+        fraction = std::min(fraction, 0.5);
+        beam_short = true;
+      }
+      else {
+        accel = volume_accel_bytes(num_volume, chunk);
+        if (accel > map_volume_accel_.data_size) {
+          fraction = std::min(fraction, double(map_volume_accel_.data_size) / double(accel));
+          beam_short = true;
+        }
       }
       fitting = size_t(double(pending_photons_) * fraction * std::pow(0.9, attempt + 1));
     }
-    LOG_WARNING << "Caustic photons (GPU): no memory for the photon map of pass "
-                << pending_emit_.pass << " (" << pending_photons_ << " photons, " << num_volume
-                << " of them volume photons): keeping at most " << fitting;
+    if (beam_short) {
+      LOG_WARNING << "Caustic photons (GPU): no memory for the beam's acceleration structure over "
+                  << "the " << num_volume << " volume photons of pass " << pending_emit_.pass
+                  << " ("
+                  << ((chunk == 0) ? string("not even for its build in the smallest chunks") :
+                                     string_human_readable_size(accel) + " in chunks of " +
+                                         std::to_string(chunk) + " clusters, " +
+                                         string_human_readable_size(
+                                             map_volume_accel_.data_size) +
+                                         " held for it")
+                  << "): the pass keeps at most " << fitting << " of its " << pending_photons_
+                  << " photons";
+    }
+    else {
+      LOG_WARNING << "Caustic photons (GPU): no memory for the photon map of pass "
+                  << pending_emit_.pass << " (" << pending_photons_ << " photons, " << num_volume
+                  << " of them volume photons): keeping at most " << fitting;
+    }
     if (fitting == 0 || attempt >= 8) {
       /* No room for any photon: the pass's light is lost (logged). */
       stats.num_dropped += pending_photons_;
@@ -1285,22 +1336,23 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     const device_ptr d_order = build_grid(num_photons, num_surface, table_size, order_in_b);
     if (num_volume > 0) {
       build_volume(d_order, order_in_b, num_surface, num_volume, map);
-      if (build_volume_accel(num_volume, map, stats)) {
+      if (build_volume_accel(num_volume, chunk, map, stats)) {
         num_beam = num_volume;
       }
       else {
         if (device_->have_error()) {
           return false;
         }
-        /* The beam can't get the memory: the map has no volume photons (decision D52: cap and
-         * log, the render goes on). */
+        /* Not expected: the loop above checked the build's scratch and output memory for this
+         * chunk (map_fits()). The map then has no volume photons, and the pass's beam is missing
+         * (logged; not counted as dropped photons, which path_trace.cpp reports as a pass that
+         * keeps its first paths' photons). */
         if (!logged_no_accel_) {
-          LOG_WARNING << "Caustic photons (GPU): no memory for the acceleration structure over the "
-                      << num_volume << " volume photons of pass " << pending_emit_.pass
-                      << ": their light is left out";
+          LOG_WARNING << "Caustic photons (GPU): the acceleration structure over the " << num_volume
+                      << " volume photons of pass " << pending_emit_.pass
+                      << " couldn't be built: their light is left out";
           logged_no_accel_ = true;
         }
-        stats.num_dropped += num_volume;
         map.volume_traversable = 0;
       }
     }
