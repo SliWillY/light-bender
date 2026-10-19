@@ -428,11 +428,12 @@
  * walk's chunks trace it). Through H the result is the CPU's: the segment's transmittance and phase
  * functions, the photon's scattering coefficient being the segment's own in one medium. Through X
  * the transmittance comes from the same walk, the phase functions are the camera's own, evaluated
- * once per chunk of the walk (photon_beam_chunk_phases()), and each photon brings its own
- * scattering coefficient, where the CPU evaluates the camera's stack at each photon's projection.
- * The two agree as the radius shrinks; they also differ where the phase functions vary within a
- * chunk (a textured anisotropy, two volumes of different anisotropy whose densities vary apart),
- * and within r of a boundary between volumes (on both kinds of segment).
+ * once per chunk of the walk (photon_beam_chunk_phases()), or a photon's own Henyey-Greenstein g
+ * where both are one such lobe, and each photon brings its own scattering coefficient, where the
+ * CPU evaluates the camera's stack at each photon's projection. The two agree as the radius
+ * shrinks; they also differ where other phase functions vary within a chunk (two volumes of
+ * different anisotropy whose densities vary apart, a textured Fournier-Forand), and within r of a
+ * boundary between volumes (on both kinds of segment).
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
@@ -612,19 +613,22 @@ ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit
 }
 
 /* Store volume photon k as photon_gpu_store() does, with the scattering coefficient where it
- * scattered (photon_volume_record_encode()). */
+ * scattered and the anisotropy of its one Henyey-Greenstein lobe there, if it was one
+ * (photon_volume_record_encode(), photon_phases_g_bits()). */
 ccl_device_inline void photon_gpu_store_volume(const ccl_private KernelPhotonEmit *emit,
                                                const uint photon_index,
                                                IntegratorState state,
                                                const int k,
                                                const ccl_private KernelPhoton &photon,
-                                               const Spectrum sigma_s)
+                                               const Spectrum sigma_s,
+                                               const uint g_bits)
 {
   photon_gpu_store_record(
       state,
       k,
       photon_volume_record_encode(photon,
                                   spectrum_to_rgb(sigma_s),
+                                  g_bits,
                                   hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
 }
 #else
@@ -2874,13 +2878,29 @@ enum PhotonVolumeEvent {
 
 /* A photon's scatter in a volume: where along the ray, the new direction, and the phase
  * functions' weight times the scattering coefficient; and for the GPU's volume photon record
- * (photon_volume_record_encode()) the scattering coefficient there. */
+ * (photon_volume_record_encode()) the scattering coefficient there and photon_phases_g_bits(). */
 struct PhotonVolumeScatter {
   float t;
   float3 D;
   Spectrum weight;
   Spectrum sigma_s;
+  uint g_bits;
 };
+
+/* What a GPU volume record keeps of the phase functions `phases` where the photon scattered: if
+ * they are exactly one Henyey-Greenstein lobe, its anisotropy g (float bits), with which the beam
+ * through a heterogeneous volume evaluates the photon where the camera's phase functions are one
+ * such lobe too (photon_beam_accumulate()), so that an anisotropy that varies in space is the
+ * photon's own; else PHOTON_VOLUME_RECORD_NO_G. */
+ccl_device_inline uint photon_phases_g_bits(const ccl_private ShaderVolumePhases *phases)
+{
+  if (phases->num_closure == 1 &&
+      phases->closure[0].type == CLOSURE_VOLUME_HENYEY_GREENSTEIN_ID)
+  {
+    return __float_as_uint(volume_phase_get_g(&phases->closure[0]));
+  }
+  return PHOTON_VOLUME_RECORD_NO_G;
+}
 
 /* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
  * volume shader sees a bounce ray). */
@@ -3058,6 +3078,7 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
         scatter->D = ray->D;
         scatter->weight = zero_spectrum();
         scatter->sigma_s = coeff.sigma_s;
+        scatter->g_bits = photon_phases_g_bits(&phases);
         if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
           scatter->D = normalize(wo);
           scatter->weight = coeff.sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3256,6 +3277,7 @@ photon_volume_sample(KernelGlobals kg,
   scatter->D = ray->D;
   scatter->weight = zero_spectrum();
   scatter->sigma_s = sigma_s;
+  scatter->g_bits = photon_phases_g_bits(&phases);
   if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
     scatter->D = normalize(wo);
     scatter->weight = sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3303,11 +3325,13 @@ ccl_device_noinline bool photon_beam_phases_at(KernelGlobals kg,
  * nothing scatters there (a pocket of a textured density), at the chunk's photon nearest the
  * midpoint, found by a beam trace that only looks (PhotonBeamQuery::probe). That is exact where
  * the phase functions' types and parameters and the ratios of their weights don't vary in space:
- * any one phase function, Mie's pair, or several on one density. Where they vary (a textured
- * anisotropy, fog and smoke of different anisotropy whose densities vary apart) the chunk's
- * photons take those of that point. `sd` is the walk's (its wi points to the camera), q->ray is
- * set to the chunk, and q's walk to its transmittance. False if the chunk has no photon that
- * counts, or the stack scatters at neither point. */
+ * any one phase function, Mie's pair, or several on one density. Where they are one
+ * Henyey-Greenstein lobe, photons that scattered in one lobe take their own g instead
+ * (PhotonBeamQuery::chunk_single_hg), which keeps a textured anisotropy exact. Where they vary
+ * otherwise (fog and smoke of different anisotropy whose densities vary apart, a textured
+ * Fournier-Forand) the chunk's photons take those of that point. `sd` is the walk's (its wi
+ * points to the camera), q->ray is set to the chunk, and q's walk to its transmittance. False if
+ * the chunk has no photon that counts, or the stack scatters at neither point. */
 ccl_device_inline bool photon_beam_chunk_phases(KernelGlobals kg,
                                                 IntegratorState state,
                                                 ccl_private ShaderData *sd,
@@ -3320,18 +3344,21 @@ ccl_device_inline bool photon_beam_chunk_phases(KernelGlobals kg,
                                                 ccl_private ShaderVolumePhases *phases)
 {
   const float mid = 0.5f * (lo + hi);
-  if (photon_beam_phases_at(
-          kg, state, sd, photon_beam_ray_point(&q->ray, mid), visibility, path_flag, phases))
-  {
-    return true;
+  bool found = photon_beam_phases_at(
+      kg, state, sd, photon_beam_ray_point(&q->ray, mid), visibility, path_flag, phases);
+  if (!found) {
+    q->probe = true;
+    q->probe_found = false;
+    q->probe_mid = mid;
+    photon_beam_trace(map, q, lo, hi);
+    q->probe = false;
+    found = q->probe_found &&
+            photon_beam_phases_at(kg, state, sd, q->probe_P, visibility, path_flag, phases);
   }
-  q->probe = true;
-  q->probe_found = false;
-  q->probe_mid = mid;
-  photon_beam_trace(map, q, lo, hi);
-  q->probe = false;
-  return q->probe_found &&
-         photon_beam_phases_at(kg, state, sd, q->probe_P, visibility, path_flag, phases);
+  /* One Henyey-Greenstein lobe: photons that scattered in one too take their own g
+   * (photon_beam_accumulate()). */
+  q->chunk_single_hg = found && photon_phases_g_bits(phases) != PHOTON_VOLUME_RECORD_NO_G;
+  return found;
 }
 #  endif
 
@@ -3960,7 +3987,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
 #  ifdef __KERNEL_OPTIX__
-          photon_gpu_store_volume(emit, photon_index, state, store_index, photon, scatter.sigma_s);
+          photon_gpu_store_volume(
+              emit, photon_index, state, store_index, photon, scatter.sigma_s, scatter.g_bits);
 #  endif
         }
         if (is_zero(scatter.weight)) {

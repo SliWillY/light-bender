@@ -1589,9 +1589,18 @@ void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num
     const KernelPhotonGPU &record = records.data()[i];
     KernelPhoton photon;
     photon.P = record.P;
-    /* A volume photon has no normal (zero, as on the CPU), and its power is times the scattering
-     * coefficient (photon_volume_record_encode()). */
-    photon.N = photon_record_is_volume(record) ? zero_float3() : photon_record_N(record);
+    /* A volume photon's N is zero, as on the CPU; its record's Henyey-Greenstein g, if it has one,
+     * goes to N.x instead, and its power is times the scattering coefficient
+     * (photon_volume_record_encode()). */
+    if (!photon_record_is_volume(record)) {
+      photon.N = photon_record_N(record);
+    }
+    else if (photon_volume_record_has_g(record)) {
+      photon.N = make_float3(photon_volume_record_g(record), 0.0f, 0.0f);
+    }
+    else {
+      photon.N = zero_float3();
+    }
     photon.wi = photon_record_wi(record);
     photon.power = photon_record_power(record);
     const PhotonRecordMeta meta = photon_record_meta(record);

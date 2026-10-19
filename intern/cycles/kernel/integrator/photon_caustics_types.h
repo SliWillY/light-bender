@@ -95,9 +95,12 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
  * (photon_record_encode()).
  *
  * A volume photon (PHOTON_FLAG_VOLUME in light_flags, which sits at the same place in both kinds)
- * has no normal (N is 0), and power holds its power times the scattering coefficient where it
- * scattered (photon_volume_record_encode()). So the beam estimate needs no scattering coefficient
- * per photon (photon_beam_accumulate() in photon_caustics.h), and the record stays 32 bytes. */
+ * has no normal: N holds the anisotropy g of its phase function where it scattered if that was
+ * exactly one Henyey-Greenstein lobe (float bits), else PHOTON_VOLUME_RECORD_NO_G; power holds its
+ * power times the scattering coefficient there (photon_volume_record_encode()). So the beam
+ * estimate needs no scattering coefficient per photon, and through a textured anisotropy each
+ * photon brings its own g (photon_beam_accumulate() in photon_caustics.h); the record stays 32
+ * bytes. */
 struct ccl_align(16) KernelPhotonGPU {
   packed_float3 P;
   uint N;
@@ -192,22 +195,40 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
   return record;
 }
 
+/* A GPU volume record's N when the photon's phase functions where it scattered weren't exactly one
+ * Henyey-Greenstein lobe (a NaN's bits; never a clamped g of another phase type). */
+#define PHOTON_VOLUME_RECORD_NO_G 0xffffffffu
+
 /* The GPU record of volume photon `photon` (KernelPhotonGPU): its power times the scattering
- * coefficient sigma_s where it scattered, and no normal. */
+ * coefficient sigma_s where it scattered, and in place of the normal g_bits (the anisotropy of its
+ * one Henyey-Greenstein lobe there, or PHOTON_VOLUME_RECORD_NO_G). */
 ccl_device_inline KernelPhotonGPU photon_volume_record_encode(const ccl_private KernelPhoton &photon,
                                                               const float3 sigma_s,
+                                                              const uint g_bits,
                                                               const uint rng)
 {
   KernelPhoton scattered = photon;
   scattered.power = float3(photon.power) * sigma_s;
   KernelPhotonGPU record = photon_record_encode(scattered, rng);
-  record.N = 0;
+  record.N = g_bits;
   return record;
 }
 
 ccl_device_inline bool photon_record_is_volume(const ccl_global KernelPhotonGPU &record)
 {
   return (record.light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME;
+}
+
+/* Whether a GPU volume photon scattered in exactly one Henyey-Greenstein lobe, and its g
+ * (photon_volume_record_encode()). */
+ccl_device_inline bool photon_volume_record_has_g(const ccl_global KernelPhotonGPU &record)
+{
+  return record.N != PHOTON_VOLUME_RECORD_NO_G;
+}
+
+ccl_device_inline float photon_volume_record_g(const ccl_global KernelPhotonGPU &record)
+{
+  return __uint_as_float(record.N);
 }
 
 /* What the gather's bounce and visibility tests read of a photon (photon_gather_bounces_allow()):

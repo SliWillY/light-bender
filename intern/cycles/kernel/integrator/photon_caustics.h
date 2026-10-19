@@ -743,7 +743,9 @@ struct PhotonBeamQuery {
    * homogeneous segment: the transmittance from t_start with sigma_t, and the segment's phase
    * functions. With walk_T, a chunk of a heterogeneous segment's walk: the transmittance after
    * each of its walk_n collisions at walk_t (ascending), T_lo before the first, and the chunk's
-   * phase functions (photon_beam_chunk_phases()). */
+   * phase functions (photon_beam_chunk_phases()); if they are one Henyey-Greenstein lobe
+   * (chunk_single_hg), a photon that scattered in one such lobe takes its own g instead
+   * (photon_volume_record_g()), so that an anisotropy that varies in space is the photon's. */
   float t_start;
   Spectrum sigma_t;
   const ccl_private ShaderData *sd;
@@ -752,6 +754,7 @@ struct PhotonBeamQuery {
   const ccl_private Spectrum *walk_T;
   int walk_n;
   Spectrum T_lo;
+  bool chunk_single_hg;
   /* Probe (photon_beam_chunk_phases()): instead of summing light, find the photon that would count
    * nearest probe_mid along the ray (the lowest index among equally near ones, so whatever order
    * the traversal finds them in): its position, distance and index. */
@@ -784,6 +787,7 @@ ccl_device_inline void photon_beam_query_init(ccl_private PhotonBeamQuery *q,
   q->walk_T = nullptr;
   q->walk_n = 0;
   q->T_lo = one_spectrum();
+  q->chunk_single_hg = false;
   q->probe = false;
   q->probe_found = false;
   q->probe_mid = 0.0f;
@@ -847,14 +851,23 @@ ccl_device_inline void photon_beam_accumulate(KernelGlobals kg,
     }
     return;
   }
-  /* The camera's phase functions, mixed by their sample weights as the camera path samples them,
-   * toward the photon's previous vertex. */
   const float3 wi = photon_record_wi(record);
   const Spectrum power = rgb_to_spectrum(photon_record_power(record));
-  BsdfEval phase_eval;
-  bsdf_eval_init(&phase_eval, zero_spectrum());
-  _volume_shader_phase_eval_mis(q->sd, q->phases, wi, nullptr, &phase_eval, 0.0f, 0.0f);
-  const Spectrum term = T * bsdf_eval_sum(&phase_eval) * power;
+  Spectrum term;
+  if (q->walk_T != nullptr && q->chunk_single_hg && photon_volume_record_has_g(record)) {
+    /* The camera's phase function is one Henyey-Greenstein lobe, and so was the photon's: with the
+     * photon's own g, its neighbourhood's (the camera ray points away from the camera, so the
+     * scattering angle's cosine is D.wi, as volume_henyey_greenstein_eval() takes it). */
+    term = T * phase_henyey_greenstein(dot(q->ray.D, wi), photon_volume_record_g(record)) * power;
+  }
+  else {
+    /* The camera's phase functions, mixed by their sample weights as the camera path samples
+     * them, toward the photon's previous vertex. */
+    BsdfEval phase_eval;
+    bsdf_eval_init(&phase_eval, zero_spectrum());
+    _volume_shader_phase_eval_mis(q->sd, q->phases, wi, nullptr, &phase_eval, 0.0f, 0.0f);
+    term = T * bsdf_eval_sum(&phase_eval) * power;
+  }
   photon_gather_sum_add(&q->L, term);
   if (q->passes && q->passes->lightgroups) {
     photon_gather_lightgroup_add(kg, q->passes, map, record.light_flags, term);
