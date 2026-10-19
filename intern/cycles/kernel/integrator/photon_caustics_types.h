@@ -95,10 +95,9 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
  * (photon_record_encode()).
  *
  * A volume photon (PHOTON_FLAG_VOLUME in light_flags, which sits at the same place in both kinds)
- * has no normal: N holds the mean cosine g of the phase functions where it scattered, as float
- * bits, and power holds its power times the scattering coefficient there
- * (photon_volume_record_encode()). So the beam estimate through a heterogeneous volume needs no
- * shader evaluation per photon (photon_beam.h), and the record stays 32 bytes. */
+ * has no normal (N is 0), and power holds its power times the scattering coefficient where it
+ * scattered (photon_volume_record_encode()). So the beam estimate needs no scattering coefficient
+ * per photon (photon_beam_accumulate() in photon_caustics.h), and the record stays 32 bytes. */
 struct ccl_align(16) KernelPhotonGPU {
   packed_float3 P;
   uint N;
@@ -111,9 +110,6 @@ struct ccl_align(16) KernelPhotonGPU {
   uint bounces;
 };
 
-/* Where light_flags sits in a GPU record, for kernels that read only it (the partition of a pass's
- * photons into surface and volume photons). */
-#define PHOTON_RECORD_LIGHT_FLAGS_WORD 5
 static_assert(sizeof(KernelPhotonGPU) == 32, "GPU photon records are 32 bytes");
 
 #define PHOTON_RECORD_BOUNCE_BITS 6
@@ -197,29 +193,21 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
 }
 
 /* The GPU record of volume photon `photon` (KernelPhotonGPU): its power times the scattering
- * coefficient sigma_s where it scattered, and the mean cosine g of the phase functions there. */
+ * coefficient sigma_s where it scattered, and no normal. */
 ccl_device_inline KernelPhotonGPU photon_volume_record_encode(const ccl_private KernelPhoton &photon,
                                                               const float3 sigma_s,
-                                                              const float g,
                                                               const uint rng)
 {
   KernelPhoton scattered = photon;
   scattered.power = float3(photon.power) * sigma_s;
   KernelPhotonGPU record = photon_record_encode(scattered, rng);
-  record.N = __float_as_uint(g);
+  record.N = 0;
   return record;
 }
 
 ccl_device_inline bool photon_record_is_volume(const ccl_global KernelPhotonGPU &record)
 {
   return (record.light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME;
-}
-
-/* The mean cosine of the phase functions at a GPU volume photon (photon_volume_record_encode()).
- */
-ccl_device_inline float photon_volume_record_g(const ccl_global KernelPhotonGPU &record)
-{
-  return __uint_as_float(record.N);
 }
 
 /* What the gather's bounce and visibility tests read of a photon (photon_gather_bounces_allow()):
@@ -340,7 +328,8 @@ struct KernelPhotonMap {
   const KernelPhotonGPU *gpu_photons = nullptr;
   /* On the GPU: the volume photons as compact records (photon_volume_record_encode()) in Morton
    * order, and the OptiX acceleration structure over them that the beam estimate traverses
-   * (photon_beam.h; volume_photons and the volume grid stay null there). Its primitives are
+   * (photon_beam_trace() in photon_caustics.h; volume_photons and the volume grid stay null
+   * there). Its primitives are
    * clusters of up to volume_cluster_size consecutive records, in chunks of volume_chunk_clusters,
    * one instance each: primitive p of instance i holds the records from
    * (i * volume_chunk_clusters + p) * volume_cluster_size on. */
@@ -421,12 +410,20 @@ struct ccl_align(16) KernelPhotonAccelInstance {
 
 /* The beam estimate's exactly-once check (CYCLES_PHOTON_BEAM_CHECK, PhotonCausticsGPU): segment i
  * is the camera ray P + D t for t from segments[2 i].w to segments[2 i + 1].w, with P in
- * segments[2 i] and D in segments[2 i + 1]. */
+ * segments[2 i] and D in segments[2 i + 1]. Segments with odd i are traced in consecutive pieces
+ * [lo, hi), the last one closed, as a heterogeneous segment's walk traces its chunks: cut at even
+ * steps (PHOTON_BEAM_CHECK_PIECES pieces) and at the t of up to two photons that count, so that a
+ * cut falls exactly on a photon. Those are bounds[2 i] and bounds[2 i + 1] (a hash of the photon's
+ * index in the high 32 bits, so a pseudo-random one wins the minimum, its t's bits in the low
+ * ones; all bits set for none), which the brute-force count fills first, with bounds_pass set. */
 struct KernelPhotonBeamCheck {
   const KernelPhotonMap *map = nullptr;
   const float4 *segments = nullptr;
   uint num_segments = 0;
+  uint64_t *bounds = nullptr;
+  int bounds_pass = 0;
 };
+#define PHOTON_BEAM_CHECK_PIECES 8
 
 /* Key of photon k of batch path i in a GPU batch's output: i * PHOTON_GPU_KEY_STRIDE + k. A path
  * stores at most PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH photons, and a

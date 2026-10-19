@@ -291,7 +291,8 @@ PHOTON_GPU_KERNEL(photon_grid_gather)(const KernelPhotonGPU *in,
 /* --------------------------------------------------------------------------------------------
  * Volume photons (Volume Caustics): counted, then, after the surface grid's sort has put them
  * last in path order, their bounds and their order along a Morton curve over the bounds, for the
- * beam estimate's acceleration structure (photon_caustics_gpu.cpp, photon_beam.h). */
+ * beam estimate's acceleration structure (photon_caustics_gpu.cpp, photon_beam_trace() in
+ * photon_caustics.h). */
 
 /* The number of volume photons among n, added to *count (integer atomics: exact). */
 PHOTON_GPU_KERNEL(photon_volume_count)(const KernelPhotonGPU *photons, const uint n, uint *count)
@@ -431,8 +432,10 @@ PHOTON_GPU_KERNEL(photon_volume_aabbs)(const KernelPhotonGPU *records,
 }
 
 /* The beam estimate's exactly-once check's reference count (KernelPhotonBeamCheck): every volume
- * photon of the map against every segment, by the beam's own test (photon_beam_photon_counts()),
- * counted and hashed per segment as the beam's any-hit program does it. Integer atomics: exact. */
+ * photon of the map against every whole segment, by the beam's own test
+ * (photon_beam_photon_counts()), counted and hashed per segment as the beam's any-hit program does
+ * it. Integer atomics: exact. With bounds_pass, instead the photons where the segments traced in
+ * pieces are cut. */
 PHOTON_GPU_KERNEL(photon_beam_check_brute)(const KernelPhotonBeamCheck *check,
                                            unsigned long long *results)
 {
@@ -451,6 +454,17 @@ PHOTON_GPU_KERNEL(photon_beam_check_brute)(const KernelPhotonBeamCheck *check,
         &ray, make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), a.w, b.w, false, a.w);
     float t;
     if (photon_beam_photon_counts(&ray, P, map->radius_sq, &t)) {
+      if (check->bounds_pass) {
+        /* Where segments traced in pieces are cut, besides the even steps. */
+        if (i & 1) {
+          unsigned long long *bounds = (unsigned long long *)check->bounds;
+          const unsigned long long bits = __float_as_uint(t);
+          atomicMin(&bounds[2 * i + 0], ((unsigned long long)hash_uint(k) << 32) | bits);
+          atomicMin(&bounds[2 * i + 1],
+                    ((unsigned long long)hash_uint2(k, 0x7f4a7c15u) << 32) | bits);
+        }
+        continue;
+      }
       atomicAdd(&results[3 * i + 0], 1ull);
       atomicAdd(&results[3 * i + 1], (unsigned long long)hash_uint(k));
       atomicAdd(&results[3 * i + 2], (unsigned long long)hash_uint2(k, 0x9e3779b9u));

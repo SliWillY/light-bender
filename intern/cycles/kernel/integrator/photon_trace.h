@@ -421,18 +421,18 @@
  *   evaluation per tentative collision) and evaluates the volume shader once per photon within r.
  *
  * On the GPU (OptiX, M4core T2) volume photons are compact records that carry, in their power, the
- * scattering coefficient where they scattered, and the mean cosine of the phase functions there
- * (photon_volume_record_encode()). The beam finds them by a ray through an acceleration structure
- * over them, built per pass, instead of the volume grid (photon_beam_trace(),
- * kernel_photon_volume.cu), and each photon counts once (checked against a brute-force count with
- * CYCLES_PHOTON_BEAM_CHECK). Through H the result is the CPU's: the segment's transmittance and
- * phase functions, the photon's scattering coefficient being the segment's own in one medium.
- * Through X the transmittance comes from the same walk, but each photon brings its own scattering
- * coefficient, and its phase as Henyey-Greenstein with that mean cosine, where the CPU evaluates the
- * camera's stack at the photon's projection (no shader evaluation per photon). The two agree as the
- * radius shrinks; they differ for phase functions that aren't Henyey-Greenstein (Mie, Draine,
- * Rayleigh, Fournier-Forand: their mean cosine, as volume guiding takes it), and within r of a
- * boundary between volumes (on both kinds of segment).
+ * scattering coefficient where they scattered (photon_volume_record_encode()). The beam finds them
+ * by a ray through an acceleration structure over them, built per pass, instead of the volume grid
+ * (photon_beam_trace(), kernel_photon_volume.cu), and each photon counts once (checked against a
+ * brute-force count with CYCLES_PHOTON_BEAM_CHECK, also in consecutive pieces of a segment as the
+ * walk's chunks trace it). Through H the result is the CPU's: the segment's transmittance and phase
+ * functions, the photon's scattering coefficient being the segment's own in one medium. Through X
+ * the transmittance comes from the same walk, the phase functions are the camera's own, evaluated
+ * once per chunk of the walk (photon_beam_chunk_phases()), and each photon brings its own
+ * scattering coefficient, where the CPU evaluates the camera's stack at each photon's projection.
+ * The two agree as the radius shrinks; they also differ where the phase functions vary within a
+ * chunk (a textured anisotropy, two volumes of different anisotropy whose densities vary apart),
+ * and within r of a boundary between volumes (on both kinds of segment).
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
@@ -611,22 +611,20 @@ ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit
       photon_record_encode(photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
 }
 
-/* Store volume photon k as photon_gpu_store() does, with the scattering coefficient and the phase
- * functions' mean cosine where it scattered (photon_volume_record_encode()). */
+/* Store volume photon k as photon_gpu_store() does, with the scattering coefficient where it
+ * scattered (photon_volume_record_encode()). */
 ccl_device_inline void photon_gpu_store_volume(const ccl_private KernelPhotonEmit *emit,
                                                const uint photon_index,
                                                IntegratorState state,
                                                const int k,
                                                const ccl_private KernelPhoton &photon,
-                                               const Spectrum sigma_s,
-                                               const float g)
+                                               const Spectrum sigma_s)
 {
   photon_gpu_store_record(
       state,
       k,
       photon_volume_record_encode(photon,
                                   spectrum_to_rgb(sigma_s),
-                                  g,
                                   hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
 }
 #else
@@ -2848,7 +2846,18 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
   integrator_state_write_shadow_ray(shadow_state, &segment);
   INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
   Spectrum transmittance = one_spectrum();
+#  ifdef __KERNEL_OPTIX__
+  if (integrate_transparent_volume_shadow(kg, shadow_state, 0, 0, 0, &transmittance) ==
+      TRANSPARENT_SHADOW_EVAL_CACHE_MISS)
+  {
+    /* A density texture's tile isn't loaded yet: the batch is traced again once it is, as for
+     * the trace's other shader evaluations. (A miss on a segment that dims the photon to nothing
+     * is reported as opaque instead, as to stock's shadow rays.) */
+    photon_gpu_cache_miss();
+  }
+#  else
   integrate_transparent_volume_shadow(kg, shadow_state, 0, 0, 0, &transmittance);
+#  endif
   return transmittance;
 }
 
@@ -2865,34 +2874,13 @@ enum PhotonVolumeEvent {
 
 /* A photon's scatter in a volume: where along the ray, the new direction, and the phase
  * functions' weight times the scattering coefficient; and for the GPU's volume photon record
- * (photon_volume_record_encode()) the scattering coefficient there and the mean cosine of the
- * phase functions. */
+ * (photon_volume_record_encode()) the scattering coefficient there. */
 struct PhotonVolumeScatter {
   float t;
   float3 D;
   Spectrum weight;
   Spectrum sigma_s;
-  float g;
 };
-
-/* The mean cosine of the phase functions `phases`, mixed by their sample weights as a camera path
- * picks them: what the GPU's beam estimate through a heterogeneous volume evaluates a volume
- * photon's phase with, as Henyey-Greenstein (photon_volume_record_encode()). Each closure's is
- * Cycles' own Henyey-Greenstein approximation, the one volume guiding uses (volume_phase_get_g()):
- * exact for Henyey-Greenstein, Rayleigh as isotropic, Draine by its g. Clamped as
- * volume_henyey_greenstein_setup() clamps. */
-ccl_device_inline float photon_phases_mean_cosine(const ccl_private ShaderVolumePhases *phases)
-{
-  float sum = 0.0f;
-  float sum_weight = 0.0f;
-  for (int i = 0; i < phases->num_closure; i++) {
-    const ccl_private ShaderVolumeClosure *svc = &phases->closure[i];
-    sum += svc->sample_weight * volume_phase_get_g(svc);
-    sum_weight += svc->sample_weight;
-  }
-  const float g = (sum_weight > 0.0f) ? sum / sum_weight : 0.0f;
-  return signf(g) * min(fabsf(g), 1.0f - 1e-3f);
-}
 
 /* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
  * volume shader sees a bounce ray). */
@@ -3070,7 +3058,6 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
         scatter->D = ray->D;
         scatter->weight = zero_spectrum();
         scatter->sigma_s = coeff.sigma_s;
-        scatter->g = photon_phases_mean_cosine(&phases);
         if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
           scatter->D = normalize(wo);
           scatter->weight = coeff.sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3269,7 +3256,6 @@ photon_volume_sample(KernelGlobals kg,
   scatter->D = ray->D;
   scatter->weight = zero_spectrum();
   scatter->sigma_s = sigma_s;
-  scatter->g = photon_phases_mean_cosine(&phases);
   if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
     scatter->D = normalize(wo);
     scatter->weight = sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3282,6 +3268,73 @@ photon_volume_sample(KernelGlobals kg,
 #  define PHOTON_BEAM_WALK_SIZE 32
 #  define PHOTON_BEAM_WALK_ROULETTE 0.05f
 
+#  ifdef __KERNEL_OPTIX__
+/* Copy the fields of a shader data before its closures (ShaderDataTinyStorage's part). */
+ccl_device_inline void photon_shader_data_head_copy(ccl_private ShaderData *dst,
+                                                    const ccl_private ShaderData *src)
+{
+  memcpy(dst, src, sizeof(ShaderDataTinyStorage));
+}
+
+/* The phase functions of the camera's volume stack at P into `phases` (none if nothing scatters
+ * there), evaluated with the camera path's ray visibility and flags, as the CPU's gather evaluates
+ * them at each photon's projection. Out of line, so that the module has the shader interpreter
+ * once for both of photon_beam_chunk_phases()'s points. */
+ccl_device_noinline bool photon_beam_phases_at(KernelGlobals kg,
+                                               IntegratorState state,
+                                               ccl_private ShaderData *sd,
+                                               const float3 P,
+                                               const PathRayVisibility visibility,
+                                               const uint32_t path_flag,
+                                               ccl_private ShaderVolumePhases *phases)
+{
+  sd->P = P;
+  volume_shader_eval<false>(kg, state, sd, visibility, path_flag);
+  phases->num_closure = 0;
+  if (sd->runtime_flag & SR_SCATTER) {
+    volume_shader_copy_phases(phases, sd);
+  }
+  return phases->num_closure > 0;
+}
+
+/* The camera's phase functions for the photons of the chunk [lo, hi) of a heterogeneous segment's
+ * walk on the GPU, as the homogeneous gather takes the segment's (photon_volume_gather()): the
+ * camera's volume stack evaluated once, at the chunk's midpoint on the camera ray, or, where
+ * nothing scatters there (a pocket of a textured density), at the chunk's photon nearest the
+ * midpoint, found by a beam trace that only looks (PhotonBeamQuery::probe). That is exact where
+ * the phase functions' types and parameters and the ratios of their weights don't vary in space:
+ * any one phase function, Mie's pair, or several on one density. Where they vary (a textured
+ * anisotropy, fog and smoke of different anisotropy whose densities vary apart) the chunk's
+ * photons take those of that point. `sd` is the walk's (its wi points to the camera), q->ray is
+ * set to the chunk, and q's walk to its transmittance. False if the chunk has no photon that
+ * counts, or the stack scatters at neither point. */
+ccl_device_inline bool photon_beam_chunk_phases(KernelGlobals kg,
+                                                IntegratorState state,
+                                                ccl_private ShaderData *sd,
+                                                const ccl_global KernelPhotonMap *map,
+                                                ccl_private PhotonBeamQuery *q,
+                                                const float lo,
+                                                const float hi,
+                                                const PathRayVisibility visibility,
+                                                const uint32_t path_flag,
+                                                ccl_private ShaderVolumePhases *phases)
+{
+  const float mid = 0.5f * (lo + hi);
+  if (photon_beam_phases_at(
+          kg, state, sd, photon_beam_ray_point(&q->ray, mid), visibility, path_flag, phases))
+  {
+    return true;
+  }
+  q->probe = true;
+  q->probe_found = false;
+  q->probe_mid = mid;
+  photon_beam_trace(map, q, lo, hi);
+  q->probe = false;
+  return q->probe_found &&
+         photon_beam_phases_at(kg, state, sd, q->probe_P, visibility, path_flag, phases);
+}
+#  endif
+
 /* The beam estimate on a camera segment through a stack with a heterogeneous volume (X), declared
  * in photon_caustics.h, on the paths integrate_volume_photon_gather() gathers on for a homogeneous
  * one: every volume photon within r of the segment adds T(tmin, t) sigma_s phase power / (pi r^2)
@@ -3291,7 +3344,9 @@ photon_volume_sample(KernelGlobals kg,
  * majorants: the running product of 1 - sigma_t / majorant over the tentative collisions before t
  * is an unbiased estimate for every t at once (and for any majorant); below
  * PHOTON_BEAM_WALK_ROULETTE it goes on by Russian roulette. The walk is held in chunks of
- * PHOTON_BEAM_WALK_SIZE collisions, each gathering the photons whose t lies in its interval. */
+ * PHOTON_BEAM_WALK_SIZE collisions, each gathering the photons whose t lies in its interval. On the
+ * GPU each photon brings its own scattering coefficient, and a chunk's photons take the phase
+ * functions of one point of it (photon_beam_chunk_phases()). */
 ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     KernelGlobals kg,
     IntegratorState state,
@@ -3335,11 +3390,17 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   }
 
 #  ifdef __KERNEL_OPTIX__
-  /* The walk evaluates extinction only (volume_shader_eval_extinction()), without closures: on the
-   * GPU the volume photons carry their scattering coefficient and phase
-   * (photon_volume_record_encode()), so no shader is evaluated per photon. */
-  ShaderDataTinyStorage sd_storage;
-  ccl_private ShaderData &sd = *AS_SHADER_DATA(&sd_storage);
+  /* On the GPU the walk and the chunks' phase functions (photon_beam_chunk_phases()) use the
+   * segment's own shader data, which stock's integration of the segment was done with: what stock
+   * reads of it after that lies before the closures (the scatters' phase functions are copied out,
+   * VolumeIntegrateResult), so those fields are saved here and restored when the gather is done.
+   * The walk thus needs no shader data of its own, and a chunk's evaluation with closures no room
+   * for them on the stack, which OptiX gives every thread the device can run. The photons bring
+   * their scattering coefficient (photon_volume_record_encode()). */
+  ShaderDataTinyStorage saved_storage;
+  ccl_private ShaderData *saved = AS_SHADER_DATA(&saved_storage);
+  photon_shader_data_head_copy(saved, segment_sd);
+  ccl_private ShaderData &sd = *segment_sd;
 #  else
   ShaderData sd;
 #  endif
@@ -3357,6 +3418,9 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   if (!volume_octree_setup<false>(
           kg, &segment, &sd, state, &walk_rng_state, visibility, path_flag, octree))
   {
+#  ifdef __KERNEL_OPTIX__
+    photon_shader_data_head_copy(segment_sd, saved);
+#  endif
     return;
   }
 
@@ -3369,11 +3433,17 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   passes.split = false;
 
 #  ifdef __KERNEL_OPTIX__
-  /* The beam on RT cores: one query for every chunk of the walk (photon_beam_trace()). */
+  /* The beam on RT cores: one query for every chunk of the walk (photon_beam_trace()), photons
+   * measured from the same point for the whole segment, so that each counts in one chunk only
+   * (photon_beam_ray_piece()), with the chunk's phase functions. */
   PhotonBeamQuery q;
   photon_beam_query_init(&q, map);
   q.camera = &camera;
   q.passes = use_passes ? &passes : nullptr;
+  ShaderVolumePhases chunk_phases;
+  q.sd = &sd;
+  q.phases = &chunk_phases;
+  photon_beam_ray_init(&q.ray, ray->P, ray->D, t_range.min, t_range.max, false, t_range.min);
 #  else
   /* The grid's slabs along the ray's major axis, as photon_volume_gather() visits them. */
   const float3 aD = fabs(ray->D);
@@ -3450,7 +3520,12 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     q.walk_T = walk_T;
     q.walk_n = n;
     q.T_lo = T_lo;
-    photon_beam_trace(map, &q, ray->P, ray->D, lo, hi, !walk_end, lo, hi);
+    photon_beam_ray_piece(&q.ray, lo, hi, !walk_end);
+    if (photon_beam_chunk_phases(
+            kg, state, &sd, map, &q, lo, hi, visibility, path_flag, &chunk_phases))
+    {
+      photon_beam_trace(map, &q, lo, hi);
+    }
 #  else
     const float3 A = P + D * lo;
     const float3 B = P + D * hi;
@@ -3538,8 +3613,12 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   }
 
 #  ifdef __KERNEL_OPTIX__
-  if (sd.runtime_flag & SR_CACHE_MISS) {
-    /* The walk missed the image cache: nothing written, and the segment is shaded again. */
+  /* The segment's shader data as stock's integration left it. */
+  const bool cache_miss = (sd.runtime_flag & SR_CACHE_MISS) != 0;
+  photon_shader_data_head_copy(segment_sd, saved);
+  if (cache_miss) {
+    /* The walk or a chunk's phase functions missed the image cache: nothing written, and the
+     * segment is shaded again (it writes stock's light then, volume_integrate_null_scattering()). */
     segment_sd->runtime_flag |= SR_CACHE_MISS;
     return;
   }
@@ -3881,8 +3960,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
 #  ifdef __KERNEL_OPTIX__
-          photon_gpu_store_volume(
-              emit, photon_index, state, store_index, photon, scatter.sigma_s, scatter.g);
+          photon_gpu_store_volume(emit, photon_index, state, store_index, photon, scatter.sigma_s);
 #  endif
         }
         if (is_zero(scatter.weight)) {

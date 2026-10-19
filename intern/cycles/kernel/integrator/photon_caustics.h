@@ -632,9 +632,12 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
  * heterogeneous segment's walk (integrate_volume_photon_gather_heterogeneous()). */
 
 /* The part of a camera ray whose volume photons count: those at distance t along it in [t_lo,
- * t_hi], or [t_lo, t_hi) with open_hi, and within the gather radius of it, as on the CPU. The ray
- * traced starts at S, at t0 along the camera ray, and photons are measured from there, so that
- * their rounding follows the traced part's extent, not the camera's distance. */
+ * t_hi], or [t_lo, t_hi) with open_hi, and within the gather radius of it, as on the CPU. Photons
+ * are measured from S, at t0 along the camera ray, so that their rounding follows the traced
+ * part's extent, not the camera's distance. S and t0 stay the same for a whole camera segment
+ * while [t_lo, t_hi) moves along it (photon_beam_ray_piece(), the chunks of a heterogeneous
+ * segment's walk): a photon then has the same t in every piece, so consecutive half-open pieces
+ * count it exactly once. */
 struct PhotonBeamRay {
   float3 S;
   float3 D;
@@ -666,6 +669,32 @@ ccl_device_inline void photon_beam_ray_init(ccl_private PhotonBeamRay *ray,
   ray->t_lo = t_lo;
   ray->t_hi = t_hi;
   ray->open_hi = open_hi;
+}
+
+/* From now on count the photons with t in [t_lo, t_hi), or [t_lo, t_hi] without open_hi, measured
+ * from the same S. */
+ccl_device_inline void photon_beam_ray_piece(ccl_private PhotonBeamRay *ray,
+                                             const float t_lo,
+                                             const float t_hi,
+                                             const bool open_hi)
+{
+  ray->t_lo = t_lo;
+  ray->t_hi = t_hi;
+  ray->open_hi = open_hi;
+}
+
+/* The point at distance t along the camera ray, from S (explicit rounding on the GPU): where the
+ * traversal of a piece from t on starts. */
+ccl_device_inline float3 photon_beam_ray_point(const ccl_private PhotonBeamRay *ray, const float t)
+{
+#ifdef __KERNEL_GPU__
+  const float dt = __fsub_rn(t, ray->t0);
+  return make_float3(__fadd_rn(ray->S.x, __fmul_rn(ray->D.x, dt)),
+                     __fadd_rn(ray->S.y, __fmul_rn(ray->D.y, dt)),
+                     __fadd_rn(ray->S.z, __fmul_rn(ray->D.z, dt)));
+#else
+  return ray->S + ray->D * (t - ray->t0);
+#endif
 }
 
 /* Whether a volume photon at photon_P counts for `ray`, and its distance t along the camera ray.
@@ -709,11 +738,12 @@ struct PhotonBeamQuery {
   bool check;
   uint check_count;
   uint64_t check_hash[2];
-  /* A homogeneous segment: the camera's transmittance from t_start with sigma_t and its phase
-   * functions (sd's wi points to the camera). With phases null, a chunk of a heterogeneous
-   * segment's walk: the transmittance after each of its walk_n collisions at walk_t
-   * (ascending), T_lo before the first, and each photon's phase from its record
-   * (photon_volume_record_g()). */
+  /* Each photon's light toward the camera: the camera's transmittance to it times the camera's
+   * phase functions `phases` (sd's wi points to the camera) times the record's power. A
+   * homogeneous segment: the transmittance from t_start with sigma_t, and the segment's phase
+   * functions. With walk_T, a chunk of a heterogeneous segment's walk: the transmittance after
+   * each of its walk_n collisions at walk_t (ascending), T_lo before the first, and the chunk's
+   * phase functions (photon_beam_chunk_phases()). */
   float t_start;
   Spectrum sigma_t;
   const ccl_private ShaderData *sd;
@@ -722,6 +752,15 @@ struct PhotonBeamQuery {
   const ccl_private Spectrum *walk_T;
   int walk_n;
   Spectrum T_lo;
+  /* Probe (photon_beam_chunk_phases()): instead of summing light, find the photon that would count
+   * nearest probe_mid along the ray (the lowest index among equally near ones, so whatever order
+   * the traversal finds them in): its position, distance and index. */
+  bool probe;
+  bool probe_found;
+  float probe_mid;
+  float probe_dist;
+  uint probe_k;
+  float3 probe_P;
   /* The map, the camera path's bounce counts, the light passes and light groups (null for none),
    * and the sum. */
   const ccl_global KernelPhotonMap *map;
@@ -745,6 +784,12 @@ ccl_device_inline void photon_beam_query_init(ccl_private PhotonBeamQuery *q,
   q->walk_T = nullptr;
   q->walk_n = 0;
   q->T_lo = one_spectrum();
+  q->probe = false;
+  q->probe_found = false;
+  q->probe_mid = 0.0f;
+  q->probe_dist = 0.0f;
+  q->probe_k = 0;
+  q->probe_P = zero_float3();
   q->map = map;
   q->camera = nullptr;
   q->passes = nullptr;
@@ -776,31 +821,40 @@ ccl_device_inline void photon_beam_accumulate(KernelGlobals kg,
   {
     return;
   }
-  const float3 wi = photon_record_wi(record);
-  const Spectrum power = rgb_to_spectrum(photon_record_power(record));
-  Spectrum term;
-  if (q->phases) {
-    /* A homogeneous segment: the camera's transmittance and phase functions. */
-    BsdfEval phase_eval;
-    bsdf_eval_init(&phase_eval, zero_spectrum());
-    _volume_shader_phase_eval_mis(q->sd, q->phases, wi, nullptr, &phase_eval, 0.0f, 0.0f);
-    term = volume_color_transmittance(q->sigma_t, t - q->t_start) * bsdf_eval_sum(&phase_eval) *
-           power;
+  Spectrum T;
+  if (q->walk_T == nullptr) {
+    /* A homogeneous segment. */
+    T = volume_color_transmittance(q->sigma_t, t - q->t_start);
   }
   else {
-    /* A heterogeneous segment: the walk's transmittance at t, looked up as on the CPU, and the
-     * photon's phase as Henyey-Greenstein (the camera ray points away from the camera, so the
-     * scattering angle's cosine is D.wi). */
-    Spectrum T = q->T_lo;
+    /* A chunk of a heterogeneous segment's walk: the transmittance at t, looked up as on the
+     * CPU. */
+    T = q->T_lo;
     for (int j = 0; j < q->walk_n && q->walk_t[j] < t; j++) {
       T = q->walk_T[j];
     }
     if (is_zero(T)) {
       return;
     }
-    term = T * phase_henyey_greenstein(dot(q->ray.D, wi), photon_volume_record_g(record)) *
-           power;
   }
+  if (q->probe) {
+    const float dist = fabsf(t - q->probe_mid);
+    if (!q->probe_found || dist < q->probe_dist || (dist == q->probe_dist && k < q->probe_k)) {
+      q->probe_found = true;
+      q->probe_dist = dist;
+      q->probe_k = k;
+      q->probe_P = photon_record_P(record);
+    }
+    return;
+  }
+  /* The camera's phase functions, mixed by their sample weights as the camera path samples them,
+   * toward the photon's previous vertex. */
+  const float3 wi = photon_record_wi(record);
+  const Spectrum power = rgb_to_spectrum(photon_record_power(record));
+  BsdfEval phase_eval;
+  bsdf_eval_init(&phase_eval, zero_spectrum());
+  _volume_shader_phase_eval_mis(q->sd, q->phases, wi, nullptr, &phase_eval, 0.0f, 0.0f);
+  const Spectrum term = T * bsdf_eval_sum(&phase_eval) * power;
   photon_gather_sum_add(&q->L, term);
   if (q->passes && q->passes->lightgroups) {
     photon_gather_lightgroup_add(kg, q->passes, map, record.light_flags, term);
@@ -824,20 +878,14 @@ ccl_device_inline void photon_beam_cluster(KernelGlobals kg,
 }
 
 #  ifdef __KERNEL_OPTIX__
-/* Every volume photon of the map that counts for the camera ray P + D t, t in [t_lo, t_hi] (or
- * [t_lo, t_hi) with open_hi), into the query: a ray from t0 to t1 along it through the
+/* Every volume photon of the map that counts for q->ray (photon_beam_ray_init(),
+ * photon_beam_ray_piece()) into the query: a ray from t0 to t1 along the camera ray through the
  * acceleration structure over them, whose any-hit program sums them. */
 ccl_device_inline void photon_beam_trace(const ccl_global KernelPhotonMap *map,
                                          ccl_private PhotonBeamQuery *q,
-                                         const float3 P,
-                                         const float3 D,
-                                         const float t_lo,
-                                         const float t_hi,
-                                         const bool open_hi,
                                          const float t0,
                                          const float t1)
 {
-  photon_beam_ray_init(&q->ray, P, D, t_lo, t_hi, open_hi, t0);
   if (map->volume_traversable == 0 || !(t0 <= t1)) {
     return;
   }
@@ -847,8 +895,8 @@ ccl_device_inline void photon_beam_trace(const ccl_global KernelPhotonMap *map,
    * program reads payload values this ray doesn't have. The hit group is the instances' SBT
    * offset (PHOTON_BEAM_SBT_OFFSET); the ray's own is 0. */
   optixTraverse((OptixTraversableHandle)map->volume_traversable,
-                q->ray.S,
-                D,
+                photon_beam_ray_point(&q->ray, t0),
+                q->ray.D,
                 0.0f,
                 t1 - t0,
                 0.0f,
@@ -927,8 +975,8 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
   q.phases = &phases;
   q.camera = camera;
   q.passes = use_passes ? passes : nullptr;
-  photon_beam_trace(
-      map, &q, ray->P, ray->D, ray->tmin, ray->tmax, false, t_range.min, t_range.max);
+  photon_beam_ray_init(&q.ray, ray->P, ray->D, ray->tmin, ray->tmax, false, t_range.min);
+  photon_beam_trace(map, &q, t_range.min, t_range.max);
   return photon_gather_sum_get(&q.L) * map->inv_kernel_area;
 #  else
   const float3 aD = fabs(ray->D);

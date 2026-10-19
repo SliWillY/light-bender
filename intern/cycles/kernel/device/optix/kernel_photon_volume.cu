@@ -62,9 +62,10 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_shade_volume_photon
 }
 
 /* The beam estimate's exactly-once check (KernelPhotonBeamCheck): segment i traced through the
- * map's volume photons, counting them and summing two hashes of their indices into results[3 i]
- * onward, to compare with photon_beam_check_brute's count of every photon. The check's data come
- * through the path index and render buffer launch parameters. */
+ * map's volume photons, whole or (odd i) in consecutive pieces, counting them and summing two
+ * hashes of their indices into results[3 i] onward, to compare with photon_beam_check_brute's
+ * count of every photon against the whole segment. The check's data come through the path index
+ * and render buffer launch parameters. */
 extern "C" __global__ void __raygen__kernel_optix_photon_beam_check()
 {
   const ccl_global KernelPhotonBeamCheck *check = (const ccl_global KernelPhotonBeamCheck *)
@@ -81,15 +82,42 @@ extern "C" __global__ void __raygen__kernel_optix_photon_beam_check()
   PhotonBeamQuery q;
   photon_beam_query_init(&q, check->map);
   q.check = true;
-  photon_beam_trace(check->map,
-                    &q,
-                    make_float3(a.x, a.y, a.z),
-                    make_float3(b.x, b.y, b.z),
-                    a.w,
-                    b.w,
-                    false,
-                    a.w,
-                    b.w);
+  photon_beam_ray_init(
+      &q.ray, make_float3(a.x, a.y, a.z), make_float3(b.x, b.y, b.z), a.w, b.w, false, a.w);
+  if (!(i & 1) || check->bounds == nullptr) {
+    photon_beam_trace(check->map, &q, a.w, b.w);
+  }
+  else {
+    /* In consecutive pieces [lo, hi), the last one closed, as a heterogeneous segment's walk
+     * traces its chunks (integrate_volume_photon_gather_heterogeneous()): cut at the t of up to
+     * two photons that count and at even steps, in ascending order. */
+    float cuts[PHOTON_BEAM_CHECK_PIECES + 1];
+    int num_cuts = 0;
+    for (int j = 0; j < 2; j++) {
+      const uint64_t bound = check->bounds[2 * i + j];
+      if (bound != ~uint64_t(0)) {
+        cuts[num_cuts++] = __uint_as_float(uint(bound & 0xffffffffu));
+      }
+    }
+    for (int j = 1; j < PHOTON_BEAM_CHECK_PIECES; j++) {
+      cuts[num_cuts++] = a.w + (b.w - a.w) * (float(j) / float(PHOTON_BEAM_CHECK_PIECES));
+    }
+    for (int j = 1; j < num_cuts; j++) {
+      const float cut = cuts[j];
+      int m = j;
+      for (; m > 0 && cuts[m - 1] > cut; m--) {
+        cuts[m] = cuts[m - 1];
+      }
+      cuts[m] = cut;
+    }
+    float lo = a.w;
+    for (int j = 0; j <= num_cuts; j++) {
+      const float hi = (j < num_cuts) ? fmaxf(cuts[j], lo) : b.w;
+      photon_beam_ray_piece(&q.ray, lo, hi, j < num_cuts);
+      photon_beam_trace(check->map, &q, lo, hi);
+      lo = hi;
+    }
+  }
   ccl_global uint64_t *results = (ccl_global uint64_t *)kernel_params.render_buffer;
   results[3 * i + 0] = q.check_count;
   results[3 * i + 1] = q.check_hash[0];

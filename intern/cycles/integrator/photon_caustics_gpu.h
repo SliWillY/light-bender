@@ -149,7 +149,9 @@ class PhotonCausticsGPU {
                           KernelPhotonMap &map,
                           PhotonPassGPUStats &stats);
   /* The exactly-once check of the map just built (CYCLES_PHOTON_BEAM_CHECK=N, a debug setting):
-   * N segments through its volume photons, traced against the brute-force count (logged). */
+   * N segments through its volume photons, every other one traced in consecutive pieces as the
+   * heterogeneous gather's chunks are (KernelPhotonBeamCheck), against the brute-force count of
+   * the whole segment (logged). */
   void check_volume_accel(const KernelPhotonMap &map);
   /* Grow the map memory to hold `num_photons` photons and `num_cells` slot entries. Only while it
    * holds no map. */
@@ -265,6 +267,7 @@ class PhotonCausticsGPU {
   device_vector<float4> check_segments_;
   device_vector<uint64_t> check_results_;
   device_vector<uint64_t> check_brute_;
+  device_vector<uint64_t> check_bounds_;
   /* A beam acceleration structure couldn't be built, or was built in chunks smaller than the
    * default for want of memory (each logged once). */
   bool logged_no_accel_ = false;

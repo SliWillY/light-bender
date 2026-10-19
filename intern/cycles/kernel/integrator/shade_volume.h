@@ -2011,7 +2011,14 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
       /* Volume Caustics: the photon light that this segment scatters toward the camera. After the
        * segment's integration, which doesn't change the path's state, so that on the GPU a segment
        * that missed the image cache gathers only when it is shaded again. */
+      const bool integration_cache_miss = (sd->runtime_flag & SR_CACHE_MISS) != 0;
       integrate_volume_photon_gather_heterogeneous(kg, state, ray, sd, rng_state, render_buffer);
+      if (!integration_cache_miss && (sd->runtime_flag & SR_CACHE_MISS)) {
+        /* Only the gather's own walk missed it: the segment is shaded again all the same
+         * (volume_integrate() returns VOLUME_PATH_CACHE_MISS), and that writes the emission,
+         * denoising features and optical depth below, which would count twice if written now. */
+        return;
+      }
     }
 #  endif
   }

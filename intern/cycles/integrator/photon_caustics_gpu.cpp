@@ -106,6 +106,7 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device, DeviceQueue *queue)
       check_segments_(device, "photon_beam_check_segments", MEM_READ_ONLY),
       check_results_(device, "photon_beam_check_results", MEM_READ_WRITE),
       check_brute_(device, "photon_beam_check_brute", MEM_READ_WRITE),
+      check_bounds_(device, "photon_beam_check_bounds", MEM_READ_WRITE),
       volume_count_(device, "photon_volume_count", MEM_READ_WRITE),
       volume_bounds_(device, "photon_volume_bounds", MEM_READ_WRITE),
       bounds_partials_(device, "photon_bounds_partials"),
@@ -1113,10 +1114,17 @@ void PhotonCausticsGPU::check_volume_accel(const KernelPhotonMap &map)
   queue_->copy_to_device(check_segments_);
   /* The map as the device sees it: in maps_, at its index in the call. */
   queue_->copy_to_device(maps_);
+  /* Where the segments traced in pieces are cut at photons (KernelPhotonBeamCheck::bounds): found
+   * by a first brute-force pass. */
+  uint64_t *bounds = check_bounds_.alloc(2 * size_t(num_segments));
+  std::fill(bounds, bounds + 2 * size_t(num_segments), ~uint64_t(0));
+  queue_->copy_to_device(check_bounds_);
   KernelPhotonBeamCheck &check = *check_.alloc(1);
   check.map = (const KernelPhotonMap *)maps_.device_pointer + num_maps_;
   check.segments = (const float4 *)check_segments_.device_pointer;
   check.num_segments = uint(num_segments);
+  check.bounds = (uint64_t *)check_bounds_.device_pointer;
+  check.bounds_pass = 1;
   queue_->copy_to_device(check_);
   check_results_.alloc(3 * size_t(num_segments));
   check_brute_.alloc(3 * size_t(num_segments));
@@ -1125,6 +1133,13 @@ void PhotonCausticsGPU::check_volume_accel(const KernelPhotonMap &map)
   device_ptr d_check = check_.device_pointer;
   device_ptr d_results = check_results_.device_pointer;
   device_ptr d_brute = check_brute_.device_pointer;
+  {
+    const DeviceKernelArguments args(&d_check, &d_brute);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_BEAM_CHECK_BRUTE, int(map.num_volume_photons), args);
+  }
+  queue_->synchronize();
+  check.bounds_pass = 0;
+  queue_->copy_to_device(check_);
   const double start = time_dt();
   {
     const DeviceKernelArguments args(&d_check, &d_results);
@@ -1163,7 +1178,8 @@ void PhotonCausticsGPU::check_volume_accel(const KernelPhotonMap &map)
            << " by one, " << empty << " segments with none) of " << map.num_volume_photons
            << " in " << divide_up(size_t(map.num_volume_photons), size_t(map.volume_cluster_size))
            << " clusters of " << map.volume_cluster_size << " in chunks of "
-           << map.volume_chunk_clusters << "; " << differ
+           << map.volume_chunk_clusters << ", every other segment traced in up to "
+           << PHOTON_BEAM_CHECK_PIECES + 2 << " pieces cut at photons and even steps; " << differ
            << " segments differ from the brute-force count (traced in " << trace_time << " s)";
 }
 
@@ -1573,11 +1589,9 @@ void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num
     const KernelPhotonGPU &record = records.data()[i];
     KernelPhoton photon;
     photon.P = record.P;
-    /* A volume photon's N is zero, as on the CPU; its record's g goes to N.x instead, and its
-     * power is times the scattering coefficient (photon_volume_record_encode()). */
-    photon.N = photon_record_is_volume(record) ?
-                   make_float3(photon_volume_record_g(record), 0.0f, 0.0f) :
-                   photon_record_N(record);
+    /* A volume photon has no normal (zero, as on the CPU), and its power is times the scattering
+     * coefficient (photon_volume_record_encode()). */
+    photon.N = photon_record_is_volume(record) ? zero_float3() : photon_record_N(record);
     photon.wi = photon_record_wi(record);
     photon.power = photon_record_power(record);
     const PhotonRecordMeta meta = photon_record_meta(record);
