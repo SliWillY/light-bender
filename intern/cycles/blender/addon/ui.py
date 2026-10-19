@@ -673,6 +673,15 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
         col.prop(cscene, "sample_clamp_indirect", text="Indirect Light")
 
 
+def photon_caustics_single_optix(context):
+    """Whether the render device is one OptiX GPU alone, the only GPU setup photon caustics render
+    on so far: several GPUs, or the CPU with a GPU, make a multi device, which renders without them
+    (Integrator::get_photon_caustics_params())."""
+    if not use_optix(context) or use_multi_device(context):
+        return False
+    return context.preferences.addons[__package__].preferences.get_num_gpu_devices() == 1
+
+
 def photon_caustics_material_emits(mat):
     """Whether a material has Emit Photons on and seems emissive: an Emission node or a Principled
     BSDF that isn't muted and whose Strength or Emission Strength is linked or above zero. Node
@@ -754,8 +763,10 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         col.prop(cscene, "blur_glossy")
         # While photons render, camera paths run with both switches off and photons supply that light.
-        # With OptiX they don't render yet with Open Shading Language.
-        photons_device = use_cpu(context) or use_optix(context)
+        # They render on the CPU and on one OptiX GPU alone (Integrator::get_photon_caustics_params():
+        # several GPUs, or CPU + GPU, make a multi device, which renders without photons), and with
+        # OptiX not yet with Open Shading Language.
+        photons_device = use_cpu(context) or photon_caustics_single_optix(context)
         photons_off_gpu = cscene.use_photon_caustics and use_optix(context) and cscene.shading_system
         photons_render = cscene.use_photon_caustics and photons_device and not photons_off_gpu
         col = layout.column(heading="Caustics", align=True)
@@ -778,8 +789,9 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         if not photons_device:
             col.label_multiline(
-                text="Photon caustics render on the CPU and with OptiX. On other GPUs they are off and "
-                "the Caustics pass stays black",
+                text="Photon caustics render on the CPU and on one OptiX GPU alone. On other GPUs, with "
+                "several devices or CPU and GPU together they are off: Reflective and Refractive apply "
+                "and the Caustics pass stays black",
                 icon='STATUS_INFO')
             return
         if photons_off_gpu:
@@ -801,11 +813,6 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
                     "or no light has it, no emissive material has Emit Photons and the world is "
                     "black or has Cast Photon Caustics off: caustics may not render",
                     icon='STATUS_WARNING')
-        if use_optix(context):
-            col.label_multiline(
-                text="With OptiX, scenes with a volume shader or Open Shading Language render without "
-                "photons for now",
-                icon='STATUS_INFO')
         # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
         # lights. Area, point, spot and sun lights, emissive meshes and the world emit photons so far.
         col.label_multiline(
