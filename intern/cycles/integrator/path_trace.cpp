@@ -595,6 +595,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   const int max_device_maps = map_on_device ? path_trace_work->photon_max_device_maps() : 1;
   bool device_pass_waiting = false;
   PhotonPassGPUStats stats;
+  /* The volume photons of the device's last pass, for the next pass's volume budget (on the CPU
+   * the host map's). Each pass's map is built before the next pass is traced. */
+  size_t device_last_volume = 0;
   for (int i = 0; map_on_device && i < num_samples;) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
@@ -613,7 +616,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             pass,
             num_paths,
             device_scene_->data.integrator.max_volume_bounce - 1,
-            photon_caustics_pass_.kernel_map()->num_volume_photons);
+            device_last_volume);
         min_volume_store_probability = min(min_volume_store_probability,
                                            photon_caustics_pass_.volume_store_probability());
         const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
@@ -637,7 +640,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         break;
       }
       device_pass_waiting = false;
+      device_last_volume = stats.num_volume;
       num_stored += stats.num_stored;
+      num_stored_volume += stats.num_volume;
       num_capped += stats.num_capped;
       device_totals.num_dropped += stats.num_dropped;
       device_totals.path_max = max(device_totals.path_max, stats.path_max);

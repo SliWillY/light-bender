@@ -98,9 +98,24 @@ class PhotonCausticsGPU {
   /* After trace_batch(): the batch path of the batch's photon `room` in path order, so the number
    * of its first paths whose photons all fit in `room`, with their photons in r_num_kept. */
   int batch_paths_fitting(size_t room, size_t &r_num_kept);
-  /* The grid over the pass's num_photons photons into the map memory at map_photons_used_ and
-   * map_cells_used_, with `table_size` slots. */
-  void build_grid(size_t num_photons, size_t table_size);
+  /* The grid over the pass's num_surface surface photons, of its num_photons photons, into the map
+   * memory at map_photons_used_ and map_cells_used_, with `table_size` slots. The pass's volume
+   * photons are left after the surface photons in path order: returns the device array of the
+   * pass's photon indices in that order, in values_ or values_b_ (r_order_in_b). */
+  device_ptr build_grid(size_t num_photons,
+                        size_t num_surface,
+                        size_t table_size,
+                        bool &r_order_in_b);
+  /* The volume photons of the pass, `order` from num_surface on (build_grid()), into Morton order in
+   * the volume map memory at map_volume_used_, and their bounds into `map`. */
+  void build_volume(device_ptr order, bool order_in_b, size_t num_surface, size_t num_volume,
+                    KernelPhotonMap &map);
+  /* The number of volume photons among the pass's num_photons photons. */
+  size_t count_volume(size_t num_photons);
+  /* Grow the volume map memory for the volume photons of the maps of one render call of
+   * `num_volume` volume photons each: as many maps as its share of the budget holds, at least one
+   * if the device has the memory. Only while it holds no map. */
+  bool alloc_volume_map_memory_for(size_t num_volume);
   /* Grow the map memory to hold `num_photons` photons and `num_cells` slot entries. Only while it
    * holds no map. */
   bool alloc_map_memory(size_t num_photons, size_t num_cells);
@@ -180,8 +195,11 @@ class PhotonCausticsGPU {
   device_only_memory<uint> values_b_;
   size_t capacity_ = 0;
   /* The pass traced last, until build_map(): its photons and its map's gather parameters, and
-   * what traced it, to trace it again with fewer photons if its map can't get the memory. */
+   * what traced it, to trace it again with fewer photons if its map can't get the memory. Of its
+   * photons pending_volume_ are volume photons, once counted. */
   size_t pending_photons_ = 0;
+  size_t pending_volume_ = 0;
+  bool pending_counted_ = false;
   KernelPhotonMap pending_map_;
   bool has_pending_ = false;
   KernelPhotonEmit pending_emit_;
@@ -196,6 +214,13 @@ class PhotonCausticsGPU {
   size_t map_photons_used_ = 0;
   size_t map_cells_used_ = 0;
   int num_maps_ = 0;
+  /* The volume photons of the render call's maps side by side, each map's in Morton order. */
+  device_only_memory<KernelPhotonGPU> map_volume_photons_;
+  size_t map_volume_used_ = 0;
+  /* Counts and bounds read back by build_map(), and the bounds reduction's scratch. */
+  device_vector<uint> volume_count_;
+  device_vector<float> volume_bounds_;
+  device_only_memory<float> bounds_partials_;
   /* A render call with room for one map only was logged. */
   bool logged_one_map_ = false;
 

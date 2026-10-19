@@ -82,8 +82,10 @@ struct PhotonCausticsParams {
 struct PhotonPassGPUStats {
   /* Photon paths traced (none without an emitter). */
   int num_paths = 0;
-  /* Photons in the pass's map. */
+  /* Photons in the pass's map, and of them the volume photons (Volume Caustics), counted when the
+   * map is built (PhotonCausticsGPU::build_map()). */
   size_t num_stored = 0;
+  size_t num_volume = 0;
   /* Photons the pass stored beyond what the photon memory holds, left out: the map then has the
    * photons of its first paths_kept paths, their light scaled to the pass. */
   size_t num_dropped = 0;

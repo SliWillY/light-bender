@@ -25,6 +25,7 @@
 #include "util/time.h"
 
 #include <atomic>
+#include <cstdlib>
 
 CCL_NAMESPACE_BEGIN
 
@@ -586,8 +587,12 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
 {
   PhotonCausticsParams params;
   /* The CPU, and OptiX for scenes without volumes and with SVM shading (M4core T1). Elsewhere the
-   * setting has no effect and Cycles renders as usual. */
-  const bool use_gpu = device->info.type == DEVICE_OPTIX && !scene_has_volume_ && !scene_uses_osl_;
+   * setting has no effect and Cycles renders as usual. CYCLES_PHOTON_GPU_VOLUMES lets photons run
+   * on OptiX in scenes with volumes, for tests of the GPU's photon trace in volumes while the
+   * camera side isn't there yet (M4core T2, a debug setting). */
+  static const bool gpu_volumes_debug = getenv("CYCLES_PHOTON_GPU_VOLUMES") != nullptr;
+  const bool use_gpu = device->info.type == DEVICE_OPTIX &&
+                       (!scene_has_volume_ || gpu_volumes_debug) && !scene_uses_osl_;
   params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
                photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {

@@ -233,9 +233,11 @@ PHOTON_GPU_KERNEL(photon_iota)(uint *values, const uint n)
 }
 
 /* --------------------------------------------------------------------------------------------
- * Hash grid over the pass's photons, as PhotonCausticsPass::build() builds it on the CPU: slot
- * keys, the sort by slot (stable, so each slot's photons stay in path order), the photons gathered
- * into slot order, and the slot starts from the sorted keys. */
+ * Hash grid over the pass's surface photons, as PhotonCausticsPass::build() builds it on the CPU:
+ * slot keys, the sort by slot (stable, so each slot's photons stay in path order), the photons
+ * gathered into slot order, and the slot starts from the sorted keys. A pass's volume photons
+ * (Volume Caustics) get the key one past the last slot, so the same stable sort leaves them after
+ * the surface photons, in path order: the CPU's partition (PhotonCausticsPass::build()). */
 
 PHOTON_GPU_KERNEL(photon_grid_keys)(const KernelPhotonGPU *photons,
                                     const uint n,
@@ -248,8 +250,10 @@ PHOTON_GPU_KERNEL(photon_grid_keys)(const KernelPhotonGPU *photons,
   if (index >= n) {
     return;
   }
-  keys[index] = photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
-                                 table_mask);
+  keys[index] = photon_record_is_volume(photons[index]) ?
+                    table_mask + 1u :
+                    photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
+                                     table_mask);
   values[index] = uint(index);
 }
 
@@ -282,6 +286,107 @@ PHOTON_GPU_KERNEL(photon_grid_gather)(const KernelPhotonGPU *in,
   if (index < n) {
     out[index] = in[order[index]];
   }
+}
+
+/* --------------------------------------------------------------------------------------------
+ * Volume photons (Volume Caustics): counted, then, after the surface grid's sort has put them
+ * last in path order, their bounds and their order along a Morton curve over the bounds, for the
+ * beam estimate's acceleration structure (photon_caustics_gpu.cpp, photon_beam.h). */
+
+/* The number of volume photons among n, added to *count (integer atomics: exact). */
+PHOTON_GPU_KERNEL(photon_volume_count)(const KernelPhotonGPU *photons, const uint n, uint *count)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  /* Every lane takes part in the ballot, those past the end as surface photons. */
+  const bool volume = (index < n) && photon_record_is_volume(photons[index]);
+  const uint ballot = __ballot_sync(0xffffffff, volume);
+  if ((threadIdx.x & 31) == 0 && ballot != 0u) {
+    atomicAdd(count, uint(__popc(ballot)));
+  }
+}
+
+/* Bounds of photons[order[i]] for i below n (with `partials` null), or of the n boxes in
+ * `partials` (min x, y, z, max x, y, z each): one box per block into `out`. Minimum and maximum
+ * are exact, so the result doesn't depend on the order. */
+PHOTON_GPU_KERNEL(photon_volume_bounds)(const KernelPhotonGPU *photons,
+                                        const uint *order,
+                                        const uint n,
+                                        const float *partials,
+                                        float *out)
+{
+  __shared__ float lo[3][PHOTON_GPU_BLOCK_SIZE];
+  __shared__ float hi[3][PHOTON_GPU_BLOCK_SIZE];
+  const int tid = threadIdx.x;
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + tid;
+  float3 a = make_float3(FLT_MAX, FLT_MAX, FLT_MAX);
+  float3 b = make_float3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+  if (index < n) {
+    if (partials) {
+      a = make_float3(partials[index * 6 + 0], partials[index * 6 + 1], partials[index * 6 + 2]);
+      b = make_float3(partials[index * 6 + 3], partials[index * 6 + 4], partials[index * 6 + 5]);
+    }
+    else {
+      a = b = float3(photons[order[index]].P);
+    }
+  }
+  lo[0][tid] = a.x;
+  lo[1][tid] = a.y;
+  lo[2][tid] = a.z;
+  hi[0][tid] = b.x;
+  hi[1][tid] = b.y;
+  hi[2][tid] = b.z;
+  __syncthreads();
+  for (int stride = PHOTON_GPU_BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      for (int c = 0; c < 3; c++) {
+        lo[c][tid] = fminf(lo[c][tid], lo[c][tid + stride]);
+        hi[c][tid] = fmaxf(hi[c][tid], hi[c][tid + stride]);
+      }
+    }
+    __syncthreads();
+  }
+  if (tid < 6) {
+    out[int64_t(blockIdx.x) * 6 + tid] = (tid < 3) ? lo[tid][0] : hi[tid - 3][0];
+  }
+}
+
+/* 10 bits of x spread to every third bit. */
+ccl_device_inline uint photon_morton_spread(uint x)
+{
+  x &= 0x3ffu;
+  x = (x | (x << 16)) & 0x030000ffu;
+  x = (x | (x << 8)) & 0x0300f00fu;
+  x = (x | (x << 4)) & 0x030c30c3u;
+  x = (x | (x << 2)) & 0x09249249u;
+  return x;
+}
+
+/* For i below n, the 30-bit Morton code of photons[order[i]] on a grid of 1024 cubic cells along
+ * the longest side of `bounds` (min x, y, z, max x, y, z, on the device), and the record index:
+ * the stable sort by it orders the volume photons along a Morton curve, ties in path order. */
+PHOTON_GPU_KERNEL(photon_volume_morton)(const KernelPhotonGPU *photons,
+                                        const uint *order,
+                                        const uint n,
+                                        const float *bounds,
+                                        uint *keys,
+                                        uint *values)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= n) {
+    return;
+  }
+  const float3 lo = make_float3(bounds[0], bounds[1], bounds[2]);
+  const float extent = fmaxf(fmaxf(bounds[3] - bounds[0], bounds[4] - bounds[1]),
+                             bounds[5] - bounds[2]);
+  const float scale = (extent > 0.0f) ? 1024.0f / extent : 0.0f;
+  const uint i = order[index];
+  const float3 q = (float3(photons[i].P) - lo) * scale;
+  const uint x = uint(clamp(q.x, 0.0f, 1023.0f));
+  const uint y = uint(clamp(q.y, 0.0f, 1023.0f));
+  const uint z = uint(clamp(q.z, 0.0f, 1023.0f));
+  keys[index] = photon_morton_spread(x) | (photon_morton_spread(y) << 1) |
+                (photon_morton_spread(z) << 2);
+  values[index] = i;
 }
 
 #endif /* __CUDA_ARCH__ */

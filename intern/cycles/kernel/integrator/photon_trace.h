@@ -573,20 +573,47 @@ photon_light_sample_shader_eval_forward(KernelGlobals kg,
 
 /* Store photon k of photon path `photon_index`, which runs in batch state `state`
  * (KernelPhotonBatch). The power's stochastic rounding is seeded by the pass, the path and k. */
+ccl_device_inline void photon_gpu_store_record(IntegratorState state,
+                                               const int k,
+                                               const ccl_private KernelPhotonGPU &record)
+{
+  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_STORED], 1);
+  if (o < batch->capacity) {
+    batch->photons[o] = record;
+    batch->keys[o] = uint(state) * PHOTON_GPU_KEY_STRIDE + uint(k);
+  }
+}
+
 ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit,
                                         const uint photon_index,
                                         IntegratorState state,
                                         const int k,
                                         const ccl_private KernelPhoton &photon)
 {
-  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
-  const KernelPhotonGPU record = photon_record_encode(
-      photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u));
-  const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_STORED], 1);
-  if (o < batch->capacity) {
-    batch->photons[o] = record;
-    batch->keys[o] = uint(state) * PHOTON_GPU_KEY_STRIDE + uint(k);
-  }
+  photon_gpu_store_record(
+      state,
+      k,
+      photon_record_encode(photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
+}
+
+/* Store volume photon k as photon_gpu_store() does, with the scattering coefficient and the phase
+ * functions' mean cosine where it scattered (photon_volume_record_encode()). */
+ccl_device_inline void photon_gpu_store_volume(const ccl_private KernelPhotonEmit *emit,
+                                               const uint photon_index,
+                                               IntegratorState state,
+                                               const int k,
+                                               const ccl_private KernelPhoton &photon,
+                                               const Spectrum sigma_s,
+                                               const float g)
+{
+  photon_gpu_store_record(
+      state,
+      k,
+      photon_volume_record_encode(photon,
+                                  spectrum_to_rgb(sigma_s),
+                                  g,
+                                  hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
 }
 #else
 #  define photon_surface_shader_eval surface_shader_eval
@@ -2822,13 +2849,36 @@ enum PhotonVolumeEvent {
   PHOTON_VOLUME_SCATTER,
 };
 
-/* A photon's scatter in a homogeneous volume: where along the ray, the new direction, and the
- * phase functions' weight times the scattering coefficient. */
+/* A photon's scatter in a volume: where along the ray, the new direction, and the phase
+ * functions' weight times the scattering coefficient; and for the GPU's volume photon record
+ * (photon_volume_record_encode()) the scattering coefficient there and the mean cosine of the
+ * phase functions. */
 struct PhotonVolumeScatter {
   float t;
   float3 D;
   Spectrum weight;
+  Spectrum sigma_s;
+  float g;
 };
+
+/* The mean cosine of the phase functions `phases`, mixed by their sample weights as a camera path
+ * picks them: what the GPU's beam estimate through a heterogeneous volume evaluates a volume
+ * photon's phase with, as Henyey-Greenstein (photon_volume_record_encode()). Each closure's is
+ * Cycles' own Henyey-Greenstein approximation, the one volume guiding uses (volume_phase_get_g()):
+ * exact for Henyey-Greenstein, Rayleigh as isotropic, Draine by its g. Clamped as
+ * volume_henyey_greenstein_setup() clamps. */
+ccl_device_inline float photon_phases_mean_cosine(const ccl_private ShaderVolumePhases *phases)
+{
+  float sum = 0.0f;
+  float sum_weight = 0.0f;
+  for (int i = 0; i < phases->num_closure; i++) {
+    const ccl_private ShaderVolumeClosure *svc = &phases->closure[i];
+    sum += svc->sample_weight * volume_phase_get_g(svc);
+    sum_weight += svc->sample_weight;
+  }
+  const float g = (sum_weight > 0.0f) ? sum / sum_weight : 0.0f;
+  return signf(g) * min(fabsf(g), 1.0f - 1e-3f);
+}
 
 /* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
  * volume shader sees a bounce ray). */
@@ -3005,6 +3055,8 @@ photon_volume_sample_heterogeneous(KernelGlobals kg,
             &sd, &phases, svc, rand_phase, &phase_eval, &wo, &phase_pdf, &sampled_roughness);
         scatter->D = ray->D;
         scatter->weight = zero_spectrum();
+        scatter->sigma_s = coeff.sigma_s;
+        scatter->g = photon_phases_mean_cosine(&phases);
         if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
           scatter->D = normalize(wo);
           scatter->weight = coeff.sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3202,6 +3254,8 @@ photon_volume_sample(KernelGlobals kg,
       &sd, &phases, svc, rand_phase, &phase_eval, &wo, &phase_pdf, &sampled_roughness);
   scatter->D = ray->D;
   scatter->weight = zero_spectrum();
+  scatter->sigma_s = sigma_s;
+  scatter->g = photon_phases_mean_cosine(&phases);
   if (phase_pdf != 0.0f && !bsdf_eval_is_zero(&phase_eval)) {
     scatter->D = normalize(wo);
     scatter->weight = sigma_s * (bsdf_eval_sum(&phase_eval) / phase_pdf);
@@ -3775,7 +3829,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
 #  ifdef __KERNEL_OPTIX__
-          photon_gpu_store(emit, photon_index, state, store_index, photon);
+          photon_gpu_store_volume(
+              emit, photon_index, state, store_index, photon, scatter.sigma_s, scatter.g);
 #  endif
         }
         if (is_zero(scatter.weight)) {

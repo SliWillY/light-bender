@@ -219,6 +219,12 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_grid_gather";
     case DEVICE_KERNEL_PHOTON_GRID_CELLS:
       return "photon_grid_cells";
+    case DEVICE_KERNEL_PHOTON_VOLUME_COUNT:
+      return "photon_volume_count";
+    case DEVICE_KERNEL_PHOTON_VOLUME_BOUNDS:
+      return "photon_volume_bounds";
+    case DEVICE_KERNEL_PHOTON_VOLUME_MORTON:
+      return "photon_volume_morton";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:
       return "integrator_shade_surface_photon";
 

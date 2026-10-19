@@ -92,7 +92,13 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
 /* A stored photon on the GPU, 32 bytes: the KernelPhoton fields the gather reads, with the
  * position and light_flags exact, the normal and direction octahedral (packed_normal, about 2e-5
  * radians), the power with a shared exponent and the bounce counts saturated at 63
- * (photon_record_encode()). */
+ * (photon_record_encode()).
+ *
+ * A volume photon (PHOTON_FLAG_VOLUME in light_flags, which sits at the same place in both kinds)
+ * has no normal: N holds the mean cosine g of the phase functions where it scattered, as float
+ * bits, and power holds its power times the scattering coefficient there
+ * (photon_volume_record_encode()). So the beam estimate through a heterogeneous volume needs no
+ * shader evaluation per photon (photon_beam.h), and the record stays 32 bytes. */
 struct ccl_align(16) KernelPhotonGPU {
   packed_float3 P;
   uint N;
@@ -104,6 +110,11 @@ struct ccl_align(16) KernelPhotonGPU {
   /* Diffuse, glossy, transmission, transparent and volume counts, 6 bits each from the bottom. */
   uint bounces;
 };
+
+/* Where light_flags sits in a GPU record, for kernels that read only it (the partition of a pass's
+ * photons into surface and volume photons). */
+#define PHOTON_RECORD_LIGHT_FLAGS_WORD 5
+static_assert(sizeof(KernelPhotonGPU) == 32, "GPU photon records are 32 bytes");
 
 #define PHOTON_RECORD_BOUNCE_BITS 6
 #define PHOTON_RECORD_BOUNCE_MAX ((1 << PHOTON_RECORD_BOUNCE_BITS) - 1)
@@ -183,6 +194,32 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
                     << (3 * bits)) |
                    (uint(min(int(photon.volume_bounce), PHOTON_RECORD_BOUNCE_MAX)) << (4 * bits));
   return record;
+}
+
+/* The GPU record of volume photon `photon` (KernelPhotonGPU): its power times the scattering
+ * coefficient sigma_s where it scattered, and the mean cosine g of the phase functions there. */
+ccl_device_inline KernelPhotonGPU photon_volume_record_encode(const ccl_private KernelPhoton &photon,
+                                                              const float3 sigma_s,
+                                                              const float g,
+                                                              const uint rng)
+{
+  KernelPhoton scattered = photon;
+  scattered.power = float3(photon.power) * sigma_s;
+  KernelPhotonGPU record = photon_record_encode(scattered, rng);
+  record.N = __float_as_uint(g);
+  return record;
+}
+
+ccl_device_inline bool photon_record_is_volume(const ccl_global KernelPhotonGPU &record)
+{
+  return (record.light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME;
+}
+
+/* The mean cosine of the phase functions at a GPU volume photon (photon_volume_record_encode()).
+ */
+ccl_device_inline float photon_volume_record_g(const ccl_global KernelPhotonGPU &record)
+{
+  return __uint_as_float(record.N);
 }
 
 /* What the gather's bounce and visibility tests read of a photon (photon_gather_bounces_allow()):
@@ -301,6 +338,16 @@ struct KernelPhotonMap {
   /* On the GPU: the surface photons as compact records, sorted by slot as `photons` would be
    * (which stays null there). */
   const KernelPhotonGPU *gpu_photons = nullptr;
+  /* On the GPU: the volume photons as compact records (photon_volume_record_encode()) in Morton
+   * order, and the OptiX acceleration structure over them that the beam estimate traverses
+   * (photon_beam.h; volume_photons and the volume grid stay null there). Its primitives are
+   * clusters of up to volume_cluster_size consecutive records, in chunks of volume_chunk_clusters,
+   * one instance each: primitive p of instance i holds the records from
+   * (i * volume_chunk_clusters + p) * volume_cluster_size on. */
+  const KernelPhotonGPU *gpu_volume_photons = nullptr;
+  uint64_t volume_traversable = 0;
+  uint volume_cluster_size = 0;
+  uint volume_chunk_clusters = 0;
 };
 
 /* Declares `name` as surface photon k of the map, as the gather reads it: a reference to the CPU's
