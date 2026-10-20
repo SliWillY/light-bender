@@ -176,6 +176,15 @@ void PathTrace::device_free()
     path_trace_work->get_render_buffers()->reset(empty_params);
   }
   render_state_.need_reset_params = true;
+  /* The caustic photon pass's volume maps (M3 design 5.4): after a final render. */
+  photon_caustics_free_volume_memory();
+}
+
+void PathTrace::photon_caustics_free_volume_memory()
+{
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->photon_free_volume_memory();
+  }
 }
 
 void PathTrace::set_progress(Progress *progress)

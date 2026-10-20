@@ -182,7 +182,8 @@ class OptiXDevice : public CUDADevice {
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;
 
-  bool photon_accel_sizes(bool instances, int num, size_t &r_output, size_t &r_temp) override;
+  bool photon_accel_sizes(
+      bool instances, int num, size_t &r_output, size_t &r_temp, bool compact) override;
   bool photon_accel_build(DeviceQueue *queue,
                           bool instances,
                           device_ptr input,
@@ -191,7 +192,14 @@ class OptiXDevice : public CUDADevice {
                           size_t temp_size,
                           device_ptr output,
                           size_t output_size,
-                          uint64_t &r_handle) override;
+                          uint64_t &r_handle,
+                          bool compact,
+                          device_ptr compacted_size) override;
+  bool photon_accel_compact(DeviceQueue *queue,
+                            uint64_t handle,
+                            device_ptr output,
+                            size_t output_size,
+                            uint64_t &r_handle) override;
 
   bool build_optix_bvh(BVHOptiX *bvh,
                        OptixBuildOperation operation,

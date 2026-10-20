@@ -284,6 +284,14 @@ class PathTrace {
   /* Free the host memory of the CPU's photon maps (photons turned off). */
   void photon_caustics_free_host_memory();
 
+ public:
+  /* Free the memory of the caustic photon pass's volume maps (Volume Caustics): after a final
+   * render (device_free()), and at the end of each frame with Persistent Data
+   * (Session::photon_caustics_frame_finish()). */
+  void photon_caustics_free_volume_memory();
+
+ protected:
+
   /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
    * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace
    * photon_pass_paths() paths: Photons N in intervals 0 and 1, and in interval j

@@ -202,6 +202,8 @@ class PathTraceWork {
   /* Without the photon pass (photons off, or a device that can't run them): free its memory and,
    * if the integrator states were sized beside it, the states, so that they are sized again. */
   virtual void photon_release() {}
+  /* Free the memory of the volume photons' maps (Volume Caustics), between renders. */
+  virtual void photon_free_volume_memory() {}
   /* Trace pass `emit` of `num_paths` photon paths, to be built with the gather parameters of
    * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
    * With `cache`, its map goes to the device's map cache if that has room. Returns false on a

@@ -833,6 +833,11 @@ void Session::device_free()
   path_trace_->device_free();
 }
 
+void Session::photon_caustics_frame_finish()
+{
+  path_trace_->photon_caustics_free_volume_memory();
+}
+
 void Session::collect_statistics(RenderStats *render_stats)
 {
   scene->collect_statistics(render_stats);

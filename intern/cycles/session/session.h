@@ -152,6 +152,8 @@ class Session {
   double get_estimated_remaining_time() const;
 
   void device_free();
+  /* The end of a frame with Persistent Data: the caustic photon pass's volume maps are freed. */
+  void photon_caustics_frame_finish();
 
   /* Returns the rendering progress or 0 if no progress can be determined
    * (for example, when rendering with unlimited samples). */

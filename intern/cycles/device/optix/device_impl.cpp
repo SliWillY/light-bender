@@ -1312,7 +1312,7 @@ static OptixBuildInput photon_accel_input(const bool instances,
   return build_input;
 }
 
-static OptixAccelBuildOptions photon_accel_options(const bool instances)
+static OptixAccelBuildOptions photon_accel_options(const bool instances, const bool compact)
 {
   OptixAccelBuildOptions options = {};
   options.operation = OPTIX_BUILD_OPERATION_BUILD;
@@ -1325,19 +1325,23 @@ static OptixAccelBuildOptions photon_accel_options(const bool instances)
   }();
   options.buildFlags = (instances || fast_build) ? OPTIX_BUILD_FLAG_PREFER_FAST_BUILD :
                                                    OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+  if (compact) {
+    options.buildFlags |= OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+  }
   return options;
 }
 
 bool OptiXDevice::photon_accel_sizes(const bool instances,
                                      const int num,
                                      size_t &r_output,
-                                     size_t &r_temp)
+                                     size_t &r_temp,
+                                     const bool compact)
 {
   const CUDAContextScope scope(this);
   const CUdeviceptr input = 0;
   const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
   const OptixBuildInput build_input = photon_accel_input(instances, &input, num, &flags);
-  const OptixAccelBuildOptions options = photon_accel_options(instances);
+  const OptixAccelBuildOptions options = photon_accel_options(instances, compact);
   OptixAccelBufferSizes sizes = {};
   optix_assert(optixAccelComputeMemoryUsage(context, &options, &build_input, 1, &sizes));
   r_output = sizes.outputSizeInBytes;
@@ -1353,13 +1357,19 @@ bool OptiXDevice::photon_accel_build(DeviceQueue *queue,
                                      const size_t temp_size,
                                      const device_ptr output,
                                      const size_t output_size,
-                                     uint64_t &r_handle)
+                                     uint64_t &r_handle,
+                                     const bool compact,
+                                     const device_ptr compacted_size)
 {
   const CUDAContextScope scope(this);
   const CUdeviceptr input_ptr = input;
   const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
   const OptixBuildInput build_input = photon_accel_input(instances, &input_ptr, num, &flags);
-  const OptixAccelBuildOptions options = photon_accel_options(instances);
+  const OptixAccelBuildOptions options = photon_accel_options(instances, compact);
+  OptixAccelEmitDesc emit = {};
+  emit.result = CUdeviceptr(compacted_size);
+  emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+  const bool emit_size = compact && compacted_size != 0;
   OptixTraversableHandle handle = 0;
   optix_assert(optixAccelBuild(context,
                                static_cast<CUDADeviceQueue *>(queue)->stream(),
@@ -1371,9 +1381,27 @@ bool OptiXDevice::photon_accel_build(DeviceQueue *queue,
                                output,
                                output_size,
                                &handle,
-                               nullptr,
-                               0));
+                               emit_size ? &emit : nullptr,
+                               emit_size ? 1 : 0));
   r_handle = uint64_t(handle);
+  return !have_error();
+}
+
+bool OptiXDevice::photon_accel_compact(DeviceQueue *queue,
+                                       const uint64_t handle,
+                                       const device_ptr output,
+                                       const size_t output_size,
+                                       uint64_t &r_handle)
+{
+  const CUDAContextScope scope(this);
+  OptixTraversableHandle compacted = 0;
+  optix_assert(optixAccelCompact(context,
+                                 static_cast<CUDADeviceQueue *>(queue)->stream(),
+                                 OptixTraversableHandle(handle),
+                                 output,
+                                 output_size,
+                                 &compacted));
+  r_handle = uint64_t(compacted);
   return !have_error();
 }
 

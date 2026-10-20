@@ -1425,6 +1425,9 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
   const bool full = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES) != 0;
   if (photon_caustics_ && photon_caustics_->reservation_holds(num_paths, shade_raytrace, volume, full))
   {
+    if (!volume) {
+      photon_caustics_->volume_off();
+    }
     return;
   }
   if (photon_caustics_ || (max_num_paths_ != 0 && !states_sized_with_photons_)) {
@@ -1435,11 +1438,22 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
              << " for " << num_paths << " photon paths per pass"
              << (volume ? ", Volume Caustics" : "") << (full ? ", the full photon trace" : "")
              << ", and the integrator states sized again";
+    if (photon_caustics_) {
+      photon_launch_room_needed_ |= photon_caustics_->launch_room_needed();
+    }
     photon_caustics_.reset();
     free_integrator_soa();
   }
-  photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
+  photon_caustics_ = make_unique<PhotonCausticsGPU>(
+      device_, queue_.get(), photon_launch_room_needed_);
   photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
+}
+
+void PathTraceWorkGPU::photon_free_volume_memory()
+{
+  if (photon_caustics_) {
+    photon_caustics_->free_volume_memory();
+  }
 }
 
 void PathTraceWorkGPU::photon_release()
@@ -1451,6 +1465,7 @@ void PathTraceWorkGPU::photon_release()
     LOG_INFO << "Caustic photons (GPU): photon memory freed ("
              << string_human_readable_size(photon_caustics_->memory_size())
              << "), the integrator states sized again";
+    photon_launch_room_needed_ |= photon_caustics_->launch_room_needed();
     photon_caustics_.reset();
   }
   free_integrator_soa();

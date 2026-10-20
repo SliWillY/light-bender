@@ -228,11 +228,15 @@ class Device {
    * floats each, as OptixAabb) are at `input`, with any-hit called once per primitive; with
    * `instances` an IAS over `num` instances (KernelPhotonAccelInstance) at `input`.
    * photon_accel_sizes() gives the output and temporary sizes, photon_accel_build() builds into
-   * `output` on `queue`'s stream and returns the traversable handle. False where the device can't. */
+   * `output` on `queue`'s stream and returns the traversable handle. False where the device can't.
+   * With `compact` (a GAS) the structure allows compaction and its compacted size (a uint64_t) is
+   * written to the device memory at `compacted_size` when the build ends;
+   * photon_accel_compact() then copies it compacted into `output` and returns its new handle. */
   virtual bool photon_accel_sizes(bool /*instances*/,
                                   int /*num*/,
                                   size_t & /*r_output*/,
-                                  size_t & /*r_temp*/)
+                                  size_t & /*r_temp*/,
+                                  bool /*compact*/ = false)
   {
     return false;
   }
@@ -244,7 +248,17 @@ class Device {
                                   size_t /*temp_size*/,
                                   device_ptr /*output*/,
                                   size_t /*output_size*/,
-                                  uint64_t & /*r_handle*/)
+                                  uint64_t & /*r_handle*/,
+                                  bool /*compact*/ = false,
+                                  device_ptr /*compacted_size*/ = 0)
+  {
+    return false;
+  }
+  virtual bool photon_accel_compact(DeviceQueue * /*queue*/,
+                                    uint64_t /*handle*/,
+                                    device_ptr /*output*/,
+                                    size_t /*output_size*/,
+                                    uint64_t & /*r_handle*/)
   {
     return false;
   }

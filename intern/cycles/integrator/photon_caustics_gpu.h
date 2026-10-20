@@ -11,6 +11,8 @@
 #include "util/unique_ptr.h"
 #include "util/vector.h"
 
+#include <functional>
+
 CCL_NAMESPACE_BEGIN
 
 class Device;
@@ -40,7 +42,9 @@ class DeviceQueue;
  */
 class PhotonCausticsGPU {
  public:
-  PhotonCausticsGPU(Device *device, DeviceQueue *queue);
+  /* `launch_room_needed`: a photon trace launch was seen to take its stack's memory anew
+   * (launch_room_needed()), so the photon memory leaves it free from the start. */
+  PhotonCausticsGPU(Device *device, DeviceQueue *queue, bool launch_room_needed = false);
   ~PhotonCausticsGPU();
 
   /* Claim the memory of passes of `num_paths` photon paths: the photon kernels' stack and local
@@ -138,6 +142,24 @@ class PhotonCausticsGPU {
   /* Device memory in use, in bytes, with what the photon kernels' stack and local memory took. */
   size_t memory_size();
 
+  /* Free the volume photons' memory (Volume Caustics): the maps, their beams' acceleration
+   * structures, the build's scratch, and the kept maps that have volume photons (M3 design 5.4).
+   * Between renders. */
+  void free_volume_memory();
+  /* Volume Caustics turned off: their memory freed, and reserved again when they turn on. */
+  void volume_off()
+  {
+    if (reserved_volume_) {
+      free_volume_memory();
+      reserved_volume_ = false;
+    }
+  }
+  /* Whether a photon trace launch took its stack's memory anew (launch_room_seen()). */
+  bool launch_room_needed() const
+  {
+    return launch_room_needed_;
+  }
+
  private:
   /* The photons of one batch of paths, sorted into path order and appended to the pass array at
    * out_base, as many as it holds. r_num_stored: the photons the batch stored (also those that
@@ -189,7 +211,11 @@ class PhotonCausticsGPU {
   bool volume_accel_sizes(size_t num_volume,
                           int chunk_clusters,
                           size_t &r_output,
-                          size_t &r_temp);
+                          size_t &r_temp,
+                          size_t *r_ias = nullptr);
+  /* With GAS compaction (photon_beam_compact()) the output's estimate by the last build's
+   * compacted share; 0 before the first build, which claims its memory itself (`grow` of
+   * build_volume_accel()). */
   size_t volume_accel_bytes(size_t num_volume, int chunk_clusters);
   /* The scratch of a build over num_volume volume photons, in chunks of the default size or as
    * large as the device has the memory for, at least PHOTON_GPU_BEAM_MIN_CHUNK clusters: the
@@ -198,14 +224,25 @@ class PhotonCausticsGPU {
   /* Build it over the num_volume volume photons at `records` (build_volume()), their boxes grown
    * by map.radius, into `out` from `out_used` on (advanced past it), its traversable into `map`, in
    * chunks of `chunk` clusters, whose scratch and output memory the caller checked
-   * (alloc_volume_accel_scratch()). False if they don't suffice or on a device error. */
+   * (alloc_volume_accel_scratch()). With compaction each chunk's GAS is built in
+   * volume_accel_chunk_ and compacted into `out`; the first build (no compacted share known yet)
+   * finds the GASes' compacted size first and calls `grow` with the bytes it needs from out_used
+   * on (false: no memory). False if they don't suffice or on a device error. */
   bool build_volume_accel(device_ptr records,
                           size_t num_volume,
                           int chunk,
                           device_only_memory<uchar> &out,
                           size_t &out_used,
                           KernelPhotonMap &map,
-                          PhotonPassGPUStats &stats);
+                          PhotonPassGPUStats &stats,
+                          const std::function<bool(size_t)> &grow);
+  /* Grow the call's beam memory for `needed` bytes of a map of num_volume volume photons (as
+   * many such maps as the volume map memory holds), the cache's for its maps; only while it holds
+   * no structure. */
+  bool grow_call_accel(size_t needed, size_t num_volume);
+  bool grow_cache_accel(size_t needed);
+  /* A photon trace launch took this much memory: the launch room rule (M3 design 5.2). */
+  void launch_room_seen(size_t free_before, size_t free_after);
   /* The exactly-once check of the map just built (CYCLES_PHOTON_BEAM_CHECK=N, a debug setting):
    * N segments through its volume photons, every other one traced in consecutive pieces as the
    * heterogeneous gather's chunks are (KernelPhotonBeamCheck), against the brute-force count of
@@ -286,6 +323,9 @@ class PhotonCausticsGPU {
    * leaves it free (device_has_memory()). */
   size_t launch_room_bytes_ = 0;
   bool launch_room_released_ = false;
+  /* A launch was seen to take the room anew (sticky for the session, PathTraceWorkGPU): only
+   * then does the photon memory leave it free; until then a tenth of the device stays free. */
+  bool launch_room_needed_ = false;
   /* The map memory's share of the budget (reserve()). */
   size_t map_budget_ = 0;
   /* What reserve() reserved for. */
@@ -331,6 +371,13 @@ class PhotonCausticsGPU {
    * instances; and of the exactly-once check. */
   device_only_memory<float> volume_aabbs_;
   device_only_memory<uchar> volume_accel_temp_;
+  /* With GAS compaction: a chunk's GAS before it is compacted, its compacted size, and the
+   * compacted share of the last build's GASes (-1 before the first). */
+  device_only_memory<uchar> volume_accel_chunk_;
+  device_vector<uint64_t> volume_compacted_size_;
+  double beam_compact_ratio_ = -1.0;
+  /* A pass's volume photons were left out for want of the beam's memory (logged once). */
+  bool logged_volume_dropped_ = false;
   device_vector<KernelPhotonAccelInstance> volume_instances_;
   device_vector<KernelPhotonBeamCheck> check_;
   device_vector<float4> check_segments_;

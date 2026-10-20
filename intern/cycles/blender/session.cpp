@@ -489,6 +489,10 @@ void BlenderSession::render_frame_finish()
 
     session->device_free();
   }
+  else {
+    /* Persistent Data: the caustic photon pass's volume maps aren't kept between frames. */
+    session->photon_caustics_frame_finish();
+  }
 
   for (const string_view filename : full_buffer_files_) {
     session->process_full_buffer_from_disk(filename);

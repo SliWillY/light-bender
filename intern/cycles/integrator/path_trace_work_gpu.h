@@ -59,6 +59,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   }
   void photon_reserve(int num_paths) override;
   void photon_release() override;
+  void photon_free_volume_memory() override;
   bool photon_pass_device(const KernelPhotonEmit &emit,
                           bool emitters_changed,
                           int num_paths,
@@ -183,6 +184,9 @@ class PathTraceWorkGPU : public PathTraceWork {
   unique_ptr<PhotonCausticsGPU> photon_caustics_;
   /* The integrator states were sized beside a photon reservation. */
   bool states_sized_with_photons_ = false;
+  /* A photon trace launch took its stack's memory anew (PhotonCausticsGPU::launch_room_needed()):
+   * sticky for the session, also across reservations. */
+  bool photon_launch_room_needed_ = false;
 
   /* Temporary buffer to get an array of queued path for a particular kernel. */
   device_vector<int> queued_paths_;
