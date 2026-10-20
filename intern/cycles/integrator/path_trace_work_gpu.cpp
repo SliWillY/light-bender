@@ -1460,4 +1460,20 @@ void PathTraceWorkGPU::photon_clear_device_map()
   }
 }
 
+void PathTraceWorkGPU::photon_device_surface_positions(vector<float3> &r_positions)
+{
+  r_positions.clear();
+  if (photon_caustics_) {
+    photon_caustics_->pending_surface_positions(
+        PHOTON_AUTO_RADIUS_MAX_SURFACE, PHOTON_AUTO_RADIUS_MAX_RECORDS, r_positions);
+  }
+}
+
+void PathTraceWorkGPU::photon_set_device_pending_radius(const float radius)
+{
+  if (photon_caustics_) {
+    photon_caustics_->set_pending_radius(radius);
+  }
+}
+
 CCL_NAMESPACE_END

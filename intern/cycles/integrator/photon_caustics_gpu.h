@@ -82,6 +82,14 @@ class PhotonCausticsGPU {
   /* No photon map for the next samples. */
   void clear_map();
 
+  /* Radius Mode Auto, for the pass traced last, before build_map(): the positions of its first
+   * `max_surface` surface photons among its first `max_records` photons, in path order (read back
+   * in chunks); its map's gather radius. */
+  void pending_surface_positions(size_t max_surface,
+                                 size_t max_records,
+                                 vector<float3> &r_positions);
+  void set_pending_radius(float radius);
+
   /* Whether the next passes have Volume Caustics (KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME): without
    * them they store no volume photons, which build_map() then doesn't count. */
   void set_use_volume(const bool use_volume)

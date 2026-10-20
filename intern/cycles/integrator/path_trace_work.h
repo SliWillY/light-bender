@@ -225,6 +225,22 @@ class PathTraceWork {
   /* No photon map for the next samples. */
   virtual void photon_clear_device_map() {}
 
+  /* Radius Mode Auto (photon_caustics_auto_radius()). The positions of the first surface photons
+   * of the pass traced last on the device, before its map is built, as the CPU takes them from its
+   * pass (PHOTON_AUTO_RADIUS_MAX_SURFACE among the first PHOTON_AUTO_RADIUS_MAX_RECORDS photons,
+   * in path order); then the gather radius of that pass's map. */
+  virtual void photon_device_surface_positions(vector<float3> &r_positions)
+  {
+    r_positions.clear();
+  }
+  virtual void photon_set_device_pending_radius(float /*radius*/) {}
+  /* For a custom camera: the angle between the rays through the image centre and its neighbouring
+   * pixels; 0 where the camera can't be evaluated here. */
+  virtual float photon_custom_camera_angle()
+  {
+    return 0.0f;
+  }
+
  protected:
   PathTraceWork(Device *device,
                 Film *film,

@@ -11,6 +11,7 @@
 #  include "kernel/film/write.h"
 #endif
 
+#include "kernel/camera/camera.h"
 #include "kernel/integrator/path_state.h"
 
 #include "integrator/pass_accessor_cpu.h"
@@ -560,6 +561,38 @@ void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)
   for (ThreadKernelGlobalsCPU &kernel_globals : *kernel_thread_globals_) {
     kernel_globals.photon_map = map;
   }
+}
+
+float PathTraceWorkCPU::photon_custom_camera_angle()
+{
+  /* The camera rays through the image centre and its neighbouring pixels, from the camera's OSL
+   * shader with the first thread's kernel globals (no kernel runs meanwhile), at the shutter's
+   * centre and the lens's. */
+  ThreadKernelGlobalsCPU *kg = kernel_thread_globals_->data();
+  const KernelCamera *cam = &kg->data.cam;
+  if (cam->type != CAMERA_CUSTOM) {
+    return 0.0f;
+  }
+  const float2 centre = make_float2(0.5f * cam->width, 0.5f * cam->height);
+  const float2 offsets[3] = {zero_float2(), make_float2(1.0f, 0.0f), make_float2(0.0f, 1.0f)};
+  float3 D[3];
+  for (int i = 0; i < 3; i++) {
+    Ray ray = {};
+    ray.time = 0.5f;
+    int cache_miss = 0;
+    const Spectrum throughput = camera_sample_custom(kg,
+                                                     cam,
+                                                     kg->camera_motion.data,
+                                                     centre + offsets[i],
+                                                     make_float2(0.5f, 0.5f),
+                                                     &ray,
+                                                     cache_miss);
+    if (cache_miss || is_zero(throughput) || !isfinite_safe(ray.D)) {
+      return 0.0f;
+    }
+    D[i] = normalize(ray.D);
+  }
+  return 0.5f * (len(D[1] - D[0]) + len(D[2] - D[0]));
 }
 
 CCL_NAMESPACE_END

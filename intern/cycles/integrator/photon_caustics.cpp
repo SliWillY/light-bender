@@ -4,6 +4,8 @@
 
 #include "integrator/photon_caustics.h"
 
+#include "kernel/camera/projection.h"
+
 #include "scene/background.h"
 #include "scene/devicescene.h"
 #include "scene/light.h"
@@ -91,6 +93,22 @@ static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsScene
 {
   data.bounds_center = zero_float3();
   data.bounds_radius = 0.0f;
+  data.geometry_center = zero_float3();
+  data.has_geometry = false;
+
+  BoundBox bounds = BoundBox::empty;
+  for (const Object *object : scene->objects) {
+    if (photon_caustics_object_traced(object)) {
+      bounds.grow(photon_caustics_object_bounds(scene, object));
+    }
+  }
+  if (!bounds.valid()) {
+    return;
+  }
+  /* The auto radius's last fallback (photon_caustics_auto_radius()). */
+  float geometry_radius = 0.0f;
+  photon_caustics_box_sphere(bounds, data.geometry_center, geometry_radius);
+  data.has_geometry = true;
 
   /* Only sun lights and the world use the bounds: none without them. The same lights as
    * PhotonCausticsPass::update_lights() reads. */
@@ -104,17 +122,7 @@ static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsScene
       break;
     }
   }
-  if (!has_sun) {
-    return;
-  }
-
-  BoundBox bounds = BoundBox::empty;
-  for (const Object *object : scene->objects) {
-    if (photon_caustics_object_traced(object)) {
-      bounds.grow(photon_caustics_object_bounds(scene, object));
-    }
-  }
-  if (bounds.valid()) {
+  if (has_sun) {
     photon_caustics_box_sphere(bounds, data.bounds_center, data.bounds_radius);
   }
 }
@@ -537,6 +545,143 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   }
 }
 
+/* The camera's pixel footprint at world position P, in scene units, at the full resolution (as
+ * the kernel's ray differentials, KernelCamera::differential_scale): the angle between the
+ * directions through neighbouring pixels at P's projection times P's distance from the camera,
+ * the image's nearest pixel taken for points outside it (perspective and panoramic cameras); the
+ * pixel's size (orthographic); the image centre's angle `custom_angle` times the distance (custom
+ * cameras, whose points all count as in the image). Whether P lies in the image, in front of the
+ * camera, in r_in_image. */
+static float photon_caustics_pixel_footprint(const KernelCamera &cam,
+                                             const float3 P,
+                                             const float custom_angle,
+                                             bool &r_in_image)
+{
+  const float3 Pc = transform_point(&cam.worldtocamera, P);
+  const float w = cam.width;
+  const float h = cam.height;
+  r_in_image = false;
+  if (cam.type == CAMERA_ORTHOGRAPHIC) {
+    const float3 raster = transform_perspective(&cam.worldtoraster, P);
+    r_in_image = Pc.z > 0.0f && raster.x >= 0.0f && raster.x < w && raster.y >= 0.0f &&
+                 raster.y < h;
+    return 0.5f * (len(make_float3(cam.dx)) + len(make_float3(cam.dy))) * cam.differential_scale;
+  }
+  if (cam.type == CAMERA_CUSTOM) {
+    r_in_image = true;
+    return custom_angle * len(Pc) * cam.differential_scale;
+  }
+  float3 D0;
+  float3 D1;
+  float3 D2;
+  if (cam.type == CAMERA_PANORAMA) {
+    /* The raster position of P's direction: rastertocamera is affine for panoramas (screen space
+     * is camera space), its x and y in the panorama's coordinates. */
+    const float2 uv = direction_to_panorama(&cam, normalize(Pc));
+    const float3 o = transform_perspective(&cam.rastertocamera, zero_float3());
+    const float3 ox = transform_perspective(&cam.rastertocamera, make_float3(1.0f, 0.0f, 0.0f));
+    const float3 oy = transform_perspective(&cam.rastertocamera, make_float3(0.0f, 1.0f, 0.0f));
+    float x = (ox.x != o.x) ? (uv.x - o.x) / (ox.x - o.x) : 0.5f * w;
+    float y = (oy.y != o.y) ? (uv.y - o.y) / (oy.y - o.y) : 0.5f * h;
+    r_in_image = x >= 0.0f && x < w && y >= 0.0f && y < h;
+    x = clamp(x, 0.0f, w - 1.0f);
+    y = clamp(y, 0.0f, h - 1.0f);
+    const auto direction = [&cam](const float rx, const float ry) {
+      const float3 p = transform_perspective(&cam.rastertocamera, make_float3(rx, ry, 0.0f));
+      return panorama_to_direction(&cam, p.x, p.y);
+    };
+    D0 = direction(x, y);
+    D1 = direction(x + 1.0f, y);
+    D2 = direction(x, y + 1.0f);
+  }
+  else {
+    float3 raster = transform_perspective(&cam.worldtoraster, P);
+    r_in_image = Pc.z > 0.0f && raster.x >= 0.0f && raster.x < w && raster.y >= 0.0f &&
+                 raster.y < h;
+    if (!(Pc.z > 0.0f)) {
+      raster = make_float3(0.5f * w, 0.5f * h, 0.0f);
+    }
+    const float x = clamp(raster.x, 0.0f, w - 1.0f);
+    const float y = clamp(raster.y, 0.0f, h - 1.0f);
+    D0 = normalize(transform_perspective(&cam.rastertocamera, make_float3(x, y, 0.0f)));
+    D1 = normalize(transform_perspective(&cam.rastertocamera, make_float3(x + 1.0f, y, 0.0f)));
+    D2 = normalize(transform_perspective(&cam.rastertocamera, make_float3(x, y + 1.0f, 0.0f)));
+  }
+  const float angle = 0.5f * (len(D1 - D0) + len(D2 - D0));
+  return angle * len(Pc) * cam.differential_scale;
+}
+
+PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
+                                                     const PhotonCausticsParams &params,
+                                                     const vector<float3> &positions,
+                                                     const float custom_camera_angle)
+{
+  PhotonCausticsAutoRadius result;
+  result.num_photons = positions.size();
+  bool in_image = false;
+
+  /* The median of the footprints of the photons in the image (the lower one of an even count). */
+  vector<float> footprints;
+  footprints.reserve(positions.size());
+  for (const float3 &P : positions) {
+    const float footprint = photon_caustics_pixel_footprint(cam, P, custom_camera_angle, in_image);
+    if (in_image && footprint > 0.0f && isfinite_safe(footprint)) {
+      footprints.push_back(footprint);
+    }
+  }
+  result.num_in_image = footprints.size();
+  if (!footprints.empty()) {
+    const size_t median = (footprints.size() - 1) / 2;
+    std::nth_element(footprints.begin(), footprints.begin() + median, footprints.end());
+    result.footprint = footprints[median];
+    result.rule = "first pass's photons in the image, median footprint";
+  }
+
+  /* Fallbacks. */
+  const float3 cam_P = transform_point(&cam.cameratoworld, zero_float3());
+  const PhotonCausticsSceneData &scene = params.scene;
+  if (result.footprint == 0.0f && scene.num_casters > 0) {
+    int nearest = 0;
+    float nearest_dist = FLT_MAX;
+    for (int i = 0; i < scene.num_casters; i++) {
+      const float d = len(float3(scene.casters[i].center) - cam_P);
+      if (d < nearest_dist) {
+        nearest_dist = d;
+        nearest = i;
+      }
+    }
+    result.footprint = photon_caustics_pixel_footprint(
+        cam, float3(scene.casters[nearest].center), custom_camera_angle, in_image);
+    result.rule = "no photon in the image: the nearest caster's centre";
+  }
+  if (result.footprint == 0.0f && cam.aperturesize > 0.0f) {
+    /* The point at the focal distance along the image centre's ray (depth of field on; without
+     * it Cycles has no focal distance). */
+    float3 D = make_float3(0.0f, 0.0f, 1.0f);
+    if (cam.type == CAMERA_PANORAMA) {
+      const float3 p = transform_perspective(
+          &cam.rastertocamera, make_float3(0.5f * cam.width, 0.5f * cam.height, 0.0f));
+      D = panorama_to_direction(&cam, p.x, p.y);
+    }
+    D = normalize(transform_direction(&cam.cameratoworld, D));
+    result.footprint = photon_caustics_pixel_footprint(
+        cam, cam_P + D * cam.focaldistance, custom_camera_angle, in_image);
+    result.rule = "no photon in the image and no caster: the focal distance";
+  }
+  if (result.footprint == 0.0f && scene.has_geometry) {
+    result.footprint = photon_caustics_pixel_footprint(
+        cam, scene.geometry_center, custom_camera_angle, in_image);
+    result.rule = "no photon in the image, no caster, no depth of field: the scene's centre";
+  }
+  if (!(result.footprint > 0.0f) || !isfinite_safe(result.footprint)) {
+    result.footprint = 0.0f;
+    result.rule = "no rule applies";
+    return result;
+  }
+  result.radius = params.detail * result.footprint;
+  return result;
+}
+
 void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                                        const PhotonCausticsParams &params)
 {
@@ -783,7 +928,12 @@ void PhotonCausticsPass::update_volume_budget(const int pass,
 
 float PhotonCausticsPass::pass_radius(const PhotonCausticsParams &params, const int pass)
 {
-  return params.radius * sqrtf(powf(float(max(pass, 1)), params.alpha - 1.0f));
+  return pass_radius(params.radius, params.alpha, pass);
+}
+
+float PhotonCausticsPass::pass_radius(const float first_radius, const float alpha, const int pass)
+{
+  return first_radius * sqrtf(powf(float(max(pass, 1)), alpha - 1.0f));
 }
 
 /* Hash grid over photons: sorted by slot into `sorted`, slot i's photons from cell_start[i] to
@@ -825,12 +975,17 @@ KernelPhotonMap PhotonCausticsPass::map_params(const float radius) const
   KernelPhotonMap map;
   map.intensity = kernel_map_.intensity;
   map.light_max_bounces_min = kernel_map_.light_max_bounces_min;
+  set_map_radius(map, radius);
+  return map;
+}
+
+void PhotonCausticsPass::set_map_radius(KernelPhotonMap &map, const float radius)
+{
   map.cell_size_inv = 1.0f / (2.0f * radius);
   map.radius_sq = radius * radius;
   map.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
   map.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
   map.radius = radius;
-  return map;
 }
 
 size_t PhotonCausticsPass::memory_size() const

@@ -1596,6 +1596,56 @@ void PhotonCausticsGPU::clear_map()
   begin_maps();
 }
 
+void PhotonCausticsGPU::pending_surface_positions(const size_t max_surface,
+                                                  const size_t max_records,
+                                                  vector<float3> &r_positions)
+{
+  r_positions.clear();
+  const size_t num_records = has_pending_ ? std::min(pending_photons_, max_records) : 0;
+  if (num_records == 0 || max_surface == 0) {
+    return;
+  }
+  /* Chunks of the pass array in path order, through an identity order in keys_b_ (free between the
+   * trace and the grid build, as in dump_pass()), until max_surface surface photons are found. */
+  const size_t chunk = std::min(num_records, size_t(65536));
+  device_vector<KernelPhotonGPU> records(device_, "photon_auto_radius", MEM_READ_WRITE);
+  records.alloc(chunk);
+  /* Allocates it on the device. */
+  queue_->zero_to_device(records);
+  device_ptr d_order = keys_b_.device_pointer;
+  device_ptr d_records = records.device_pointer;
+  {
+    int n = int(chunk);
+    const DeviceKernelArguments args(&d_order, &n);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, args);
+  }
+  for (size_t start = 0; start < num_records && r_positions.size() < max_surface; start += chunk) {
+    int n = int(std::min(chunk, num_records - start));
+    device_ptr d_photons = pass_photons_.device_pointer + start * sizeof(KernelPhotonGPU);
+    const DeviceKernelArguments args(&d_photons, &d_order, &d_records, &n);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n, args);
+    queue_->copy_from_device(records);
+    queue_->synchronize();
+    if (device_->have_error()) {
+      r_positions.clear();
+      return;
+    }
+    for (int i = 0; i < n && r_positions.size() < max_surface; i++) {
+      const KernelPhotonGPU &record = records.data()[i];
+      if (!photon_record_is_volume(record)) {
+        r_positions.push_back(float3(record.P));
+      }
+    }
+  }
+}
+
+void PhotonCausticsGPU::set_pending_radius(const float radius)
+{
+  /* Also for the pass traced again with fewer photons if its map can't get the memory. */
+  PhotonCausticsPass::set_map_radius(pending_map_, radius);
+  PhotonCausticsPass::set_map_radius(pending_map_params_, radius);
+}
+
 /* CYCLES_PHOTON_DUMP=PREFIX: each pass's photons in path order to PREFIX_pass{k}.bin, as the CPU
  * writes them (raw KernelPhoton records, 60 bytes each), decoded from the GPU's records: for
  * comparing the GPU's photons with the CPU's. Volume photons differ as their records do: power

@@ -80,6 +80,7 @@ class PathTraceWorkCPU : public PathTraceWork {
                     vector<KernelPhoton> &photons,
                     int &r_paths_kept) override;
   void set_photon_map(const KernelPhotonMap *map) override;
+  float photon_custom_camera_angle() override;
 
  protected:
   /* Core path tracing routine. Renders given work time on the given queue. */

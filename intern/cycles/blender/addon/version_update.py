@@ -76,14 +76,17 @@ def photon_caustics_radius_mode_store(_):
 
 def photon_caustics_radius_mode_versions():
     # Files saved before photon caustics had Radius Mode set the radius in scene units: they keep it
-    # (Radius Mode Fixed). Files saved since store the mode (photon_caustics_radius_mode_store()).
+    # (Radius Mode Fixed), and Photons its default of then, 100k paths. Files saved since store the
+    # mode (photon_caustics_radius_mode_store()).
     for scene in bpy.data.scenes:
         cscene = scene.cycles
         if not cscene.is_property_set("photon_caustics_radius_mode"):
             try:
                 cscene.photon_caustics_radius_mode = 'FIXED'
+                if not cscene.is_property_set("photon_caustics_photons"):
+                    cscene.photon_caustics_photons = 100000
             except (AttributeError, RuntimeError):
-                # Linked scenes that can't be edited keep the default.
+                # Linked scenes that can't be edited keep the defaults.
                 pass
 
 

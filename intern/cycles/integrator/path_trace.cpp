@@ -551,6 +551,60 @@ void PathTrace::set_photon_caustics_params(const PhotonCausticsParams &params)
   photon_caustics_params_ = params;
 }
 
+void PathTrace::photon_caustics_set_first_radius(const vector<float3> &positions)
+{
+  const PhotonCausticsParams &params = photon_caustics_params_;
+  if (!params.radius_auto) {
+    photon_caustics_first_radius_ = params.radius;
+    LOG_INFO << "Caustic photons: first radius " << params.radius << " (Radius Mode Fixed)";
+    return;
+  }
+  const KernelCamera &cam = device_scene_->data.cam;
+  const float custom_angle = (cam.type == CAMERA_CUSTOM) ?
+                                 path_trace_works_[0]->photon_custom_camera_angle() :
+                                 0.0f;
+  const PhotonCausticsAutoRadius result = photon_caustics_auto_radius(
+      cam, params, positions, custom_angle);
+  if (result.radius > 0.0f) {
+    photon_caustics_first_radius_ = result.radius;
+    LOG_INFO << "Caustic photons: first radius " << result.radius
+             << " (Radius Mode Auto) = Detail " << params.detail << " px x footprint "
+             << result.footprint << " (" << result.rule << "; " << result.num_in_image << " of "
+             << result.num_photons << " surface photons of pass 1 in the image; camera type "
+             << cam.type << ", " << cam.width << " x " << cam.height << ", differential scale "
+             << cam.differential_scale << ")";
+  }
+  else {
+    photon_caustics_first_radius_ = params.radius;
+    LOG_WARNING << "Caustic photons: no auto radius (" << result.rule << ", " << result.num_photons
+                << " surface photons of pass 1): the Radius setting, " << params.radius
+                << ", instead";
+  }
+}
+
+float PathTrace::photon_caustics_pass_radius(const int pass) const
+{
+  if (!photon_caustics_params_.radius_auto) {
+    return PhotonCausticsPass::pass_radius(photon_caustics_params_, pass);
+  }
+  return PhotonCausticsPass::pass_radius(
+      photon_caustics_first_radius_, photon_caustics_params_.alpha, pass);
+}
+
+/* Radius Mode Auto: the positions of a CPU pass's first surface photons, as the GPU reads them
+ * back (PathTraceWork::photon_device_surface_positions()). */
+static void photon_caustics_first_surface_positions(const vector<KernelPhoton> &photons,
+                                                    vector<float3> &r_positions)
+{
+  r_positions.clear();
+  const size_t num = min(photons.size(), PHOTON_AUTO_RADIUS_MAX_RECORDS);
+  for (size_t i = 0; i < num && r_positions.size() < PHOTON_AUTO_RADIUS_MAX_SURFACE; i++) {
+    if (!((photons[i].light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME)) {
+      r_positions.push_back(float3(photons[i].P));
+    }
+  }
+}
+
 bool PathTrace::photon_caustics_active() const
 {
   /* A single device: the CPU, or OptiX (Integrator::get_photon_caustics_params()). */
@@ -573,6 +627,16 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
 
   PathTraceWork *path_trace_work = path_trace_works_[0].get();
   photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_);
+  /* The first radius, for a render from its first pass (also after a reset): with Radius Mode
+   * Auto from pass 1's photons, below. A render without pass 1 takes the auto radius's fallbacks.
+   */
+  const bool radius_auto = photon_caustics_params_.radius_auto;
+  if (start_sample == sample_offset || photon_caustics_first_radius_ <= 0.0f) {
+    photon_caustics_first_radius_ = 0.0f;
+    if (!radius_auto || start_sample != sample_offset) {
+      photon_caustics_set_first_radius({});
+    }
+  }
   /* On the GPU the photon map is built on the device (PhotonCausticsGPU). */
   const bool map_on_device = path_trace_work->photon_map_on_device();
   PhotonPassGPUStats device_totals;
@@ -621,16 +685,25 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                            photon_caustics_pass_.volume_store_probability());
         const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
             pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
+        /* With Radius Mode Auto pass 1 is traced before its radius is known: a placeholder. */
+        const bool first_auto = radius_auto && pass == 1;
         if (!path_trace_work->photon_pass_device(
                 emit,
                 i + num_maps == 0,
                 num_paths,
-                photon_caustics_pass_.map_params(
-                    PhotonCausticsPass::pass_radius(photon_caustics_params_, pass)),
+                photon_caustics_pass_.map_params(first_auto ? 1.0f :
+                                                              photon_caustics_pass_radius(pass)),
                 stats))
         {
           failed = true;
           break;
+        }
+        if (first_auto) {
+          /* The first radius from this pass's photons, for its map. */
+          vector<float3> positions;
+          path_trace_work->photon_device_surface_positions(positions);
+          photon_caustics_set_first_radius(positions);
+          path_trace_work->photon_set_device_pending_radius(photon_caustics_pass_radius(pass));
         }
       }
       if (!path_trace_work->photon_build_device_map(stats)) {
@@ -727,6 +800,12 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       /* The photon trace stopped part way: no grid and no sample for this pass. */
       break;
     }
+    if (radius_auto && pass == 1) {
+      /* The first radius from this pass's photons. */
+      vector<float3> positions;
+      photon_caustics_first_surface_positions(photon_caustics_buffer_, positions);
+      photon_caustics_set_first_radius(positions);
+    }
     float intensity_scale = 1.0f;
     if (emit.num_lights > 0 && paths_kept < num_paths) {
       /* The host memory for photons holds fewer than the pass stores: the photons of its first
@@ -761,9 +840,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         fclose(f);
       }
     }
-    photon_caustics_pass_.build(photon_caustics_buffer_,
-                                PhotonCausticsPass::pass_radius(photon_caustics_params_, pass),
-                                intensity_scale);
+    photon_caustics_pass_.build(
+        photon_caustics_buffer_, photon_caustics_pass_radius(pass), intensity_scale);
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
     photon_time += time_dt() - photon_start_time;

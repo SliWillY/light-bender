@@ -41,6 +41,9 @@ struct PhotonCausticsSceneData {
    * zero if the scene has no sun and a black world. */
   float3 bounds_center = zero_float3();
   float bounds_radius = 0.0f;
+  /* Centre of the bounds of the geometry photons can hit, if there is any (with any emitter). */
+  float3 geometry_center = zero_float3();
+  bool has_geometry = false;
   /* Bounding spheres of the caster objects, which photons aim at. */
   int num_casters = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
@@ -124,6 +127,40 @@ struct PhotonPassGPUStats {
  * caster, or an emissive material with Emit Photons on), warns that no photon caustics render. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
+/* Radius Mode Auto: the first pass's gather radius is Detail times the median pixel footprint of
+ * the first pass's first PHOTON_AUTO_RADIUS_MAX_SURFACE surface photons (in path order, among its
+ * first PHOTON_AUTO_RADIUS_MAX_RECORDS photons) that lie in the image: the same photons on the CPU
+ * and the GPU, so both compute the same radius. */
+static constexpr size_t PHOTON_AUTO_RADIUS_MAX_SURFACE = 65536;
+static constexpr size_t PHOTON_AUTO_RADIUS_MAX_RECORDS = size_t(1) << 20;
+
+/* What photon_caustics_auto_radius() found. */
+struct PhotonCausticsAutoRadius {
+  /* The first pass's radius, Detail times `footprint`; zero if no rule applied (no photon in the
+   * image and no fallback). */
+  float radius = 0.0f;
+  /* The camera's pixel footprint, in scene units. */
+  float footprint = 0.0f;
+  /* The rule or fallback that set it. */
+  const char *rule = "";
+  /* The surface photons looked at, and of them those in the image. */
+  size_t num_photons = 0;
+  size_t num_in_image = 0;
+};
+
+/* The auto radius from `positions` (pass 1's surface photons as above) and the camera, at the
+ * render's full resolution (KernelCamera::differential_scale). The footprint at a point is the
+ * angle between the rays through neighbouring pixels at its projection times its distance from
+ * the camera (perspective, panoramic), or the pixel's size (orthographic). A custom camera has no
+ * inverse mapping: every point takes the angle at the image centre, `custom_camera_angle`
+ * (PathTraceWork::photon_custom_camera_angle()). Without photons in the image: the nearest
+ * caster's centre, then the focal distance (with depth of field), then the centre of the geometry
+ * photons can hit. */
+PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
+                                                     const PhotonCausticsParams &params,
+                                                     const vector<float3> &positions,
+                                                     float custom_camera_angle);
+
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
@@ -137,8 +174,9 @@ class PhotonCausticsPass {
    * seed gives independent photon maps. */
   KernelPhotonEmit emit_params(int pass, int sample, uint scene_seed, int num_paths) const;
 
-  /* Radius of pass `pass`. */
+  /* Radius of pass `pass`, with Radius Mode Fixed; with a first radius `first_radius`. */
   static float pass_radius(const PhotonCausticsParams &params, int pass);
+  static float pass_radius(float first_radius, float alpha, int pass);
 
   /* Volume Caustics: hold the volume photons of pass `pass` to a budget of
    * PHOTON_VOLUME_BUDGET_PER_PATH per photon path, by the probability with which the kernel stores
@@ -166,6 +204,8 @@ class PhotonCausticsPass {
   /* The map's gather parameters for radius `radius` (those build() sets besides the photons and
    * the grid), for a map built on the GPU (PhotonCausticsGPU). */
   KernelPhotonMap map_params(float radius) const;
+  /* Set the gather parameters of `map` that depend on the radius. */
+  static void set_map_radius(KernelPhotonMap &map, float radius);
 
   const KernelPhotonMap *kernel_map() const
   {

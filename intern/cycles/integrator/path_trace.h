@@ -243,6 +243,11 @@ class PathTrace {
    * a photon pass and builds its grid before every sample. */
   bool photon_caustics_active() const;
   void path_trace_photon_caustics(RenderWork &render_work);
+  /* The render's first radius: the Radius setting (Radius Mode Fixed), or with Auto the radius
+   * set from pass 1's surface photons `positions` (photon_caustics_auto_radius()), logged. Then
+   * the radius of pass `pass`. */
+  void photon_caustics_set_first_radius(const vector<float3> &positions);
+  float photon_caustics_pass_radius(int pass) const;
 
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
@@ -331,6 +336,8 @@ class PathTrace {
   /* The photon memory (the GPU's, or the host's on the CPU) was too small for a pass: logged once
    * (path_trace_photon_caustics()). */
   bool photon_caustics_dropped_logged_ = false;
+  /* The current render's first radius (photon_caustics_set_first_radius()); zero until set. */
+  float photon_caustics_first_radius_ = 0.0f;
 
   /* State which is common for all the steps of the render work.
    * Is brought up to date in the `render()` call and is accessed from all the steps involved into
