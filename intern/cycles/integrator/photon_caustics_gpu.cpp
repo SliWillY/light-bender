@@ -941,7 +941,13 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
    * sized for that many (any size gives the same photons; it only sets the slots' sharing). */
   const size_t estimate = size_t(std::ceil(fast_ratio_ * double(num_paths)));
   const size_t margin = estimate + estimate / 4;
-  const size_t room = margin + 1024;
+  /* CYCLES_PHOTON_GPU_FAST_ROOM: a room of that many photons (a debug setting, to test passes that
+   * don't fit their room, finish_maps()). */
+  static const size_t debug_room = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_FAST_ROOM");
+    return value ? size_t(std::max(atoll(value), 1LL)) : size_t(0);
+  }();
+  const size_t room = (debug_room != 0) ? debug_room : margin + 1024;
   const size_t table_size = photon_grid_table_size(estimate);
   /* A group of n such passes: their paths in one batch, their photons in its output, their rooms
    * in the pass array, their grids in one sort. */
