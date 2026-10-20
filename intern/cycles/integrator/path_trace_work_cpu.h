@@ -83,7 +83,7 @@ class PathTraceWorkCPU : public PathTraceWork {
   float photon_custom_camera_angle() override;
   bool photon_begin_caustic_pixels(bool clear, int mark_last_pass) override;
   void photon_set_caustic_marking(bool mark) override;
-  bool photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling) override;
+  bool photon_count_caustic_pixels(uint64_t &r_marked) override;
 
  protected:
   /* The caustic pixels' marks (ThreadKernelGlobalsCPU::photon_caustic_pixels), one per pixel of the

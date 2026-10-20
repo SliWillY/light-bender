@@ -387,32 +387,16 @@ PHOTON_GPU_KERNEL(photon_volume_count)(const KernelPhotonGPU *photons, const uin
 }
 
 /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): of the n pixels of a
- * work's render buffer, the caustic pixels (marks[i] set by photon_gather_write()) into
- * counts[0], and those of them that adaptive sampling hasn't stopped (film_need_sample_pixel():
- * their aux pass's w is 0; every one without the aux pass, aux_offset -1) into counts[1]. One
- * atomic per warp and counter; integer counts, so the same in any order. */
-PHOTON_GPU_KERNEL(photon_caustic_pixels)(const uchar *marks,
-                                         const float *render_buffer,
-                                         const int n,
-                                         const int pass_stride,
-                                         const int aux_offset,
-                                         uint *counts)
+ * work's render buffer, the caustic pixels (marks[i] set by photon_gather_write()) into *count.
+ * One atomic per warp; an integer count, so the same in any order. */
+PHOTON_GPU_KERNEL(photon_caustic_pixels)(const uchar *marks, const int n, uint *count)
 {
   const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
-  /* Every lane takes part in the ballots, those past the end unmarked. */
+  /* Every lane takes part in the ballot, those past the end unmarked. */
   const bool marked = (index < n) && marks[index] != 0;
-  const bool sampling = marked &&
-                        (aux_offset < 0 ||
-                         render_buffer[index * pass_stride + aux_offset + 3] == 0.0f);
-  const uint ballot_marked = __ballot_sync(0xffffffff, marked);
-  const uint ballot_sampling = __ballot_sync(0xffffffff, sampling);
-  if ((threadIdx.x & 31) == 0) {
-    if (ballot_marked != 0u) {
-      atomicAdd(&counts[0], uint(__popc(ballot_marked)));
-    }
-    if (ballot_sampling != 0u) {
-      atomicAdd(&counts[1], uint(__popc(ballot_sampling)));
-    }
+  const uint ballot = __ballot_sync(0xffffffff, marked);
+  if ((threadIdx.x & 31) == 0 && ballot != 0u) {
+    atomicAdd(count, uint(__popc(ballot)));
   }
 }
 

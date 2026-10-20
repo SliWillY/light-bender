@@ -238,15 +238,14 @@ class PathTraceWork {
    * before a work's passes: cleared with `clear` (pass 1), and set by the passes up to
    * mark_last_pass (on the device by its maps; the CPU marks a pass after
    * photon_set_caustic_marking(true)); 0 marks none. False without the memory for them, or with
-   * mark_last_pass 0. After the work,
-   * photon_count_caustic_pixels() counts the marked pixels and those of them still sampling
-   * (adaptive sampling hasn't stopped them): integers, the same on every device. */
+   * mark_last_pass 0. After the work, photon_count_caustic_pixels() counts the marked pixels: an
+   * integer, the same on every device. */
   virtual bool photon_begin_caustic_pixels(bool /*clear*/, int /*mark_last_pass*/)
   {
     return false;
   }
   virtual void photon_set_caustic_marking(bool /*mark*/) {}
-  virtual bool photon_count_caustic_pixels(uint64_t & /*r_marked*/, uint64_t & /*r_sampling*/)
+  virtual bool photon_count_caustic_pixels(uint64_t & /*r_marked*/)
   {
     return false;
   }

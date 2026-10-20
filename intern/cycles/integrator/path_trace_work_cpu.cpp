@@ -591,26 +591,17 @@ void PathTraceWorkCPU::photon_set_caustic_marking(const bool mark)
   }
 }
 
-bool PathTraceWorkCPU::photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling)
+bool PathTraceWorkCPU::photon_count_caustic_pixels(uint64_t &r_marked)
 {
   r_marked = 0;
-  r_sampling = 0;
   if (photon_caustic_pixels_.empty()) {
     return false;
   }
   /* As the GPU's kernel (photon_caustic_pixels in kernel/device/cuda/kernel_photon.cu): the marked
-   * pixels, and those of them adaptive sampling hasn't stopped (film_need_sample_pixel()). */
-  const KernelFilm &film = device_scene_->data.film;
-  const float *buffer = buffers_->buffer.data();
-  const int64_t pass_stride = film.pass_stride;
-  const int aux = film.pass_adaptive_aux_buffer;
+   * pixels. */
   for (size_t i = 0; i < photon_caustic_pixels_.size(); i++) {
-    if (photon_caustic_pixels_[i] == 0) {
-      continue;
-    }
-    r_marked++;
-    if (aux == PASS_UNUSED || buffer[int64_t(i) * pass_stride + aux + 3] == 0.0f) {
-      r_sampling++;
+    if (photon_caustic_pixels_[i] != 0) {
+      r_marked++;
     }
   }
   return true;

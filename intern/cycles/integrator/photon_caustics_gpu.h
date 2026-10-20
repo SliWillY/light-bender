@@ -83,15 +83,9 @@ class PhotonCausticsGPU {
    * marks, one per pixel of the work's render buffer (false without the memory), clears them with
    * `clear`, and from then on the maps of passes up to mark_last_pass point at them
    * (KernelPhotonMap::caustic_pixels); 0 marks none. count_caustic_pixels() counts the marked
-   * pixels and those of them adaptive sampling hasn't stopped: pixel i's data in render_buffer
-   * from i * pass_stride, its adaptive aux pass at aux_offset (-1: none, every pixel samples). One
-   * small kernel and one read-back. */
+   * pixels: one small kernel and one read-back. */
   bool begin_caustic_pixels(bool clear, int mark_last_pass, size_t num_pixels);
-  bool count_caustic_pixels(device_ptr render_buffer,
-                            int pass_stride,
-                            int aux_offset,
-                            uint64_t &r_marked,
-                            uint64_t &r_sampling);
+  bool count_caustic_pixels(uint64_t &r_marked);
   int num_maps() const
   {
     return num_maps_;

@@ -1219,8 +1219,8 @@ bool PhotonCausticsGPU::begin_caustic_pixels(const bool clear,
   else if (clear) {
     queue_->zero_to_device(caustic_pixels_);
   }
-  if (caustic_pixel_counts_.size() < 2) {
-    caustic_pixel_counts_.alloc(2);
+  if (caustic_pixel_counts_.size() < 1) {
+    caustic_pixel_counts_.alloc(1);
   }
   caustic_mark_last_pass_ = mark_last_pass;
   return true;
@@ -1234,30 +1234,23 @@ uchar *PhotonCausticsGPU::caustic_pixels_pointer(const int pass) const
   return (uchar *)caustic_pixels_.device_pointer;
 }
 
-bool PhotonCausticsGPU::count_caustic_pixels(device_ptr render_buffer,
-                                             int pass_stride,
-                                             int aux_offset,
-                                             uint64_t &r_marked,
-                                             uint64_t &r_sampling)
+bool PhotonCausticsGPU::count_caustic_pixels(uint64_t &r_marked)
 {
   r_marked = 0;
-  r_sampling = 0;
-  if (caustic_pixels_.device_pointer == 0 || caustic_pixel_counts_.size() < 2) {
+  if (caustic_pixels_.device_pointer == 0 || caustic_pixel_counts_.size() < 1) {
     return false;
   }
   queue_->zero_to_device(caustic_pixel_counts_);
   device_ptr d_marks = caustic_pixels_.device_pointer;
-  device_ptr d_counts = caustic_pixel_counts_.device_pointer;
+  device_ptr d_count = caustic_pixel_counts_.device_pointer;
   int n = int(caustic_pixels_.data_size);
-  const DeviceKernelArguments args(
-      &d_marks, &render_buffer, &n, &pass_stride, &aux_offset, &d_counts);
+  const DeviceKernelArguments args(&d_marks, &n, &d_count);
   queue_->enqueue(DEVICE_KERNEL_PHOTON_CAUSTIC_PIXELS, n, args);
   queue_->copy_from_device(caustic_pixel_counts_);
   if (!queue_->synchronize()) {
     return false;
   }
   r_marked = caustic_pixel_counts_.data()[0];
-  r_sampling = caustic_pixel_counts_.data()[1];
   return true;
 }
 

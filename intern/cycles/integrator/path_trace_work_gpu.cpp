@@ -1476,20 +1476,13 @@ bool PathTraceWorkGPU::photon_begin_caustic_pixels(const bool clear, const int m
   return photon_caustics_->begin_caustic_pixels(clear, mark_last_pass, num_pixels);
 }
 
-bool PathTraceWorkGPU::photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling)
+bool PathTraceWorkGPU::photon_count_caustic_pixels(uint64_t &r_marked)
 {
   r_marked = 0;
-  r_sampling = 0;
   if (!photon_caustics_) {
     return false;
   }
-  const KernelFilm &film = device_scene_->data.film;
-  return photon_caustics_->count_caustic_pixels(
-      buffers_->buffer.device_pointer,
-      film.pass_stride,
-      (film.pass_adaptive_aux_buffer == PASS_UNUSED) ? -1 : film.pass_adaptive_aux_buffer,
-      r_marked,
-      r_sampling);
+  return photon_caustics_->count_caustic_pixels(r_marked);
 }
 
 void PathTraceWorkGPU::photon_device_surface_positions(vector<float3> &r_positions)

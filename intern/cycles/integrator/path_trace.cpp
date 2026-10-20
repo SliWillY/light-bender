@@ -1088,11 +1088,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   path_trace_work->set_photon_map(nullptr);
   if (count_pixels) {
     path_trace_work->photon_set_caustic_marking(false);
-    /* The caustic pixels, and those of them that sampled this work's passes (adaptive sampling
-     * stops pixels only between works). */
+    /* The caustic pixels. */
     uint64_t marked = 0;
-    uint64_t sampling = 0;
-    if (num_rendered > 0 && path_trace_work->photon_count_caustic_pixels(marked, sampling)) {
+    if (num_rendered > 0 && path_trace_work->photon_count_caustic_pixels(marked)) {
       photon_budget_count(first_pass, num_rendered, marked);
     }
   }
