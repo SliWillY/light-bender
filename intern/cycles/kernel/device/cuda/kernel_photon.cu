@@ -232,25 +232,55 @@ PHOTON_GPU_KERNEL(photon_iota)(uint *values, const uint n)
   }
 }
 
+/* A batch's photons into path order without a sort (a pass traced without host round trips,
+ * PhotonCausticsGPU::trace_pass()): photon k of batch path p goes to offsets[p] + k, offsets being
+ * the exclusive scan of the paths' photon counts (KernelPhotonBatch::path_counts). The batch's
+ * photon count is on the device (counters[PHOTON_GPU_COUNTER_STORED]); the launch covers the batch
+ * output's capacity. Places from `limit` on are left out (the host finds the pass too large). */
+PHOTON_GPU_KERNEL(photon_path_scatter)(const KernelPhotonGPU *photons,
+                                       const uint *keys,
+                                       const uint *counters,
+                                       const uint capacity,
+                                       const uint *offsets,
+                                       KernelPhotonGPU *out,
+                                       const uint limit)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= min(counters[PHOTON_GPU_COUNTER_STORED], capacity)) {
+    return;
+  }
+  const uint key = keys[index];
+  const uint place = offsets[key / PHOTON_GPU_KEY_STRIDE] + key % PHOTON_GPU_KEY_STRIDE;
+  if (place < limit) {
+    out[place] = photons[index];
+  }
+}
+
 /* --------------------------------------------------------------------------------------------
  * Hash grid over the pass's surface photons, as PhotonCausticsPass::build() builds it on the CPU:
  * slot keys, the sort by slot (stable, so each slot's photons stay in path order), the photons
  * gathered into slot order, and the slot starts from the sorted keys. A pass's volume photons
  * (Volume Caustics) get the key one past the last slot, so the same stable sort leaves them after
- * the surface photons, in path order: the CPU's partition (PhotonCausticsPass::build()). */
+ * the surface photons, in path order: the CPU's partition (PhotonCausticsPass::build()).
+ *
+ * With `count` set (a pass traced without host round trips) the pass has *count photons, known
+ * only on the device: the n entries from *count on are padding with that key too, so the sort, the
+ * gather and the slot starts can run over n entries and the slots end at *count. */
 
 PHOTON_GPU_KERNEL(photon_grid_keys)(const KernelPhotonGPU *photons,
                                     const uint n,
                                     const float cell_size_inv,
                                     const uint table_mask,
                                     uint *keys,
-                                    uint *values)
+                                    uint *values,
+                                    const uint *count)
 {
   const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
   if (index >= n) {
     return;
   }
-  keys[index] = photon_record_is_volume(photons[index]) ?
+  const uint num = (count != nullptr) ? min(*count, n) : n;
+  keys[index] = (index >= num || photon_record_is_volume(photons[index])) ?
                     table_mask + 1u :
                     photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
                                      table_mask);

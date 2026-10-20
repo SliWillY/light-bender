@@ -110,6 +110,8 @@ struct PhotonPassGPUStats {
   int paths_kept = 0;
   /* Paths that ended with light left to store at the per-path limit (as on the CPU). */
   int num_capped = 0;
+  /* Passes traced without host round trips (PhotonCausticsGPU::finish_maps()). */
+  int num_fast = 0;
   /* The most photons one path stored. */
   uint path_max = 0;
   /* Batches or passes traced again: image cache misses, a larger batch output or photon memory.
@@ -231,6 +233,9 @@ class PhotonCausticsPass {
   vector<uint> cell_start_;
   /* Volume photons, as they come and sorted (Volume Caustics). */
   float volume_store_probability_ = 1.0f;
+  /* The photon paths of the pass the volume budget was last set for (passes of different sizes
+   * under the photon budget with Noise Threshold). */
+  int volume_budget_paths_ = 0;
   vector<KernelPhoton> volume_input_;
   vector<KernelPhoton> volume_photons_;
   vector<uint> volume_cell_start_;

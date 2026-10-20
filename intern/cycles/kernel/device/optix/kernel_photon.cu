@@ -67,6 +67,9 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
                                           PHOTON_MAX_STORED_PER_PATH +
                                               PHOTON_MAX_VOLUME_STORED_PER_PATH,
                                           &capped);
+  if (batch->path_counts != nullptr) {
+    batch->path_counts[global_index] = uint(num);
+  }
   if (num > 0) {
     atomicMax(&batch->counters[PHOTON_GPU_COUNTER_PATH_MAX], uint(num));
   }

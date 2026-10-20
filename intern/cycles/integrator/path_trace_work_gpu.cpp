@@ -1460,6 +1460,26 @@ void PathTraceWorkGPU::photon_clear_device_map()
   }
 }
 
+int PathTraceWorkGPU::photon_finish_device_maps(PhotonPassGPUStats &stats)
+{
+  return photon_caustics_ ? photon_caustics_->finish_maps(stats) : 0;
+}
+
+void PathTraceWorkGPU::photon_begin_gather_counts(const int first_pass, const int num_passes)
+{
+  if (photon_caustics_) {
+    photon_caustics_->begin_gather_counts(first_pass, num_passes);
+  }
+}
+
+void PathTraceWorkGPU::photon_read_gather_counts(vector<uint> &r_counts)
+{
+  r_counts.clear();
+  if (photon_caustics_) {
+    photon_caustics_->read_gather_counts(r_counts);
+  }
+}
+
 void PathTraceWorkGPU::photon_device_surface_positions(vector<float3> &r_positions)
 {
   r_positions.clear();

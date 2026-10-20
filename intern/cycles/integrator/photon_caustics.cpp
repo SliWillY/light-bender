@@ -916,9 +916,14 @@ void PhotonCausticsPass::update_volume_budget(const int pass,
                                               const size_t previous_num_volume)
 {
   const double budget = double(PHOTON_VOLUME_BUDGET_PER_PATH) * double(num_paths);
-  const double expected = (pass == 1) ?
-                              double(num_paths) * double(max(max_volume_bounces, 1)) :
-                              double(previous_num_volume) / double(volume_store_probability_);
+  double expected = (pass == 1) ? double(num_paths) * double(max(max_volume_bounces, 1)) :
+                                  double(previous_num_volume) / double(volume_store_probability_);
+  if (pass != 1 && volume_budget_paths_ > 0 && num_paths != volume_budget_paths_) {
+    /* The previous pass traced a different number of paths (the photon budget under Noise
+     * Threshold). */
+    expected *= double(num_paths) / double(volume_budget_paths_);
+  }
+  volume_budget_paths_ = num_paths;
   volume_store_probability_ = (expected > budget) ? float(budget / expected) : 1.0f;
 }
 

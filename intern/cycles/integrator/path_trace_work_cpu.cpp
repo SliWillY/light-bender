@@ -563,6 +563,29 @@ void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)
   }
 }
 
+void PathTraceWorkCPU::photon_set_gather_counting(const bool use)
+{
+  const size_t num_threads = kernel_thread_globals_->size();
+  if (use && photon_gather_counts_.size() != num_threads) {
+    photon_gather_counts_.clear();
+    photon_gather_counts_.resize(num_threads);
+  }
+  for (size_t i = 0; i < num_threads; i++) {
+    (*kernel_thread_globals_)[i].photon_gather_count = use ? &photon_gather_counts_[i].count :
+                                                             nullptr;
+  }
+}
+
+uint PathTraceWorkCPU::photon_take_gather_count()
+{
+  uint count = 0;
+  for (PhotonGatherCount &thread_count : photon_gather_counts_) {
+    count += thread_count.count;
+    thread_count.count = 0;
+  }
+  return count;
+}
+
 float PathTraceWorkCPU::photon_custom_camera_angle()
 {
   /* The camera rays through the image centre and its neighbouring pixels, from the camera's OSL

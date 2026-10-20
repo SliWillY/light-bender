@@ -72,6 +72,19 @@ class PhotonCausticsGPU {
   void begin_maps();
   bool build_map(PhotonPassGPUStats &stats);
   void use_maps(int first_sample);
+  /* Passes traced without host round trips (trace_pass()): their counters are read back once,
+   * here, before use_maps(). Returns how many of the call's maps are good: from the first such pass
+   * that needed the synchronous trace (its photons didn't fit the room estimated for them, or its
+   * shaders missed the image cache), the maps are dropped, and the next pass traced is synchronous.
+   * Adds the checked passes' statistics to `stats`. */
+  int finish_maps(PhotonPassGPUStats &stats);
+
+  /* The photon budget under Noise Threshold: from begin_gather_counts() on, the maps of passes
+   * first_pass to first_pass + num_passes - 1 count the camera samples whose gather found light
+   * (KernelPhotonMap::gather_count), read back by read_gather_counts() (one per pass, in order);
+   * num_passes 0 stops counting. */
+  void begin_gather_counts(int first_pass, int num_passes);
+  void read_gather_counts(vector<uint> &r_counts);
   int num_maps() const
   {
     return num_maps_;
@@ -308,6 +321,36 @@ class PhotonCausticsGPU {
    * local memory, from reserve() until the first trace, so that the integrator states leave it
    * free (reserve_launch_memory()); from then on device_has_memory() keeps it free. */
   device_only_memory<uchar> launch_room_;
+
+  /* Passes traced without host round trips (trace_pass(), M3.T2): a surface-only pass of one
+   * batch, after the render's first pass. Its batch writes each path's photon count
+   * (path_counts_), whose exclusive scan (path_offsets_) puts its photons in path order; its map
+   * gets room for `room` photons and a table sized for `estimate`, both from the most photons per
+   * path seen so far (fast_ratio_); its count stays on the device (a block of call_counters_ per
+   * map) until finish_maps() reads the call's counters back and checks them. */
+  struct FastMap {
+    int map_index = 0;
+    int num_paths = 0;
+    size_t room = 0;
+  };
+  bool trace_pass_fast(int num_paths, int max_batch_paths, PhotonPassGPUStats &stats);
+  void build_map_fast(PhotonPassGPUStats &stats);
+  bool fast_pending_ = false;
+  bool call_counters_zeroed_ = false;
+  size_t fast_room_ = 0;
+  size_t fast_table_size_ = 0;
+  vector<FastMap> fast_maps_;
+  double fast_ratio_ = -1.0;
+  bool fast_off_next_ = false;
+  device_only_memory<uint> path_counts_;
+  device_only_memory<uint> path_offsets_;
+  device_vector<uint> call_counters_;
+
+  /* Gathers with light per pass (begin_gather_counts()). */
+  device_vector<uint> gather_counts_;
+  int gather_first_pass_ = 0;
+  int gather_num_passes_ = 0;
+  uint *gather_count_pointer(int pass) const;
 };
 
 CCL_NAMESPACE_END

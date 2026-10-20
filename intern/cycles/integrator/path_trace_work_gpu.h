@@ -68,6 +68,9 @@ class PathTraceWorkGPU : public PathTraceWork {
   int photon_max_device_maps() const override;
   void photon_use_device_maps(int first_sample) override;
   void photon_clear_device_map() override;
+  int photon_finish_device_maps(PhotonPassGPUStats &stats) override;
+  void photon_begin_gather_counts(int first_pass, int num_passes) override;
+  void photon_read_gather_counts(vector<uint> &r_counts) override;
   void photon_device_surface_positions(vector<float3> &r_positions) override;
   void photon_set_device_pending_radius(float radius) override;
 

@@ -81,8 +81,17 @@ class PathTraceWorkCPU : public PathTraceWork {
                     int &r_paths_kept) override;
   void set_photon_map(const KernelPhotonMap *map) override;
   float photon_custom_camera_angle() override;
+  void photon_set_gather_counting(bool use) override;
+  uint photon_take_gather_count() override;
 
  protected:
+  /* Each thread's count of gathers with light (ThreadKernelGlobalsCPU::photon_gather_count), a
+   * cache line each. */
+  struct alignas(64) PhotonGatherCount {
+    uint count = 0;
+  };
+  vector<PhotonGatherCount> photon_gather_counts_;
+
   /* Core path tracing routine. Renders given work time on the given queue. */
   void render_samples_full_pipeline(ThreadKernelGlobalsCPU *kernel_globals,
                                     const KernelWorkTile &work_tile,

@@ -213,6 +213,8 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_sort_scatter";
     case DEVICE_KERNEL_PHOTON_IOTA:
       return "photon_iota";
+    case DEVICE_KERNEL_PHOTON_PATH_SCATTER:
+      return "photon_path_scatter";
     case DEVICE_KERNEL_PHOTON_GRID_KEYS:
       return "photon_grid_keys";
     case DEVICE_KERNEL_PHOTON_GRID_GATHER:

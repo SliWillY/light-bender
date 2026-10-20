@@ -6,6 +6,7 @@
 
 #include <functional>
 
+#include "integrator/adaptive_sampling.h"
 #include "integrator/denoiser.h"
 #include "integrator/guiding.h"
 #include "integrator/pass_accessor.h"
@@ -249,6 +250,19 @@ class PathTrace {
   void photon_caustics_set_first_radius(const vector<float3> &positions);
   float photon_caustics_pass_radius(int pass) const;
 
+  /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
+   * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace
+   * photon_pass_paths() paths: Photons N in intervals 0 and 1, and in interval j
+   * clamp(round(N x share), F x N, N), share the gathers with light per pass in interval j - 1
+   * against those in interval 0 (photon_budget_count()). A function of the pass's interval, so
+   * the same for any split of an interval into works, which never span a filter sample. Without
+   * Noise Threshold every pass traces N. The radius follows the photon paths traced since the
+   * first pass (photon_cumulative_paths()). */
+  bool photon_budget_active() const;
+  int photon_pass_paths(int pass);
+  void photon_budget_count(int pass, uint count);
+  int64_t photon_cumulative_paths(int pass) const;
+
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
 
@@ -338,6 +352,13 @@ class PathTrace {
   bool photon_caustics_dropped_logged_ = false;
   /* The current render's first radius (photon_caustics_set_first_radius()); zero until set. */
   float photon_caustics_first_radius_ = 0.0f;
+  /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings,
+   * per interval the gathers with light summed over its passes and the passes counted, and the
+   * photon paths per pass decided (0: not decided, N). */
+  AdaptiveSampling photon_budget_adaptive_;
+  vector<double> photon_budget_sum_;
+  vector<int> photon_budget_num_;
+  vector<int> photon_budget_paths_;
 
   /* State which is common for all the steps of the render work.
    * Is brought up to date in the `render()` call and is accessed from all the steps involved into

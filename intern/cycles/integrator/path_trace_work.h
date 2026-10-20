@@ -224,6 +224,29 @@ class PathTraceWork {
   virtual void photon_use_device_maps(int /*first_sample*/) {}
   /* No photon map for the next samples. */
   virtual void photon_clear_device_map() {}
+  /* Passes traced without host round trips (PhotonCausticsGPU::trace_pass()) are checked once per
+   * render call, before its samples render: returns how many of the call's maps are good (a pass
+   * that needed the synchronous trace and its maps after it are dropped, and traced again by the
+   * next call), and adds the checked passes' statistics to `stats`. */
+  virtual int photon_finish_device_maps(PhotonPassGPUStats & /*stats*/)
+  {
+    return 0;
+  }
+
+  /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): the camera samples
+   * whose gather found light, per pass. On the device counted from pass first_pass on for
+   * num_passes passes and read back once (photon_read_gather_counts()); on the CPU counted per
+   * thread and taken after each pass (photon_take_gather_count()). Not counted when off. */
+  virtual void photon_begin_gather_counts(int /*first_pass*/, int /*num_passes*/) {}
+  virtual void photon_read_gather_counts(vector<uint> &r_counts)
+  {
+    r_counts.clear();
+  }
+  virtual void photon_set_gather_counting(bool /*use*/) {}
+  virtual uint photon_take_gather_count()
+  {
+    return 0;
+  }
 
   /* Radius Mode Auto (photon_caustics_auto_radius()). The positions of the first surface photons
    * of the pass traced last on the device, before its map is built, as the CPU takes them from its

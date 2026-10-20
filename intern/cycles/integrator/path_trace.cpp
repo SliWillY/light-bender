@@ -586,11 +586,131 @@ void PathTrace::photon_caustics_set_first_radius(const vector<float3> &positions
 
 float PathTrace::photon_caustics_pass_radius(const int pass) const
 {
-  if (!photon_caustics_params_.radius_auto) {
-    return PhotonCausticsPass::pass_radius(photon_caustics_params_, pass);
+  const float first_radius = photon_caustics_params_.radius_auto ?
+                                 photon_caustics_first_radius_ :
+                                 photon_caustics_params_.radius;
+  /* By the photon paths traced since the first pass, C_k: r_k^2 = r_1^2 (C_k / N)^(alpha - 1),
+   * today's schedule r_1^2 k^(alpha - 1) when every pass traced N (computed as before then, so
+   * renders without Noise Threshold are unchanged). A pass of N/10 paths moves the schedule on by a
+   * tenth of a pass. */
+  const int64_t num_photons = max(photon_caustics_params_.num_photons, 1);
+  const int64_t cumulative = photon_cumulative_paths(pass);
+  if (cumulative == int64_t(max(pass, 1)) * num_photons) {
+    return PhotonCausticsPass::pass_radius(first_radius, photon_caustics_params_.alpha, pass);
   }
-  return PhotonCausticsPass::pass_radius(
-      photon_caustics_first_radius_, photon_caustics_params_.alpha, pass);
+  const double k = double(cumulative) / double(num_photons);
+  return first_radius * sqrtf(powf(float(k), photon_caustics_params_.alpha - 1.0f));
+}
+
+/* The photon budget's adaptive interval of 0-based sample s (relative to the sample offset): 0 up
+ * to and with the first filter sample (AdaptiveSampling::align_samples()), then one per adaptive
+ * step. */
+static int photon_budget_interval(const AdaptiveSampling &adaptive, const int s)
+{
+  const int first_filter = (adaptive.min_samples + 1) | (adaptive.adaptive_step - 1);
+  return (s <= first_filter) ? 0 : 1 + (s - first_filter - 1) / adaptive.adaptive_step;
+}
+
+/* The budget's floor F: the fewest photon paths per pass, as a share of Photons.
+ * CYCLES_PHOTON_BUDGET overrides it (a debug setting for measurements; 1 turns the rule off). */
+#define PHOTON_BUDGET_FLOOR 0.1f
+
+static float photon_budget_floor()
+{
+  static const float floor = []() {
+    const char *value = getenv("CYCLES_PHOTON_BUDGET");
+    const float f = value ? float(atof(value)) : PHOTON_BUDGET_FLOOR;
+    return (f > 0.0f) ? std::min(f, 1.0f) : PHOTON_BUDGET_FLOOR;
+  }();
+  return floor;
+}
+
+bool PathTrace::photon_budget_active() const
+{
+  return photon_budget_adaptive_.use && photon_budget_adaptive_.adaptive_step > 0 &&
+         photon_budget_floor() < 1.0f;
+}
+
+int PathTrace::photon_pass_paths(const int pass)
+{
+  const int num_paths = photon_caustics_params_.num_photons;
+  if (pass <= 1) {
+    photon_budget_sum_.clear();
+    photon_budget_num_.clear();
+    photon_budget_paths_.clear();
+  }
+  if (!photon_budget_active()) {
+    return num_paths;
+  }
+  const int interval = photon_budget_interval(photon_budget_adaptive_, pass - 1);
+  if (interval < 2) {
+    return num_paths;
+  }
+  if (interval < int(photon_budget_paths_.size()) && photon_budget_paths_[interval] > 0) {
+    return photon_budget_paths_[interval];
+  }
+  /* Decided at the interval's first pass, when every pass of the interval before has rendered
+   * and been counted. */
+  int paths = num_paths;
+  const float floor = photon_budget_floor();
+  double first = 0.0;
+  double last = 0.0;
+  double share = 1.0;
+  if (int(photon_budget_num_.size()) >= interval && photon_budget_num_[0] > 0 &&
+      photon_budget_num_[interval - 1] > 0)
+  {
+    first = photon_budget_sum_[0] / double(photon_budget_num_[0]);
+    last = photon_budget_sum_[interval - 1] / double(photon_budget_num_[interval - 1]);
+    share = (first > 0.0) ? std::min(last / first, 1.0) : 1.0;
+    const int floor_paths = max(int(std::round(double(num_paths) * double(floor))), 1);
+    paths = std::clamp(int(std::round(double(num_paths) * share)), floor_paths, num_paths);
+  }
+  if (int(photon_budget_paths_.size()) <= interval) {
+    photon_budget_paths_.resize(interval + 1, 0);
+  }
+  photon_budget_paths_[interval] = paths;
+  LOG_INFO << "Caustic photons: Noise Threshold interval " << interval << " from pass " << pass
+           << ": " << last << " gathers with light per pass in interval " << interval - 1
+           << " against " << first << " in interval 0, share " << share << ", floor " << floor
+           << ": " << paths << " photon paths per pass";
+  return paths;
+}
+
+void PathTrace::photon_budget_count(const int pass, const uint count)
+{
+  const int interval = photon_budget_interval(photon_budget_adaptive_, pass - 1);
+  if (int(photon_budget_num_.size()) <= interval) {
+    photon_budget_sum_.resize(interval + 1, 0.0);
+    photon_budget_num_.resize(interval + 1, 0);
+  }
+  photon_budget_sum_[interval] += double(count);
+  photon_budget_num_[interval]++;
+  LOG_TRACE << "Caustic photons: pass " << pass << " (Noise Threshold interval " << interval
+            << "): " << count << " gathers with light";
+}
+
+int64_t PathTrace::photon_cumulative_paths(const int pass) const
+{
+  const int64_t num_paths = photon_caustics_params_.num_photons;
+  if (!photon_budget_active() || photon_budget_paths_.empty()) {
+    return int64_t(max(pass, 1)) * num_paths;
+  }
+  const AdaptiveSampling &adaptive = photon_budget_adaptive_;
+  const int first_filter = (adaptive.min_samples + 1) | (adaptive.adaptive_step - 1);
+  int64_t total = 0;
+  int counted = 0;
+  for (int interval = 0; counted < pass; interval++) {
+    /* The interval's last pass (1-based). */
+    const int last = first_filter + 1 + interval * adaptive.adaptive_step;
+    const int num = min(last, pass) - counted;
+    const int paths = (interval < int(photon_budget_paths_.size()) &&
+                       photon_budget_paths_[interval] > 0) ?
+                          photon_budget_paths_[interval] :
+                          int(num_paths);
+    total += int64_t(num) * int64_t(paths);
+    counted += num;
+  }
+  return total;
 }
 
 /* Radius Mode Auto: the positions of a CPU pass's first surface photons, as the GPU reads them
@@ -642,6 +762,18 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* On the GPU the photon map is built on the device (PhotonCausticsGPU). */
   const bool map_on_device = path_trace_work->photon_map_on_device();
   PhotonPassGPUStats device_totals;
+  /* The photon budget under Noise Threshold counts each pass's gathers with light: on the device
+   * read back once at the end of this work, on the CPU after each pass. */
+  const bool count_gathers = photon_budget_active();
+  const int first_pass = start_sample - sample_offset + 1;
+  if (map_on_device) {
+    path_trace_work->photon_begin_gather_counts(first_pass, count_gathers ? num_samples : 0);
+  }
+  else {
+    path_trace_work->photon_set_gather_counting(count_gathers);
+  }
+  /* Photon paths traced in this work. */
+  int64_t work_paths = 0;
 
   /* One photon pass per sample, each with its own grid and radius, as in the validated
    * estimator: pass k gathers with r_k^2 = r_1^2 * k^(alpha - 1). */
@@ -678,21 +810,22 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       const int sample = start_sample + i + num_maps;
       const int pass = sample - sample_offset + 1;
       if (!device_pass_waiting) {
+        const int pass_paths = photon_pass_paths(pass);
         photon_caustics_pass_.update_volume_budget(
             pass,
-            num_paths,
+            pass_paths,
             device_scene_->data.integrator.max_volume_bounce - 1,
             device_last_volume);
         min_volume_store_probability = min(min_volume_store_probability,
                                            photon_caustics_pass_.volume_store_probability());
         const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
-            pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
+            pass, sample, uint(device_scene_->data.integrator.seed), pass_paths);
         /* With Radius Mode Auto pass 1 is traced before its radius is known: a placeholder. */
         const bool first_auto = radius_auto && pass == 1;
         if (!path_trace_work->photon_pass_device(
                 emit,
                 i + num_maps == 0,
-                num_paths,
+                pass_paths,
                 photon_caustics_pass_.map_params(first_auto ? 1.0f :
                                                               photon_caustics_pass_radius(pass)),
                 stats))
@@ -742,7 +875,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             << "Caustic photons: pass " << pass << " stored "
             << stats.num_stored + stats.num_dropped
             << " photons, more than the GPU's memory for photons holds: the photons of its "
-            << "first " << stats.paths_kept << " of " << num_paths
+            << "first " << stats.paths_kept << " of " << stats.num_paths
             << " paths are kept, scaled to the pass";
         photon_caustics_dropped_logged_ = true;
       }
@@ -754,12 +887,39 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (failed || render_cancel_.is_requested) {
       break;
     }
+    /* The passes traced without round trips, checked once for the call. */
+    PhotonPassGPUStats fast_stats;
+    const int num_good = path_trace_work->photon_finish_device_maps(fast_stats);
+    if (path_trace_work->get_device()->have_error()) {
+      break;
+    }
+    if (num_good < num_maps) {
+      /* The passes from the first one that needs the synchronous trace on are traced again by the
+       * next call (the same photons: a pass's photons depend only on its pass and paths). */
+      num_maps = num_good;
+      device_pass_waiting = false;
+    }
+    num_stored += fast_stats.num_stored;
+    num_capped += fast_stats.num_capped;
+    device_totals.num_fast += fast_stats.num_fast;
+    device_totals.path_max = max(device_totals.path_max, fast_stats.path_max);
     photon_time += time_dt() - photon_start_time;
+    if (num_maps == 0) {
+      continue;
+    }
     path_trace_work->photon_use_device_maps(start_sample + i);
     path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
     num_rendered += num_maps;
     num_calls++;
     i += num_maps;
+  }
+  if (map_on_device && count_gathers) {
+    /* This work's gathers with light per pass, read back once. */
+    vector<uint> counts;
+    path_trace_work->photon_read_gather_counts(counts);
+    for (int j = 0; j < num_rendered && j < int(counts.size()); j++) {
+      photon_budget_count(first_pass + j, counts[j]);
+    }
   }
 
   /* On the CPU a pass keeps at most the photons the host memory for photons holds. */
@@ -781,22 +941,23 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     const int pass = sample - sample_offset + 1;
 
     const double photon_start_time = time_dt();
+    const int pass_paths = photon_pass_paths(pass);
     photon_caustics_pass_.update_volume_budget(
         pass,
-        num_paths,
+        pass_paths,
         device_scene_->data.integrator.max_volume_bounce - 1,
         photon_caustics_pass_.kernel_map()->num_volume_photons);
     min_volume_store_probability = min(min_volume_store_probability,
                                        photon_caustics_pass_.volume_store_probability());
     const KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
-        pass, sample, uint(device_scene_->data.integrator.seed), num_paths);
+        pass, sample, uint(device_scene_->data.integrator.seed), pass_paths);
     photon_caustics_buffer_.clear();
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
-    int paths_kept = num_paths;
+    int paths_kept = pass_paths;
     if (emit.num_lights > 0) {
       num_capped_pass = path_trace_work->trace_photons(
-          emit, num_paths, max_cpu_photons, photon_caustics_buffer_, paths_kept);
+          emit, pass_paths, max_cpu_photons, photon_caustics_buffer_, paths_kept);
     }
     if (render_cancel_.is_requested) {
       /* The photon trace stopped part way: no grid and no sample for this pass. */
@@ -809,22 +970,22 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       photon_caustics_set_first_radius(positions);
     }
     float intensity_scale = 1.0f;
-    if (emit.num_lights > 0 && paths_kept < num_paths) {
+    if (emit.num_lights > 0 && paths_kept < pass_paths) {
       /* The host memory for photons holds fewer than the pass stores: the photons of its first
        * paths are kept, their light scaled to the whole pass, as on the GPU
        * (PhotonCausticsGPU::trace_pass()). */
-      intensity_scale = (paths_kept > 0) ? float(num_paths) / float(paths_kept) : 0.0f;
+      intensity_scale = (paths_kept > 0) ? float(pass_paths) / float(paths_kept) : 0.0f;
       if (!photon_caustics_dropped_logged_) {
         LOG_WARNING << "Caustic photons: pass " << pass << " stores more than the "
                     << max_cpu_photons
                     << " photons the host memory for photons holds: the photons of its first "
-                    << paths_kept << " of " << num_paths << " paths are kept, scaled to the pass";
+                    << paths_kept << " of " << pass_paths << " paths are kept, scaled to the pass";
         photon_caustics_dropped_logged_ = true;
       }
     }
     num_stored += photon_caustics_buffer_.size();
     num_capped += num_capped_pass;
-    LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? num_paths : 0)
+    LOG_TRACE << "Caustic photon pass " << pass << ": " << ((emit.num_lights > 0) ? pass_paths : 0)
               << " photon paths traced, " << photon_caustics_buffer_.size() << " photons stored, "
               << num_capped_pass << " paths ended with light left to store at the limit of "
               << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
@@ -849,9 +1010,17 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     photon_time += time_dt() - photon_start_time;
 
     path_trace_work->render_samples(statistics, sample, 1, sample_offset);
+    if (count_gathers) {
+      photon_budget_count(pass, path_trace_work->photon_take_gather_count());
+    }
     num_rendered++;
   }
   path_trace_work->set_photon_map(nullptr);
+  if (num_rendered > 0) {
+    const int last_pass = first_pass + num_rendered - 1;
+    work_paths = photon_cumulative_paths(last_pass) -
+                 ((first_pass > 1) ? photon_cumulative_paths(first_pass - 1) : 0);
+  }
   if (map_on_device) {
     path_trace_work->photon_clear_device_map();
     LOG_INFO << "Caustic photons (GPU): " << device_totals.trace_time << " s tracing, "
@@ -860,7 +1029,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
              << device_totals.path_max
              << " photons per path, " << device_totals.num_retraced
              << " batches or passes traced again, " << device_totals.num_dropped
-             << " photons beyond the photon memory; " << num_calls
+             << " photons beyond the photon memory, " << device_totals.num_fast
+             << " passes traced without round trips; " << num_calls
              << " render calls, maps per call: "
              << (num_calls ? double(num_rendered) / double(num_calls) : 0.0);
   }
@@ -869,8 +1039,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   work_balance_infos_[0].time_spent += work_time;
   work_balance_infos_[0].occupancy = statistics.occupancy;
 
-  LOG_INFO << "Caustic photons: " << num_rendered << " passes of " << num_paths
-           << " photon paths, " << (num_rendered ? num_stored / num_rendered : 0)
+  LOG_INFO << "Caustic photons: " << num_rendered << " passes, " << work_paths
+           << " photon paths (Photons " << num_paths << "; "
+           << photon_cumulative_paths(first_pass + max(num_rendered, 1) - 1)
+           << " since the first pass), " << (num_rendered ? num_stored / num_rendered : 0)
            << " photons stored per pass, " << photon_time << " of " << work_time
            << " seconds spent on photons";
   if (photon_caustics_params_.use_volume) {
@@ -1038,6 +1210,8 @@ void PathTrace::set_denoiser_params(const DenoiseParams &params)
 void PathTrace::set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling)
 {
   render_scheduler_.set_adaptive_sampling(adaptive_sampling);
+  /* The photon budget's adaptive intervals (photon_pass_paths()). */
+  photon_budget_adaptive_ = adaptive_sampling;
 }
 
 void PathTrace::cryptomatte_postprocess(const RenderWork &render_work)

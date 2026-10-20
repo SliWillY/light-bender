@@ -96,6 +96,9 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
 
   /* Photon map of the current sample pass, shared by all threads (read only). */
   const KernelPhotonMap *photon_map = nullptr;
+  /* This thread's count of gathers that found light in the current pass (photon_gather_write()),
+   * owned by the work (PathTraceWorkCPU); null when not counted. */
+  uint *photon_gather_count = nullptr;
 
  protected:
   Profiler &cpu_profiler_;
