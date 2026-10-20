@@ -567,11 +567,13 @@ void PathTrace::photon_caustics_set_first_radius(const vector<float3> &positions
       cam, params, positions, custom_angle);
   if (result.radius > 0.0f) {
     photon_caustics_first_radius_ = result.radius;
-    LOG_INFO << "Caustic photons: first radius " << result.radius
+    /* Nine digits: CPU and GPU radii are compared from the log. */
+    LOG_INFO << "Caustic photons: first radius " << string_printf("%.9g", result.radius)
              << " (Radius Mode Auto) = Detail " << params.detail << " px x footprint "
-             << result.footprint << " (" << result.rule << "; " << result.num_in_image << " of "
-             << result.num_photons << " surface photons of pass 1 in the image; camera type "
-             << cam.type << ", " << cam.width << " x " << cam.height << ", differential scale "
+             << string_printf("%.9g", result.footprint) << " (" << result.rule << "; "
+             << result.num_in_image << " of " << result.num_photons
+             << " surface photons of pass 1 in the image; camera type " << cam.type << ", "
+             << cam.width << " x " << cam.height << ", differential scale "
              << cam.differential_scale << ")";
   }
   else {
