@@ -613,7 +613,10 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.counters = (uint *)counters_.device_pointer;
     batch.capacity = uint(batch_capacity_);
     batch.path_offset = path_offset;
+    /* One pass, the photon_emit launch parameter's (the host memory of batch_ isn't constructed). */
     batch.path_counts = nullptr;
+    batch.emits = nullptr;
+    batch.paths_per_pass = 0;
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
 
