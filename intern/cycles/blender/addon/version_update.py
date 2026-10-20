@@ -65,25 +65,41 @@ def custom_bake_remap(scene):
 
 def photon_caustics_radius_mode_stamp(cscene):
     # Store the scene's Radius Mode (as it is), so that do_versions() tells the scene from one saved
-    # before the setting existed.
+    # before the setting existed. Called when a photon setting of the scene changes (properties.py):
+    # every scene from a file is versioned before (photon_caustics_radius_mode_version_and_store()),
+    # so the mode as it is is the scene's own.
     if cscene.id_data.library is None and not cscene.is_property_set("photon_caustics_radius_mode"):
         cscene.photon_caustics_radius_mode = cscene.photon_caustics_radius_mode
 
 
-@persistent
-def photon_caustics_radius_mode_store(_):
-    # Photon caustics' Radius Mode is stored on every scene a file saves (save_pre).
+def photon_caustics_radius_mode_version_and_store():
+    # Every scene without a stored Radius Mode gets the versioning rule
+    # (photon_caustics_radius_mode_versions()): a scene from an older file that stored a photon
+    # setting keeps its look. Then the mode is stored on every local scene, as it is.
+    photon_caustics_radius_mode_versions()
     for scene in bpy.data.scenes:
         photon_caustics_radius_mode_stamp(scene.cycles)
 
 
 @persistent
-def photon_caustics_radius_mode_load(_):
+def photon_caustics_radius_mode_store(*_args):
+    # Photon caustics' Radius Mode is stored on every scene a file saves (save_pre).
+    photon_caustics_radius_mode_version_and_store()
+
+
+@persistent
+def photon_caustics_radius_mode_load(*_args):
     # Autosave and quit.blend write the file without save_pre: so the mode is stored on every scene
     # as soon as a file is loaded (load_post, after do_versions()), and on a scene made later when a
     # photon setting changes (properties.py), so that a recovered file keeps it too.
-    for scene in bpy.data.scenes:
-        photon_caustics_radius_mode_stamp(scene.cycles)
+    photon_caustics_radius_mode_version_and_store()
+
+
+@persistent
+def photon_caustics_radius_mode_import(*_args):
+    # Scenes appended or linked from another file (blend_import_post) skip do_versions(): versioned
+    # here, as on load.
+    photon_caustics_radius_mode_version_and_store()
 
 
 def photon_caustics_settings_stored(cscene):

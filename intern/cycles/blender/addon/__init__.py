@@ -156,6 +156,7 @@ def register():
     bpy.app.handlers.version_update.append(version_update.do_versions)
     bpy.app.handlers.save_pre.append(version_update.photon_caustics_radius_mode_store)
     bpy.app.handlers.load_post.append(version_update.photon_caustics_radius_mode_load)
+    bpy.app.handlers.blend_import_post.append(version_update.photon_caustics_radius_mode_import)
 
     cli_commands.append(bpy.utils.register_cli_command("maketx", maketx_command))
 
@@ -170,6 +171,7 @@ def unregister():
     bpy.app.handlers.version_update.remove(version_update.do_versions)
     bpy.app.handlers.save_pre.remove(version_update.photon_caustics_radius_mode_store)
     bpy.app.handlers.load_post.remove(version_update.photon_caustics_radius_mode_load)
+    bpy.app.handlers.blend_import_post.remove(version_update.photon_caustics_radius_mode_import)
 
     for cmd in cli_commands:
         bpy.utils.unregister_cli_command(cmd)
