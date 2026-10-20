@@ -215,6 +215,10 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_iota";
     case DEVICE_KERNEL_PHOTON_PATH_SCATTER:
       return "photon_path_scatter";
+    case DEVICE_KERNEL_PHOTON_PASS_COUNTS:
+      return "photon_pass_counts";
+    case DEVICE_KERNEL_PHOTON_GRID_KEYS_GROUP:
+      return "photon_grid_keys_group";
     case DEVICE_KERNEL_PHOTON_GRID_KEYS:
       return "photon_grid_keys";
     case DEVICE_KERNEL_PHOTON_GRID_GATHER:

@@ -903,6 +903,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     num_capped += fast_stats.num_capped;
     device_totals.num_fast += fast_stats.num_fast;
     device_totals.path_max = max(device_totals.path_max, fast_stats.path_max);
+    device_totals.trace_time += fast_stats.trace_time;
     photon_time += time_dt() - photon_start_time;
     if (num_maps == 0) {
       continue;

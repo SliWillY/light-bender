@@ -63,24 +63,48 @@ def custom_bake_remap(scene):
         scene.render.bake.use_pass_indirect = False
 
 
+def photon_caustics_radius_mode_stamp(cscene):
+    # Store the scene's Radius Mode (as it is), so that do_versions() tells the scene from one saved
+    # before the setting existed.
+    if cscene.id_data.library is None and not cscene.is_property_set("photon_caustics_radius_mode"):
+        cscene.photon_caustics_radius_mode = cscene.photon_caustics_radius_mode
+
+
 @persistent
 def photon_caustics_radius_mode_store(_):
-    # Photon caustics' Radius Mode is stored on every scene a file saves, so that do_versions() can
-    # tell files saved before the setting existed: those keep Radius Mode Fixed with their radius.
+    # Photon caustics' Radius Mode is stored on every scene a file saves (save_pre).
     for scene in bpy.data.scenes:
-        if scene.library is None:
-            cscene = scene.cycles
-            if not cscene.is_property_set("photon_caustics_radius_mode"):
-                cscene.photon_caustics_radius_mode = cscene.photon_caustics_radius_mode
+        photon_caustics_radius_mode_stamp(scene.cycles)
+
+
+@persistent
+def photon_caustics_radius_mode_load(_):
+    # Autosave and quit.blend write the file without save_pre: so the mode is stored on every scene
+    # as soon as a file is loaded (load_post, after do_versions()), and on a scene made later when a
+    # photon setting changes (properties.py), so that a recovered file keeps it too.
+    for scene in bpy.data.scenes:
+        photon_caustics_radius_mode_stamp(scene.cycles)
+
+
+def photon_caustics_settings_stored(cscene):
+    # Whether the scene stored any of its photon caustics settings.
+    for prop in cscene.bl_rna.properties:
+        identifier = prop.identifier
+        if ((identifier == "use_photon_caustics" or identifier.startswith("photon_caustics_")) and
+                cscene.is_property_set(identifier)):
+            return True
+    return False
 
 
 def photon_caustics_radius_mode_versions():
-    # Files saved before photon caustics had Radius Mode set the radius in scene units: they keep it
-    # (Radius Mode Fixed), and Photons its default of then, 100k paths. Files saved since store the
-    # mode (photon_caustics_radius_mode_store()).
+    # A scene without a stored Radius Mode was saved before photon caustics had it. If it stored any
+    # photon caustics setting, it has a look to keep: Radius Mode Fixed with its radius, and Photons
+    # the default of then, 100k paths, where unset. A scene that stored none (every file from stock
+    # Blender) has none: it keeps today's defaults (Radius Mode Auto, Photons 1M).
     for scene in bpy.data.scenes:
         cscene = scene.cycles
-        if not cscene.is_property_set("photon_caustics_radius_mode"):
+        if (not cscene.is_property_set("photon_caustics_radius_mode") and
+                photon_caustics_settings_stored(cscene)):
             try:
                 cscene.photon_caustics_radius_mode = 'FIXED'
                 if not cscene.is_property_set("photon_caustics_photons"):

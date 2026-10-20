@@ -322,29 +322,42 @@ class PhotonCausticsGPU {
    * free (reserve_launch_memory()); from then on device_has_memory() keeps it free. */
   device_only_memory<uchar> launch_room_;
 
-  /* Passes traced without host round trips (trace_pass(), M3.T2): a surface-only pass of one
-   * batch, after the render's first pass. Its batch writes each path's photon count
-   * (path_counts_), whose exclusive scan (path_offsets_) puts its photons in path order; its map
-   * gets room for `room` photons and a table sized for `estimate`, both from the most photons per
-   * path seen so far (fast_ratio_); its count stays on the device (a block of call_counters_ per
-   * map) until finish_maps() reads the call's counters back and checks them. */
+  /* Passes traced without host round trips (M3.T2): a surface-only pass of one batch after the
+   * render's first pass. trace_pass_fast() sets aside its map's room, for 1.25 times the photons
+   * that the most per path seen so far (fast_ratio_) would store, and defers it; flush_group()
+   * traces the deferred passes of equal paths in one batch, whose paths write their photon counts
+   * (path_counts_; their exclusive scan, path_offsets_, puts each pass's photons in path order
+   * without a sort), and builds their grids in one sort; the counts stay on the device (a counter
+   * block per map and per group in call_counters_) until finish_maps() reads the call's back. */
+  struct FastPass {
+    KernelPhotonEmit emit;
+    int map_index = 0;
+  };
   struct FastMap {
     int map_index = 0;
     int num_paths = 0;
     size_t room = 0;
+    int group = 0;
   };
   bool trace_pass_fast(int num_paths, int max_batch_paths, PhotonPassGPUStats &stats);
-  void build_map_fast(PhotonPassGPUStats &stats);
+  void flush_group();
   bool fast_pending_ = false;
   bool call_counters_zeroed_ = false;
-  size_t fast_room_ = 0;
-  size_t fast_table_size_ = 0;
+  vector<FastPass> group_;
+  int group_num_paths_ = 0;
+  size_t group_room_ = 0;
+  size_t group_table_size_ = 0;
+  size_t group_photons_base_ = 0;
+  size_t group_cells_base_ = 0;
+  int num_groups_ = 0;
   vector<FastMap> fast_maps_;
   double fast_ratio_ = -1.0;
   bool fast_off_next_ = false;
+  double fast_enqueue_time_ = 0.0;
   device_only_memory<uint> path_counts_;
   device_only_memory<uint> path_offsets_;
   device_vector<uint> call_counters_;
+  device_vector<KernelPhotonEmit> group_emits_;
 
   /* Gathers with light per pass (begin_gather_counts()). */
   device_vector<uint> gather_counts_;

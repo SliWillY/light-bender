@@ -476,6 +476,8 @@ enum PhotonGPUCounter {
  * threads run. The host then sorts them by key into path order
  * (integrator/photon_caustics_gpu.cpp), so the photon map doesn't depend on thread timing. Batch
  * path i is photon path path_offset + i. */
+struct KernelPhotonEmit;
+
 struct KernelPhotonBatch {
   KernelPhotonGPU *photons = nullptr;
   uint *keys = nullptr;
@@ -483,9 +485,14 @@ struct KernelPhotonBatch {
   uint capacity = 0;
   uint path_offset = 0;
   /* If set, batch path i writes how many photons it stored to path_counts[i]: their exclusive scan
-   * places each path's photons in path order without a sort (photon_path_scatter, the pass traced
-   * without host round trips, PhotonCausticsGPU::trace_pass()). */
+   * places each path's photons in path order without a sort (photon_path_scatter: passes traced
+   * without host round trips, PhotonCausticsGPU::flush_group()). */
   uint *path_counts = nullptr;
+  /* If set, the batch traces several passes of paths_per_pass paths each, batch path i being path
+   * path_offset + i % paths_per_pass of the pass emits[i / paths_per_pass]; otherwise one pass, the
+   * photon_emit launch parameter's. */
+  const KernelPhotonEmit *emits = nullptr;
+  uint paths_per_pass = 0;
 };
 
 /* KernelShader::photon_flags. */

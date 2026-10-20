@@ -56,13 +56,19 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
      * are allocated (PhotonCausticsGPU::reserve_launch_memory()). */
     return;
   }
+  /* Several passes in one batch (KernelPhotonBatch::emits): this path's pass. */
+  uint path = global_index;
+  if (batch->emits != nullptr) {
+    emit = batch->emits + global_index / batch->paths_per_pass;
+    path = global_index % batch->paths_per_pass;
+  }
   bool capped = false;
   /* At most as many photons per path as the CPU's per-path buffer holds
    * (PathTraceWorkCPU::trace_photons()). */
   const int num = integrator_photon_trace(nullptr,
                                           int(global_index),
                                           emit,
-                                          batch->path_offset + global_index,
+                                          batch->path_offset + path,
                                           nullptr,
                                           PHOTON_MAX_STORED_PER_PATH +
                                               PHOTON_MAX_VOLUME_STORED_PER_PATH,

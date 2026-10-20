@@ -232,28 +232,84 @@ PHOTON_GPU_KERNEL(photon_iota)(uint *values, const uint n)
   }
 }
 
-/* A batch's photons into path order without a sort (a pass traced without host round trips,
- * PhotonCausticsGPU::trace_pass()): photon k of batch path p goes to offsets[p] + k, offsets being
- * the exclusive scan of the paths' photon counts (KernelPhotonBatch::path_counts). The batch's
- * photon count is on the device (counters[PHOTON_GPU_COUNTER_STORED]); the launch covers the batch
- * output's capacity. Places from `limit` on are left out (the host finds the pass too large). */
+/* Passes traced without host round trips (PhotonCausticsGPU::flush_group()): a batch of several
+ * passes of paths_per_pass paths each, whose counts stay on the device.
+ *
+ * photon_path_scatter puts the batch's photons in path order without a sort: photon k of batch path
+ * p, of pass j = p / paths_per_pass, goes to place offsets[p] - offsets[j * paths_per_pass] + k of
+ * pass j's room of `room` records in `out`, offsets being the exclusive scan of the paths' photon
+ * counts (KernelPhotonBatch::path_counts). The batch's photon count is
+ * counters[PHOTON_GPU_COUNTER_STORED]. Places past the room are left out: the host finds that pass
+ * too large (PhotonCausticsGPU::finish_maps()). */
 PHOTON_GPU_KERNEL(photon_path_scatter)(const KernelPhotonGPU *photons,
                                        const uint *keys,
                                        const uint *counters,
                                        const uint capacity,
                                        const uint *offsets,
                                        KernelPhotonGPU *out,
-                                       const uint limit)
+                                       const uint room,
+                                       const uint paths_per_pass)
 {
   const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
   if (index >= min(counters[PHOTON_GPU_COUNTER_STORED], capacity)) {
     return;
   }
   const uint key = keys[index];
-  const uint place = offsets[key / PHOTON_GPU_KEY_STRIDE] + key % PHOTON_GPU_KEY_STRIDE;
-  if (place < limit) {
-    out[place] = photons[index];
+  const uint path = key / PHOTON_GPU_KEY_STRIDE;
+  const uint pass = path / paths_per_pass;
+  const uint place = offsets[path] - offsets[pass * paths_per_pass] + key % PHOTON_GPU_KEY_STRIDE;
+  if (place < room) {
+    out[int64_t(pass) * room + place] = photons[index];
   }
+}
+
+/* Each pass's photon count, into its map's counter block: pass_counters[j * PHOTON_GPU_COUNTER_NUM
+ * + PHOTON_GPU_COUNTER_STORED], from the exclusive scan of the batch paths' counts. */
+PHOTON_GPU_KERNEL(photon_pass_counts)(const uint *path_counts,
+                                      const uint *offsets,
+                                      const uint paths_per_pass,
+                                      const uint num_passes,
+                                      uint *pass_counters)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= num_passes) {
+    return;
+  }
+  const uint first = uint(index) * paths_per_pass;
+  const uint last = first + paths_per_pass - 1;
+  pass_counters[index * PHOTON_GPU_COUNTER_NUM + PHOTON_GPU_COUNTER_STORED] = offsets[last] +
+                                                                             path_counts[last] -
+                                                                             offsets[first];
+}
+
+/* Slot keys of the passes' rooms (photon_path_scatter): entry i is place i % room of pass
+ * j = i / room, whose map is maps[j] (its cell size) and whose count is in
+ * pass_counters[j * PHOTON_GPU_COUNTER_NUM + PHOTON_GPU_COUNTER_STORED]. Each pass has table_size
+ * slots and one past them for its room's unused places, so pass j's keys run from
+ * j * (table_size + 1): one sort orders every pass's grid, each pass's photons in its own slots,
+ * in path order, and the padding after them (photon_grid_cells over all passes' slots). */
+PHOTON_GPU_KERNEL(photon_grid_keys_group)(const KernelPhotonGPU *photons,
+                                          const uint n,
+                                          const uint room,
+                                          const KernelPhotonMap *maps,
+                                          const uint *pass_counters,
+                                          const uint table_size,
+                                          uint *keys,
+                                          uint *values)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= n) {
+    return;
+  }
+  const uint pass = uint(index / room);
+  const uint place = uint(index % room);
+  const uint num = pass_counters[pass * PHOTON_GPU_COUNTER_NUM + PHOTON_GPU_COUNTER_STORED];
+  const uint slot = (place >= num) ? table_size :
+                                     photon_grid_slot(photon_grid_cell(float3(photons[index].P),
+                                                                       maps[pass].cell_size_inv),
+                                                      table_size - 1);
+  keys[index] = pass * (table_size + 1) + slot;
+  values[index] = uint(index);
 }
 
 /* --------------------------------------------------------------------------------------------
@@ -261,26 +317,20 @@ PHOTON_GPU_KERNEL(photon_path_scatter)(const KernelPhotonGPU *photons,
  * slot keys, the sort by slot (stable, so each slot's photons stay in path order), the photons
  * gathered into slot order, and the slot starts from the sorted keys. A pass's volume photons
  * (Volume Caustics) get the key one past the last slot, so the same stable sort leaves them after
- * the surface photons, in path order: the CPU's partition (PhotonCausticsPass::build()).
- *
- * With `count` set (a pass traced without host round trips) the pass has *count photons, known
- * only on the device: the n entries from *count on are padding with that key too, so the sort, the
- * gather and the slot starts can run over n entries and the slots end at *count. */
+ * the surface photons, in path order: the CPU's partition (PhotonCausticsPass::build()). */
 
 PHOTON_GPU_KERNEL(photon_grid_keys)(const KernelPhotonGPU *photons,
                                     const uint n,
                                     const float cell_size_inv,
                                     const uint table_mask,
                                     uint *keys,
-                                    uint *values,
-                                    const uint *count)
+                                    uint *values)
 {
   const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
   if (index >= n) {
     return;
   }
-  const uint num = (count != nullptr) ? min(*count, n) : n;
-  keys[index] = (index >= num || photon_record_is_volume(photons[index])) ?
+  keys[index] = photon_record_is_volume(photons[index]) ?
                     table_mask + 1u :
                     photon_grid_slot(photon_grid_cell(float3(photons[index].P), cell_size_inv),
                                      table_mask);

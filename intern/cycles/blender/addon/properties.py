@@ -408,6 +408,13 @@ def update_render_engine(self, context):
     scene.update_render_engine()
 
 
+def update_photon_caustics(self, context):
+    # A scene's photon caustics setting changed: its Radius Mode is stored now (version_update.py),
+    # so that a file written without save_pre (autosave, quit.blend) keeps it.
+    from . import version_update
+    version_update.photon_caustics_radius_mode_stamp(self)
+
+
 def update_world(self, context):
     # Force a depsgraph update, because add-on properties don't.
     # (at least not from the UI, see #138071)
@@ -723,6 +730,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "sampling. On coarse smooth-shaded glass "
         "or metal, the material's Bump Map Correction can make caustics there slightly darker than "
         "path tracing: use a finer mesh or turn it off on that material",
+        update=update_photon_caustics,
         default=False,
     )
 
@@ -731,6 +739,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Number of photon paths traced from the lights for every sample. Photon noise "
         "is per pixel: with Radius Mode Auto, a larger image needs more photons for the same noise",
         min=1, max=1 << 30, soft_max=1 << 24,
+        update=update_photon_caustics,
         default=1000000,
     )
 
@@ -753,6 +762,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "gathered at the first sample: smaller is sharper and noisier, larger smoother and blurrier. "
         "The radius shrinks with every sample, so the result converges",
         min=0.01, soft_min=0.5, soft_max=16.0,
+        update=update_photon_caustics,
         default=2.0,
         subtype='PIXEL',
     )
@@ -762,6 +772,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Radius within which photons are gathered at the first sample (Radius Mode "
         "Fixed). It shrinks with every sample, so the result converges",
         min=1e-6, soft_min=1e-4, soft_max=1.0,
+        update=update_photon_caustics,
         default=0.02,
         subtype='DISTANCE',
         unit='LENGTH',
@@ -786,6 +797,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
              "casters' bounds from the ticked lights and emissive surfaces, so a caster lit only indirectly (via a wall or an "
              "unticked mirror) gets no caustic"),
         ),
+        update=update_photon_caustics,
         default='ALL',
     )
 
@@ -794,6 +806,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Multiplier for the light of photon caustics, in Combined and the Caustics pass. "
         "1.0 is physically correct; other values are an artistic choice",
         min=0.0, soft_max=10.0,
+        update=update_photon_caustics,
         default=1.0,
     )
 
@@ -805,6 +818,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "caustics under fog get the light that the fog scatters toward the glass. Without it that "
         "light is path traced or missing. It acts only in a scene with a volume that can scatter: "
         "volumes that only absorb dim photons either way. With Volumes > Biased it has no effect",
+        update=update_photon_caustics,
         default=False,
     )
 
