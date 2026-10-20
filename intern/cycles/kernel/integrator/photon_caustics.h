@@ -540,28 +540,19 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     return;
   }
 
-  /* The photon budget under Noise Threshold (PathTrace::photon_budget_paths()): gathers that found
-   * light, per photon map. Integer counts, so the same in any order. In the CUDA photon kernels one
-   * atomic per warp and map (the lanes still here found light; lanes of one warp shade samples of
-   * different maps); OptiX programs, whose threads the runtime may regroup, one per thread; the CPU
-   * per thread, summed after the pass. */
-#if defined(__KERNEL_CUDA_PHOTON__)
-  if (map->gather_count != nullptr) {
-    const uint active = __activemask();
-    const uint group = __match_any_sync(active, (unsigned long long)map->gather_count);
-    if (int(threadIdx.x & 31) == __ffs(int(group)) - 1) {
-      atomic_fetch_and_add_uint32(map->gather_count, uint(__popc(group)));
-    }
-  }
-#elif defined(__KERNEL_GPU__)
-  if (map->gather_count != nullptr) {
-    atomic_fetch_and_add_uint32(map->gather_count, 1);
-  }
+  /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): in the passes of the
+   * first adaptive interval a pixel whose gather finds light (the surface gather, or any fog
+   * segment's) is marked a caustic pixel. Every write stores the same 1, so the marks don't depend
+   * on order and need no atomics. The GPU's map of the pass holds the marks (null after the first
+   * interval), the CPU's kernel globals. */
+#ifdef __KERNEL_GPU__
+  ccl_global uchar *caustic_pixels = map->caustic_pixels;
 #else
-  if (kg->photon_gather_count != nullptr) {
-    *kg->photon_gather_count += 1;
-  }
+  uchar *caustic_pixels = kg->photon_caustic_pixels;
 #endif
+  if (caustic_pixels != nullptr) {
+    caustic_pixels[INTEGRATOR_STATE(state, path, render_pixel_index)] = 1;
+  }
 
   Spectrum contribution = throughput * L;
   if (map->intensity != 1.0f) {

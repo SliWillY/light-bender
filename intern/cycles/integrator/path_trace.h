@@ -253,14 +253,21 @@ class PathTrace {
   /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
    * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace
    * photon_pass_paths() paths: Photons N in intervals 0 and 1, and in interval j
-   * clamp(round(N x share), F x N, N), share the gathers with light per pass in interval j - 1
-   * against those in interval 0 (photon_budget_count()). A function of the pass's interval, so
-   * the same for any split of an interval into works, which never span a filter sample. Without
-   * Noise Threshold every pass traces N. The radius follows the photon paths traced since the
-   * first pass (photon_cumulative_paths()). */
+   * clamp(round(N x share), F x N, N). A caustic pixel is one whose gather found photon light in
+   * interval 0 (marked by the kernel); share is the mean samples per pass of the caustic pixels in
+   * interval j - 1 over the number of caustic pixels, 0 if there are none (photon_budget_count()).
+   * So it doesn't depend on the photons or the radius of earlier passes. A function of the pass's
+   * interval, so the same for any split of an interval into works, which never span a filter
+   * sample. Without Noise Threshold every pass traces N. The radius follows the photon paths traced
+   * since the first pass (photon_cumulative_paths()). A tiled render runs each tile from pass 1
+   * (its own caustic pixels, N_j and radii: at most F^(-1/6) apart in radius between tiles). */
   bool photon_budget_active() const;
   int photon_pass_paths(int pass);
-  void photon_budget_count(int pass, uint count);
+  /* The last pass (1-based) of interval 0, in which caustic pixels are marked. */
+  int photon_budget_mark_last_pass() const;
+  /* A work of num_passes passes from first_pass: the caustic pixels and those of them that sampled
+   * each of its passes (not converged: filters run only between works). */
+  void photon_budget_count(int first_pass, int num_passes, uint64_t marked, uint64_t sampling);
   int64_t photon_cumulative_paths(int pass) const;
 
   /* Get number of samples in the current state of the render buffers. */
@@ -352,13 +359,19 @@ class PathTrace {
   bool photon_caustics_dropped_logged_ = false;
   /* The current render's first radius (photon_caustics_set_first_radius()); zero until set. */
   float photon_caustics_first_radius_ = 0.0f;
-  /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings,
-   * per interval the gathers with light summed over its passes and the passes counted, and the
-   * photon paths per pass decided (0: not decided, N). */
+  /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;
+   * the caustic pixels counted in interval 0 (-1: none counted yet); per interval from 1 on the
+   * samples of caustic pixels summed over its passes and the passes counted; the photon paths per
+   * pass decided (0: not decided, N); and photon_cumulative_paths()'s sums of the intervals before
+   * interval j, computed up to where they are known. */
   AdaptiveSampling photon_budget_adaptive_;
-  vector<double> photon_budget_sum_;
+  int64_t photon_budget_marked_ = -1;
+  vector<int64_t> photon_budget_samples_;
   vector<int> photon_budget_num_;
   vector<int> photon_budget_paths_;
+  mutable vector<int64_t> photon_budget_paths_before_;
+  /* Logged once when the device had no memory for the marks of caustic pixels. */
+  bool photon_budget_no_memory_logged_ = false;
 
   /* State which is common for all the steps of the render work.
    * Is brought up to date in the `render()` call and is accessed from all the steps involved into

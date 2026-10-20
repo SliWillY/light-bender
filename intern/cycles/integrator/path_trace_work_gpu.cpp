@@ -1465,19 +1465,31 @@ int PathTraceWorkGPU::photon_finish_device_maps(PhotonPassGPUStats &stats)
   return photon_caustics_ ? photon_caustics_->finish_maps(stats) : 0;
 }
 
-void PathTraceWorkGPU::photon_begin_gather_counts(const int first_pass, const int num_passes)
+bool PathTraceWorkGPU::photon_begin_caustic_pixels(const bool clear, const int mark_last_pass)
 {
-  if (photon_caustics_) {
-    photon_caustics_->begin_gather_counts(first_pass, num_passes);
+  if (!photon_caustics_) {
+    return false;
   }
+  /* One mark per pixel of the buffer (render_pixel_index, path_state_init()). */
+  const size_t num_pixels = size_t(effective_buffer_params_.width) *
+                            size_t(effective_buffer_params_.height);
+  return photon_caustics_->begin_caustic_pixels(clear, mark_last_pass, num_pixels);
 }
 
-void PathTraceWorkGPU::photon_read_gather_counts(vector<uint> &r_counts)
+bool PathTraceWorkGPU::photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling)
 {
-  r_counts.clear();
-  if (photon_caustics_) {
-    photon_caustics_->read_gather_counts(r_counts);
+  r_marked = 0;
+  r_sampling = 0;
+  if (!photon_caustics_) {
+    return false;
   }
+  const KernelFilm &film = device_scene_->data.film;
+  return photon_caustics_->count_caustic_pixels(
+      buffers_->buffer.device_pointer,
+      film.pass_stride,
+      (film.pass_adaptive_aux_buffer == PASS_UNUSED) ? -1 : film.pass_adaptive_aux_buffer,
+      r_marked,
+      r_sampling);
 }
 
 void PathTraceWorkGPU::photon_device_surface_positions(vector<float3> &r_positions)

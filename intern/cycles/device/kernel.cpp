@@ -235,6 +235,8 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_volume_aabbs";
     case DEVICE_KERNEL_PHOTON_BEAM_CHECK_BRUTE:
       return "photon_beam_check_brute";
+    case DEVICE_KERNEL_PHOTON_CAUSTIC_PIXELS:
+      return "photon_caustic_pixels";
     case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
       return "photon_beam_check";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:

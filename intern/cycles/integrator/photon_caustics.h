@@ -83,8 +83,10 @@ struct PhotonCausticsParams {
   float detail = 2.0f;
   /* Gather radius of the first pass (Radius Mode Fixed). */
   float radius = 0.02f;
-  /* Radius schedule r_k^2 = r_1^2 * k^(alpha - 1) (probabilistic progressive photon mapping,
-   * Knaus and Zwicker 2011), which makes the estimate consistent. */
+  /* Radius schedule r_k^2 = r_1^2 * (C_k / N)^(alpha - 1), C_k the photon paths traced in passes
+   * 1 to k (PathTrace::photon_caustics_pass_radius()): r_1^2 * k^(alpha - 1) when every pass traces
+   * Photons (probabilistic progressive photon mapping, Knaus and Zwicker 2011), which makes the
+   * estimate consistent. */
   float alpha = 2.0f / 3.0f;
   /* Casters: Selected. */
   bool casters_selected = false;

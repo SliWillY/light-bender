@@ -563,27 +563,53 @@ void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)
   }
 }
 
-void PathTraceWorkCPU::photon_set_gather_counting(const bool use)
+bool PathTraceWorkCPU::photon_begin_caustic_pixels(const bool clear, const int /*mark_last_pass*/)
 {
-  const size_t num_threads = kernel_thread_globals_->size();
-  if (use && photon_gather_counts_.size() != num_threads) {
-    photon_gather_counts_.clear();
-    photon_gather_counts_.resize(num_threads);
+  /* One mark per pixel of the buffer (render_pixel_index, path_state_init()). The CPU marks the
+   * passes PathTrace says to (photon_set_caustic_marking()). */
+  const size_t num_pixels = size_t(effective_buffer_params_.width) *
+                            size_t(effective_buffer_params_.height);
+  if (num_pixels == 0) {
+    return false;
   }
-  for (size_t i = 0; i < num_threads; i++) {
-    (*kernel_thread_globals_)[i].photon_gather_count = use ? &photon_gather_counts_[i].count :
-                                                             nullptr;
+  if (clear || photon_caustic_pixels_.size() != num_pixels) {
+    photon_caustic_pixels_.assign(num_pixels, uchar(0));
+  }
+  return true;
+}
+
+void PathTraceWorkCPU::photon_set_caustic_marking(const bool mark)
+{
+  uchar *marks = (mark && !photon_caustic_pixels_.empty()) ? photon_caustic_pixels_.data() :
+                                                              nullptr;
+  for (ThreadKernelGlobalsCPU &kernel_globals : *kernel_thread_globals_) {
+    kernel_globals.photon_caustic_pixels = marks;
   }
 }
 
-uint PathTraceWorkCPU::photon_take_gather_count()
+bool PathTraceWorkCPU::photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling)
 {
-  uint count = 0;
-  for (PhotonGatherCount &thread_count : photon_gather_counts_) {
-    count += thread_count.count;
-    thread_count.count = 0;
+  r_marked = 0;
+  r_sampling = 0;
+  if (photon_caustic_pixels_.empty()) {
+    return false;
   }
-  return count;
+  /* As the GPU's kernel (photon_caustic_pixels in kernel/device/cuda/kernel_photon.cu): the marked
+   * pixels, and those of them adaptive sampling hasn't stopped (film_need_sample_pixel()). */
+  const KernelFilm &film = device_scene_->data.film;
+  const float *buffer = buffers_->buffer.data();
+  const int64_t pass_stride = film.pass_stride;
+  const int aux = film.pass_adaptive_aux_buffer;
+  for (size_t i = 0; i < photon_caustic_pixels_.size(); i++) {
+    if (photon_caustic_pixels_[i] == 0) {
+      continue;
+    }
+    r_marked++;
+    if (aux == PASS_UNUSED || buffer[int64_t(i) * pass_stride + aux + 3] == 0.0f) {
+      r_sampling++;
+    }
+  }
+  return true;
 }
 
 float PathTraceWorkCPU::photon_custom_camera_angle()

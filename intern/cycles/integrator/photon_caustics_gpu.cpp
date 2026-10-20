@@ -118,7 +118,8 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device, DeviceQueue *queue)
       path_offsets_(device, "photon_path_offsets"),
       call_counters_(device, "photon_call_counters", MEM_READ_WRITE),
       group_emits_(device, "photon_group_emits", MEM_READ_ONLY),
-      gather_counts_(device, "photon_gather_counts", MEM_READ_WRITE)
+      caustic_pixels_(device, "photon_caustic_pixels", false),
+      caustic_pixel_counts_(device, "photon_caustic_pixel_counts", MEM_READ_WRITE)
 {
   counters_.alloc(PHOTON_GPU_COUNTER_NUM);
   /* A counter block per map, then per group of passes traced in one batch (flush_group()). */
@@ -501,7 +502,8 @@ size_t PhotonCausticsGPU::memory_size()
                            &bounds_partials_,
                            &histogram_,
                            &path_counts_,
-                           &path_offsets_};
+                           &path_offsets_,
+                           &caustic_pixels_};
   for (device_memory *mem : mems) {
     size += mem->memory_size();
   }
@@ -927,10 +929,15 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   /* CYCLES_PHOTON_GPU_SYNC: every pass synchronous (a debug setting, for measurements). */
   static const bool sync_only = getenv("CYCLES_PHOTON_GPU_SYNC") != nullptr;
   static const bool dump = getenv("CYCLES_PHOTON_DUMP") != nullptr;
-  const int batch_limit = std::min({(batch_paths_limit_ != 0) ? batch_paths_limit_ :
-                                                                PHOTON_GPU_MAX_BATCH_PATHS,
-                                    max_batch_paths,
-                                    PHOTON_GPU_FAST_MAX_PATHS});
+  int batch_limit = std::min({(batch_paths_limit_ != 0) ? batch_paths_limit_ :
+                                                          PHOTON_GPU_MAX_BATCH_PATHS,
+                              max_batch_paths,
+                              PHOTON_GPU_FAST_MAX_PATHS});
+  if (path_counts_.data_size != 0) {
+    /* The per-path counts, claimed by the first such pass and kept (below), bound a group's paths:
+     * a later call may allow larger batches (integrator states sized anew). */
+    batch_limit = std::min(batch_limit, int(path_counts_.data_size));
+  }
   if (sync_only || dump || fast_ratio_ < 0.0 || fast_off_next_ || use_volume_ ||
       num_paths > batch_limit || num_maps_ >= max_maps() ||
       num_groups_ >= PHOTON_GPU_FAST_GROUP_BLOCKS)
@@ -998,7 +1005,7 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   map.num_volume_photons = 0;
   map.gpu_volume_photons = nullptr;
   map.volume_traversable = 0;
-  map.gather_count = gather_count_pointer(int(pending_emit_.pass));
+  map.caustic_pixels = caustic_pixels_pointer(int(pending_emit_.pass));
   map.num_photons = 0;
   map.table_mask = uint(table_size - 1);
   FastPass pass;
@@ -1187,42 +1194,69 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
   return good;
 }
 
-void PhotonCausticsGPU::begin_gather_counts(const int first_pass, const int num_passes)
+bool PhotonCausticsGPU::begin_caustic_pixels(const bool clear,
+                                             const int mark_last_pass,
+                                             const size_t num_pixels)
 {
-  gather_first_pass_ = first_pass;
-  gather_num_passes_ = max(num_passes, 0);
-  if (gather_num_passes_ == 0) {
-    return;
+  caustic_mark_last_pass_ = 0;
+  if (num_pixels == 0) {
+    return false;
   }
-  if (gather_counts_.size() < size_t(gather_num_passes_)) {
-    gather_counts_.alloc(size_t(gather_num_passes_));
+  if (caustic_pixels_.data_size != num_pixels) {
+    /* A byte per pixel, allocated after the integrator states, so checked (D50 C). */
+    caustic_pixels_.free();
+    if (!device_has_memory(num_pixels)) {
+      return false;
+    }
+    caustic_pixels_.alloc_to_device(num_pixels, false);
+    if (device_->have_error()) {
+      return false;
+    }
+    queue_->zero_to_device(caustic_pixels_);
   }
-  queue_->zero_to_device(gather_counts_);
+  else if (clear) {
+    queue_->zero_to_device(caustic_pixels_);
+  }
+  if (caustic_pixel_counts_.size() < 2) {
+    caustic_pixel_counts_.alloc(2);
+  }
+  caustic_mark_last_pass_ = mark_last_pass;
+  return true;
 }
 
-uint *PhotonCausticsGPU::gather_count_pointer(const int pass) const
+uchar *PhotonCausticsGPU::caustic_pixels_pointer(const int pass) const
 {
-  const int i = pass - gather_first_pass_;
-  if (gather_num_passes_ == 0 || i < 0 || i >= gather_num_passes_ ||
-      gather_counts_.device_pointer == 0)
-  {
+  if (pass > caustic_mark_last_pass_ || caustic_pixels_.device_pointer == 0) {
     return nullptr;
   }
-  return (uint *)gather_counts_.device_pointer + i;
+  return (uchar *)caustic_pixels_.device_pointer;
 }
 
-void PhotonCausticsGPU::read_gather_counts(vector<uint> &r_counts)
+bool PhotonCausticsGPU::count_caustic_pixels(device_ptr render_buffer,
+                                             int pass_stride,
+                                             int aux_offset,
+                                             uint64_t &r_marked,
+                                             uint64_t &r_sampling)
 {
-  r_counts.clear();
-  if (gather_num_passes_ == 0) {
-    return;
+  r_marked = 0;
+  r_sampling = 0;
+  if (caustic_pixels_.device_pointer == 0 || caustic_pixel_counts_.size() < 2) {
+    return false;
   }
-  queue_->copy_from_device(gather_counts_);
+  queue_->zero_to_device(caustic_pixel_counts_);
+  device_ptr d_marks = caustic_pixels_.device_pointer;
+  device_ptr d_counts = caustic_pixel_counts_.device_pointer;
+  int n = int(caustic_pixels_.data_size);
+  const DeviceKernelArguments args(
+      &d_marks, &render_buffer, &n, &pass_stride, &aux_offset, &d_counts);
+  queue_->enqueue(DEVICE_KERNEL_PHOTON_CAUSTIC_PIXELS, n, args);
+  queue_->copy_from_device(caustic_pixel_counts_);
   if (!queue_->synchronize()) {
-    return;
+    return false;
   }
-  const uint *counts = gather_counts_.data();
-  r_counts.assign(counts, counts + gather_num_passes_);
+  r_marked = caustic_pixel_counts_.data()[0];
+  r_sampling = caustic_pixel_counts_.data()[1];
+  return true;
 }
 
 void PhotonCausticsGPU::begin_maps()
@@ -1749,7 +1783,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.num_volume_photons = 0;
   map.gpu_volume_photons = nullptr;
   map.volume_traversable = 0;
-  map.gather_count = gather_count_pointer(int(pending_emit_.pass));
+  map.caustic_pixels = caustic_pixels_pointer(int(pending_emit_.pass));
   size_t num_beam = 0;
   if (num_photons > 0) {
     bool order_in_b = false;
@@ -1969,6 +2003,12 @@ void PhotonCausticsGPU::pending_surface_positions(const size_t max_surface,
   /* Chunks of the pass array in path order, through an identity order in keys_b_ (free between the
    * trace and the grid build, as in dump_pass()), until max_surface surface photons are found. */
   const size_t chunk = std::min(num_records, size_t(65536));
+  /* Allocated after the integrator states, so checked (D50 C): without it Radius Mode Auto takes
+   * its fallbacks. */
+  if (!device_has_memory(chunk * sizeof(KernelPhotonGPU))) {
+    LOG_WARNING << "Caustic photons (GPU): no memory to read pass 1's photons for the auto radius";
+    return;
+  }
   device_vector<KernelPhotonGPU> records(device_, "photon_auto_radius", MEM_READ_WRITE);
   records.alloc(chunk);
   /* Allocates it on the device. */

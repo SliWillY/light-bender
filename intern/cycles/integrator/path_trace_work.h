@@ -233,19 +233,21 @@ class PathTraceWork {
     return 0;
   }
 
-  /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): the camera samples
-   * whose gather found light, per pass. On the device counted from pass first_pass on for
-   * num_passes passes and read back once (photon_read_gather_counts()); on the CPU counted per
-   * thread and taken after each pass (photon_take_gather_count()). Not counted when off. */
-  virtual void photon_begin_gather_counts(int /*first_pass*/, int /*num_passes*/) {}
-  virtual void photon_read_gather_counts(vector<uint> &r_counts)
+  /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): one mark per pixel of
+   * the work's render buffer, set by gathers that find photon light. photon_begin_caustic_pixels()
+   * before a work's passes: cleared with `clear` (pass 1), and set by the passes up to
+   * mark_last_pass (on the device by its maps; the CPU marks a pass after
+   * photon_set_caustic_marking(true)). False without the memory for them. After the work,
+   * photon_count_caustic_pixels() counts the marked pixels and those of them still sampling
+   * (adaptive sampling hasn't stopped them): integers, the same on every device. */
+  virtual bool photon_begin_caustic_pixels(bool /*clear*/, int /*mark_last_pass*/)
   {
-    r_counts.clear();
+    return false;
   }
-  virtual void photon_set_gather_counting(bool /*use*/) {}
-  virtual uint photon_take_gather_count()
+  virtual void photon_set_caustic_marking(bool /*mark*/) {}
+  virtual bool photon_count_caustic_pixels(uint64_t & /*r_marked*/, uint64_t & /*r_sampling*/)
   {
-    return 0;
+    return false;
   }
 
   /* Radius Mode Auto (photon_caustics_auto_radius()). The positions of the first surface photons

@@ -81,16 +81,14 @@ class PathTraceWorkCPU : public PathTraceWork {
                     int &r_paths_kept) override;
   void set_photon_map(const KernelPhotonMap *map) override;
   float photon_custom_camera_angle() override;
-  void photon_set_gather_counting(bool use) override;
-  uint photon_take_gather_count() override;
+  bool photon_begin_caustic_pixels(bool clear, int mark_last_pass) override;
+  void photon_set_caustic_marking(bool mark) override;
+  bool photon_count_caustic_pixels(uint64_t &r_marked, uint64_t &r_sampling) override;
 
  protected:
-  /* Each thread's count of gathers with light (ThreadKernelGlobalsCPU::photon_gather_count), a
-   * cache line each. */
-  struct alignas(64) PhotonGatherCount {
-    uint count = 0;
-  };
-  vector<PhotonGatherCount> photon_gather_counts_;
+  /* The caustic pixels' marks (ThreadKernelGlobalsCPU::photon_caustic_pixels), one per pixel of the
+   * render buffer. */
+  vector<uchar> photon_caustic_pixels_;
 
   /* Core path tracing routine. Renders given work time on the given queue. */
   void render_samples_full_pipeline(ThreadKernelGlobalsCPU *kernel_globals,

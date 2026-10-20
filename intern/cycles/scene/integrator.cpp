@@ -597,9 +597,11 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
    * renders as usual. */
   const bool use_gpu = device->info.type == DEVICE_OPTIX && !scene_uses_osl_;
   const bool radius_auto = (photon_caustics_radius_mode == PHOTON_CAUSTICS_RADIUS_AUTO);
+  /* Radius Mode Auto falls back to the Radius setting
+   * (PathTrace::photon_caustics_set_first_radius()), so both modes need it. */
   params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
-               photon_caustics_photons > 0 &&
-               (radius_auto ? photon_caustics_detail > 0.0f : photon_caustics_radius > 0.0f);
+               photon_caustics_photons > 0 && photon_caustics_radius > 0.0f &&
+               (!radius_auto || photon_caustics_detail > 0.0f);
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {
     /* Logged once; scene updates of several sessions can get here at once. */
     static std::atomic<bool> logged{false};

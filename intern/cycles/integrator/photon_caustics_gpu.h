@@ -79,12 +79,19 @@ class PhotonCausticsGPU {
    * Adds the checked passes' statistics to `stats`. */
   int finish_maps(PhotonPassGPUStats &stats);
 
-  /* The photon budget under Noise Threshold: from begin_gather_counts() on, the maps of passes
-   * first_pass to first_pass + num_passes - 1 count the camera samples whose gather found light
-   * (KernelPhotonMap::gather_count), read back by read_gather_counts() (one per pass, in order);
-   * num_passes 0 stops counting. */
-  void begin_gather_counts(int first_pass, int num_passes);
-  void read_gather_counts(vector<uint> &r_counts);
+  /* The photon budget under Noise Threshold: begin_caustic_pixels() makes room for num_pixels
+   * marks, one per pixel of the work's render buffer (false without the memory), clears them with
+   * `clear`, and from then on the maps of passes up to mark_last_pass point at them
+   * (KernelPhotonMap::caustic_pixels); 0 marks none. count_caustic_pixels() counts the marked
+   * pixels and those of them adaptive sampling hasn't stopped: pixel i's data in render_buffer
+   * from i * pass_stride, its adaptive aux pass at aux_offset (-1: none, every pixel samples). One
+   * small kernel and one read-back. */
+  bool begin_caustic_pixels(bool clear, int mark_last_pass, size_t num_pixels);
+  bool count_caustic_pixels(device_ptr render_buffer,
+                            int pass_stride,
+                            int aux_offset,
+                            uint64_t &r_marked,
+                            uint64_t &r_sampling);
   int num_maps() const
   {
     return num_maps_;
@@ -359,11 +366,12 @@ class PhotonCausticsGPU {
   device_vector<uint> call_counters_;
   device_vector<KernelPhotonEmit> group_emits_;
 
-  /* Gathers with light per pass (begin_gather_counts()). */
-  device_vector<uint> gather_counts_;
-  int gather_first_pass_ = 0;
-  int gather_num_passes_ = 0;
-  uint *gather_count_pointer(int pass) const;
+  /* The caustic pixels' marks (begin_caustic_pixels()), the counts' read-back, and the last pass
+   * whose map marks them. */
+  device_only_memory<uchar> caustic_pixels_;
+  device_vector<uint> caustic_pixel_counts_;
+  int caustic_mark_last_pass_ = 0;
+  uchar *caustic_pixels_pointer(int pass) const;
 };
 
 CCL_NAMESPACE_END

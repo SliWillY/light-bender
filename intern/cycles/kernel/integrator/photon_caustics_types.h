@@ -358,10 +358,11 @@ struct KernelPhotonMap {
   uint64_t volume_traversable = 0;
   uint volume_cluster_size = 0;
   uint volume_chunk_clusters = 0;
-  /* On the GPU: the number of camera samples whose gather from this map found light, counted by
-   * photon_gather_write() (the photon budget under Noise Threshold, PathTrace); null: not counted.
-   * The CPU counts per thread instead (ThreadKernelGlobalsCPU::photon_gather_count). */
-  uint *gather_count = nullptr;
+  /* On the GPU: one mark per pixel of the work's render buffer (by render_pixel_index), set by
+   * photon_gather_write() when a gather from this map finds light (the photon budget under Noise
+   * Threshold, PathTrace::photon_pass_paths()); null: not marked, as in every pass after the first
+   * adaptive interval. The CPU's are in its kernel globals (ThreadKernelGlobalsCPU). */
+  uchar *caustic_pixels = nullptr;
 };
 
 /* Declares `name` as surface photon k of the map, as the gather reads it: a reference to the CPU's
