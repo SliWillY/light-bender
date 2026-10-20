@@ -237,7 +237,8 @@ class PathTraceWork {
    * the work's render buffer, set by gathers that find photon light. photon_begin_caustic_pixels()
    * before a work's passes: cleared with `clear` (pass 1), and set by the passes up to
    * mark_last_pass (on the device by its maps; the CPU marks a pass after
-   * photon_set_caustic_marking(true)). False without the memory for them. After the work,
+   * photon_set_caustic_marking(true)); 0 marks none. False without the memory for them, or with
+   * mark_last_pass 0. After the work,
    * photon_count_caustic_pixels() counts the marked pixels and those of them still sampling
    * (adaptive sampling hasn't stopped them): integers, the same on every device. */
   virtual bool photon_begin_caustic_pixels(bool /*clear*/, int /*mark_last_pass*/)

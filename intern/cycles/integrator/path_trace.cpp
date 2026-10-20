@@ -648,8 +648,7 @@ int PathTrace::photon_pass_paths(const int pass)
   const int num_paths = photon_caustics_params_.num_photons;
   if (pass <= 1) {
     photon_budget_marked_ = -1;
-    photon_budget_samples_.clear();
-    photon_budget_num_.clear();
+    photon_budget_active_pixels_.clear();
     photon_budget_paths_.clear();
     photon_budget_paths_before_.clear();
   }
@@ -663,21 +662,22 @@ int PathTrace::photon_pass_paths(const int pass)
   if (interval < int(photon_budget_paths_.size()) && photon_budget_paths_[interval] > 0) {
     return photon_budget_paths_[interval];
   }
-  /* Decided at the interval's first pass, when every pass of the interval before has rendered
-   * and been counted. Without counts (a render that didn't start at pass 1, or no memory for the
-   * marks) every pass traces N. */
+  /* Decided at the interval's first pass, after the adaptive filter that ended the interval
+   * before. Without counts (a render that didn't start at pass 1, no memory for the marks, or no
+   * filter counted) every pass traces N. */
   int paths = num_paths;
   const float floor = photon_budget_floor();
-  double sampling = 0.0;
-  double share = 1.0;
   const int64_t marked = photon_budget_marked_;
-  if (marked >= 0 && int(photon_budget_num_.size()) >= interval &&
-      photon_budget_num_[interval - 1] > 0)
-  {
-    sampling = double(photon_budget_samples_[interval - 1]) /
-               double(photon_budget_num_[interval - 1]);
-    /* No caustic pixel: photons add nothing to the image, so the floor. */
-    share = (marked > 0) ? std::min(sampling / double(marked), 1.0) : 0.0;
+  const int64_t pixels = int64_t(render_state_.effective_big_tile_params.width) *
+                         int64_t(render_state_.effective_big_tile_params.height);
+  const int64_t active = (interval - 1 < int(photon_budget_active_pixels_.size())) ?
+                             photon_budget_active_pixels_[interval - 1] :
+                             -1;
+  double share = 1.0;
+  if (marked >= 0 && active >= 0 && pixels > 0) {
+    /* The pixels still sampling, as the camera's work: no caustic pixel in interval 0 means
+     * photons add nothing to the image, so the floor. */
+    share = (marked > 0) ? std::min(double(active) / double(pixels), 1.0) : 0.0;
     const int floor_paths = max(int(std::round(double(num_paths) * double(floor))), 1);
     paths = std::clamp(int(std::round(double(num_paths) * share)), floor_paths, num_paths);
   }
@@ -690,9 +690,9 @@ int PathTrace::photon_pass_paths(const int pass)
     photon_budget_paths_before_.resize(interval + 1);
   }
   LOG_INFO << "Caustic photons: Noise Threshold interval " << interval << " from pass " << pass
-           << ": " << sampling << " caustic pixels sampling per pass in interval " << interval - 1
-           << " of " << marked << ", share " << share << ", floor " << floor << ": " << paths
-           << " photon paths per pass";
+           << ": " << active << " of " << pixels << " pixels active after the filter of interval "
+           << interval - 1 << " (" << marked << " caustic pixels in interval 0), share " << share
+           << ", floor " << floor << ": " << paths << " photon paths per pass";
   return paths;
 }
 
@@ -701,10 +701,7 @@ int PathTrace::photon_budget_mark_last_pass() const
   return photon_budget_first_filter(photon_budget_adaptive_) + 1;
 }
 
-void PathTrace::photon_budget_count(const int first_pass,
-                                    const int num_passes,
-                                    const uint64_t marked,
-                                    const uint64_t sampling)
+void PathTrace::photon_budget_count(const int first_pass, const int num_passes, const uint64_t marked)
 {
   if (num_passes <= 0) {
     return;
@@ -720,26 +717,34 @@ void PathTrace::photon_budget_count(const int first_pass,
                 << " to " << last_interval << ": not counted for the photon budget";
     return;
   }
-  if (interval == 0) {
-    /* The marks of interval 0 so far; final after its last work. Only from pass 1 on with every
-     * work counted (else -1: a render resumed after pass 1, or a work without the marks' memory),
-     * so the marks cover all of interval 0. */
-    if (first_pass == 1 || photon_budget_marked_ >= 0) {
-      photon_budget_marked_ = int64_t(marked);
-    }
+  if (interval != 0) {
+    return;
   }
-  else {
-    if (int(photon_budget_num_.size()) <= interval) {
-      photon_budget_samples_.resize(interval + 1, 0);
-      photon_budget_num_.resize(interval + 1, 0);
-    }
-    /* Each caustic pixel still sampling took one sample in each pass of the work. */
-    photon_budget_samples_[interval] += int64_t(sampling) * int64_t(num_passes);
-    photon_budget_num_[interval] += num_passes;
+  /* The marks of interval 0 so far; final after its last work. Only from pass 1 on with every work
+   * counted (else -1: a render resumed after pass 1, or a work without the marks' memory), so the
+   * marks cover all of interval 0. */
+  if (first_pass == 1 || photon_budget_marked_ >= 0) {
+    photon_budget_marked_ = int64_t(marked);
   }
   LOG_TRACE << "Caustic photons: passes " << first_pass << " to " << first_pass + num_passes - 1
-            << " (Noise Threshold interval " << interval << "): " << marked
-            << " caustic pixels, " << sampling << " of them sampling";
+            << " (Noise Threshold interval 0): " << marked << " caustic pixels";
+}
+
+void PathTrace::photon_budget_filtered(const uint num_active_pixels)
+{
+  if (!photon_budget_active() || photon_budget_last_pass_ <= 0) {
+    return;
+  }
+  /* The filter at the end of the last work: its last pass is the interval's filter sample. */
+  const int interval = photon_budget_interval(photon_budget_adaptive_,
+                                              photon_budget_last_pass_ - 1);
+  if (int(photon_budget_active_pixels_.size()) <= interval) {
+    photon_budget_active_pixels_.resize(interval + 1, -1);
+  }
+  photon_budget_active_pixels_[interval] = int64_t(num_active_pixels);
+  LOG_TRACE << "Caustic photons: " << num_active_pixels << " pixels active after the filter of "
+            << "Noise Threshold interval " << interval << " (pass " << photon_budget_last_pass_
+            << ")";
 }
 
 int64_t PathTrace::photon_cumulative_paths(const int pass) const
@@ -823,14 +828,18 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* On the GPU the photon map is built on the device (PhotonCausticsGPU). */
   const bool map_on_device = path_trace_work->photon_map_on_device();
   PhotonPassGPUStats device_totals;
-  /* The photon budget under Noise Threshold: the passes of interval 0 mark the caustic pixels, and
-   * after each work the caustic pixels still sampling are counted (photon_pass_paths()). */
+  /* The photon budget under Noise Threshold: the passes of interval 0 mark the caustic pixels, which
+   * are counted after each of its works (photon_pass_paths()); later works need neither. */
   const int first_pass = start_sample - sample_offset + 1;
   const int mark_last_pass = photon_budget_mark_last_pass();
+  photon_budget_last_pass_ = 0;
   bool count_pixels = false;
-  if (photon_budget_active()) {
-    count_pixels = path_trace_work->photon_begin_caustic_pixels(
-        first_pass == 1, (first_pass <= mark_last_pass) ? mark_last_pass : 0);
+  if (!photon_budget_active() || first_pass > mark_last_pass) {
+    /* No marks in this work (also not stale ones of an earlier buffer on the device). */
+    path_trace_work->photon_begin_caustic_pixels(false, 0);
+  }
+  else {
+    count_pixels = path_trace_work->photon_begin_caustic_pixels(first_pass == 1, mark_last_pass);
     if (!count_pixels) {
       if (!photon_budget_no_memory_logged_) {
         LOG_WARNING << "Caustic photons: the photon budget has no marks of caustic pixels (no "
@@ -1084,9 +1093,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     uint64_t marked = 0;
     uint64_t sampling = 0;
     if (num_rendered > 0 && path_trace_work->photon_count_caustic_pixels(marked, sampling)) {
-      photon_budget_count(first_pass, num_rendered, marked, sampling);
+      photon_budget_count(first_pass, num_rendered, marked);
     }
   }
+  /* For the adaptive filter after this work (photon_budget_filtered()). */
+  photon_budget_last_pass_ = (num_rendered > 0) ? first_pass + num_rendered - 1 : 0;
   if (num_rendered > 0) {
     const int last_pass = first_pass + num_rendered - 1;
     work_paths = photon_cumulative_paths(last_pass) -
@@ -1148,6 +1159,7 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
   }
 
   bool did_reschedule_on_idle = false;
+  uint photon_num_active_pixels = 0;
 
   while (true) {
     LOG_DEBUG << "Will filter adaptive stopping buffer, threshold "
@@ -1170,6 +1182,7 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
 
     render_scheduler_.report_adaptive_filter_time(
         render_work, time_dt() - start_time, is_cancel_requested());
+    photon_num_active_pixels = num_active_pixels;
 
     if (num_active_pixels == 0) {
       LOG_DEBUG << "All pixels converged.";
@@ -1197,6 +1210,10 @@ void PathTrace::adaptive_sample(RenderWork &render_work)
     else {
       break;
     }
+  }
+  if (photon_caustics_active()) {
+    /* The photon budget under Noise Threshold: the pixels active for the next interval. */
+    photon_budget_filtered(photon_num_active_pixels);
   }
 }
 

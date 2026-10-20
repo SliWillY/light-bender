@@ -563,8 +563,12 @@ void PathTraceWorkCPU::set_photon_map(const KernelPhotonMap *map)
   }
 }
 
-bool PathTraceWorkCPU::photon_begin_caustic_pixels(const bool clear, const int /*mark_last_pass*/)
+bool PathTraceWorkCPU::photon_begin_caustic_pixels(const bool clear, const int mark_last_pass)
 {
+  if (mark_last_pass <= 0) {
+    /* No pass of the work marks (photon_set_caustic_marking() is off for each). */
+    return false;
+  }
   /* One mark per pixel of the buffer (render_pixel_index, path_state_init()). The CPU marks the
    * passes PathTrace says to (photon_set_caustic_marking()). */
   const size_t num_pixels = size_t(effective_buffer_params_.width) *

@@ -1198,8 +1198,10 @@ bool PhotonCausticsGPU::begin_caustic_pixels(const bool clear,
                                              const int mark_last_pass,
                                              const size_t num_pixels)
 {
+  /* Until set again below no map marks: also for a work that marks none (mark_last_pass 0), so
+   * that marks sized for an earlier buffer are never written. */
   caustic_mark_last_pass_ = 0;
-  if (num_pixels == 0) {
+  if (num_pixels == 0 || mark_last_pass <= 0) {
     return false;
   }
   if (caustic_pixels_.data_size != num_pixels) {
