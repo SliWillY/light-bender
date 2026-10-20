@@ -250,6 +250,40 @@ class PathTrace {
   void photon_caustics_set_first_radius(const vector<float3> &positions);
   float photon_caustics_pass_radius(int pass) const;
 
+  /* The photon map cache (M3 design §3, PhotonCausticsParams::cache_generation): the maps of the
+   * first passes of a scene state are kept (on the GPU by PhotonCausticsGPU, on the CPU here), and
+   * a render that starts again while only the camera changed (viewport navigation, the resolution
+   * divider's steps), a Persistent Data re-render or the next tile reuses them. A pass is kept when
+   * traced at the final resolution divider with Photons paths; while the divider is above it (the
+   * scene being edited) a pass that isn't kept traces Photons / divider^2 paths and isn't kept.
+   * photon_cache_begin() drops what another generation kept. photon_cache_first_radius(): for a
+   * kept pass 1 with Radius Mode Auto, the first radius from its kept positions (false if they
+   * aren't kept: trace it). */
+  void photon_cache_begin(uint64_t generation);
+  bool photon_cache_first_radius(int pass, const KernelPhotonEmit &emit);
+  struct PhotonCPUCachedMap {
+    uint pass = 0;
+    uint seed = 0;
+    int num_paths = 0;
+    float volume_store_probability = 1.0f;
+    /* The radius the grids were built for, the light's scale (a pass that kept its first paths'
+     * photons), and the volume photons the pass stored (for the volume budget). */
+    float radius = 0.0f;
+    float intensity_scale = 1.0f;
+    size_t num_volume = 0;
+    PhotonCausticsHostMap map;
+  };
+  bool photon_cpu_cache_wants(int pass) const;
+  const PhotonCPUCachedMap *photon_cpu_cache_find(const KernelPhotonEmit &emit,
+                                                  int num_paths) const;
+  /* Keep the map built last (photon_caustics_pass_), if the host memory allows. */
+  void photon_cpu_cache_store(const KernelPhotonEmit &emit,
+                              int num_paths,
+                              float radius,
+                              float intensity_scale);
+  /* Free the host memory of the CPU's photon maps (photons turned off). */
+  void photon_caustics_free_host_memory();
+
   /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
    * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace
    * photon_pass_paths() paths: Photons N in intervals 0 and 1, and in interval j
@@ -362,6 +396,19 @@ class PathTrace {
   bool photon_caustics_dropped_logged_ = false;
   /* The current render's first radius (photon_caustics_set_first_radius()); zero until set. */
   float photon_caustics_first_radius_ = 0.0f;
+  /* The map cache (photon_cache_begin()): its generation; pass 1's surface photons' positions for
+   * the auto radius, of the pass-1 emission with seed photon_cache_positions_seed_; on the CPU the
+   * kept maps, how many fit (0: not sized in this generation, -1: none), and the kept map handed
+   * to the kernels, with the sample's radius. The volume photons the last pass stored on the CPU,
+   * for the next pass's volume budget. */
+  uint64_t photon_cache_generation_ = ~uint64_t(0);
+  vector<float3> photon_cache_positions_;
+  uint photon_cache_positions_seed_ = 0;
+  bool photon_cache_positions_valid_ = false;
+  vector<unique_ptr<PhotonCPUCachedMap>> photon_cpu_cache_;
+  int photon_cpu_cache_max_ = 0;
+  KernelPhotonMap photon_cpu_cache_map_;
+  size_t photon_last_volume_ = 0;
   /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;
    * the caustic pixels counted in interval 0 (-1: none counted yet); per interval the pixels active
    * after the filter that ended it (-1: no filter counted); the last pass of the last photon work;

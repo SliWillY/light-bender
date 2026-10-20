@@ -197,14 +197,34 @@ class PathTraceWork {
   virtual void photon_reserve(const int /*num_paths*/) {}
   /* Trace pass `emit` of `num_paths` photon paths, to be built with the gather parameters of
    * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
-   * Returns false on a device error. */
+   * With `cache`, its map goes to the device's map cache if that has room. Returns false on a
+   * device error. */
   virtual bool photon_pass_device(const KernelPhotonEmit & /*emit*/,
                                   bool /*emitters_changed*/,
                                   int /*num_paths*/,
                                   const KernelPhotonMap & /*map*/,
-                                  PhotonPassGPUStats & /*stats*/)
+                                  PhotonPassGPUStats & /*stats*/,
+                                  bool /*cache*/)
   {
     return false;
+  }
+  /* The device's map cache (PhotonCausticsGPU::cache_begin() and what follows it): the maps of the
+   * first passes of one scene state, kept across render calls and renders. */
+  virtual void photon_cache_begin(uint64_t /*generation*/) {}
+  virtual bool photon_cache_wants(int /*pass*/) const
+  {
+    return false;
+  }
+  virtual bool photon_cache_has(const KernelPhotonEmit & /*emit*/, int /*num_paths*/) const
+  {
+    return false;
+  }
+  virtual int photon_add_cached_map(const KernelPhotonEmit & /*emit*/,
+                                    int /*num_paths*/,
+                                    float /*radius*/,
+                                    PhotonPassGPUStats & /*stats*/)
+  {
+    return -1;
   }
   /* Drop the maps of the last render call. */
   virtual void photon_begin_device_maps() {}

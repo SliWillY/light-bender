@@ -317,6 +317,9 @@ RenderWork Session::run_update_for_next_iteration()
   /* Perform delayed reset if requested. */
   const bool reset_buffers = delayed_reset_buffer_params();
 
+  /* Whether the camera changed, before the scene update clears it (the photon map cache). */
+  const bool camera_modified = scene->camera->is_modified();
+
   /* Update scene */
   const bool reset_scene = update_scene(delayed_reset_.do_reset);
 
@@ -365,7 +368,26 @@ RenderWork Session::run_update_for_next_iteration()
       else {
         photon_caustics_params.scene = previous_params.scene;
       }
+      /* The maps kept by the map cache stay valid while only the camera changes: a new generation
+       * whenever a pass's photons, or what they are kept with, can differ. With motion blur the
+       * photons' times come from the camera's shutter (D42). */
+      const uint seed = uint(scene->integrator->get_seed());
+      const bool photons_changed =
+          reset_scene || !previous_params.use ||
+          photon_caustics_params.num_photons != previous_params.num_photons ||
+          photon_caustics_params.use_volume != previous_params.use_volume ||
+          photon_caustics_params.casters_selected != previous_params.casters_selected ||
+          photon_caustics_params.intensity != previous_params.intensity ||
+          photon_caustics_params.radius_auto != previous_params.radius_auto ||
+          photon_caustics_params.detail != previous_params.detail ||
+          photon_caustics_params.radius != previous_params.radius || seed != photon_cache_seed_ ||
+          (camera_modified && scene->need_motion() == Scene::MOTION_BLUR);
+      if (photons_changed) {
+        photon_cache_generation_++;
+        photon_cache_seed_ = seed;
+      }
     }
+    photon_caustics_params.cache_generation = photon_cache_generation_;
     path_trace_->set_photon_caustics_params(photon_caustics_params);
   }
 

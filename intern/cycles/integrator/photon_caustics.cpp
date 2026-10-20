@@ -993,6 +993,63 @@ void PhotonCausticsPass::set_map_radius(KernelPhotonMap &map, const float radius
   map.radius = radius;
 }
 
+void PhotonCausticsPass::set_map_gather_radius(KernelPhotonMap &map, const float radius)
+{
+  map.radius_sq = radius * radius;
+  map.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
+  map.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
+  map.radius = radius;
+}
+
+int photon_caustics_cache_max_passes()
+{
+  static const int max_passes = []() {
+    const char *value = getenv("CYCLES_PHOTON_CACHE");
+    return value ? std::clamp(atoi(value), 0, 64) : PHOTON_CACHE_MAX_PASSES;
+  }();
+  return max_passes;
+}
+
+size_t PhotonCausticsHostMap::memory_size() const
+{
+  return (photons.capacity() + volume_photons.capacity()) * sizeof(KernelPhoton) +
+         (cell_start.capacity() + volume_cell_start.capacity()) * sizeof(uint);
+}
+
+void PhotonCausticsPass::copy_map(PhotonCausticsHostMap &r_map) const
+{
+  r_map.photons = photons_;
+  r_map.cell_start = cell_start_;
+  r_map.map = kernel_map_;
+  r_map.map.photons = r_map.photons.data();
+  r_map.map.cell_start = r_map.cell_start.data();
+  if (kernel_map_.volume_photons != nullptr) {
+    r_map.volume_photons = volume_photons_;
+    r_map.volume_cell_start = volume_cell_start_;
+    r_map.map.volume_photons = r_map.volume_photons.data();
+    r_map.map.volume_cell_start = r_map.volume_cell_start.data();
+  }
+  else {
+    r_map.volume_photons.clear();
+    r_map.volume_cell_start.clear();
+  }
+}
+
+void PhotonCausticsPass::free_memory()
+{
+  photons_ = vector<KernelPhoton>();
+  cell_start_ = vector<uint>();
+  volume_input_ = vector<KernelPhoton>();
+  volume_photons_ = vector<KernelPhoton>();
+  volume_cell_start_ = vector<uint>();
+  kernel_map_.photons = nullptr;
+  kernel_map_.cell_start = nullptr;
+  kernel_map_.num_photons = 0;
+  kernel_map_.volume_photons = nullptr;
+  kernel_map_.volume_cell_start = nullptr;
+  kernel_map_.num_volume_photons = 0;
+}
+
 size_t PhotonCausticsPass::memory_size() const
 {
   return (photons_.capacity() + volume_input_.capacity() + volume_photons_.capacity()) *

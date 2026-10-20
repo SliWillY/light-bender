@@ -62,7 +62,15 @@ class PathTraceWorkGPU : public PathTraceWork {
                           bool emitters_changed,
                           int num_paths,
                           const KernelPhotonMap &map,
-                          PhotonPassGPUStats &stats) override;
+                          PhotonPassGPUStats &stats,
+                          bool cache) override;
+  void photon_cache_begin(uint64_t generation) override;
+  bool photon_cache_wants(int pass) const override;
+  bool photon_cache_has(const KernelPhotonEmit &emit, int num_paths) const override;
+  int photon_add_cached_map(const KernelPhotonEmit &emit,
+                            int num_paths,
+                            float radius,
+                            PhotonPassGPUStats &stats) override;
   void photon_begin_device_maps() override;
   bool photon_build_device_map(PhotonPassGPUStats &stats) override;
   int photon_max_device_maps() const override;

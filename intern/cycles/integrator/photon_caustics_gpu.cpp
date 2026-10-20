@@ -119,7 +119,11 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device, DeviceQueue *queue)
       call_counters_(device, "photon_call_counters", MEM_READ_WRITE),
       group_emits_(device, "photon_group_emits", MEM_READ_ONLY),
       caustic_pixels_(device, "photon_caustic_pixels", false),
-      caustic_pixel_counts_(device, "photon_caustic_pixel_counts", MEM_READ_WRITE)
+      caustic_pixel_counts_(device, "photon_caustic_pixel_counts", MEM_READ_WRITE),
+      cache_photons_(device, "photon_cache_photons"),
+      cache_cells_(device, "photon_cache_cells"),
+      cache_volume_photons_(device, "photon_cache_volume_photons"),
+      cache_accel_(device, "photon_cache_accel")
 {
   counters_.alloc(PHOTON_GPU_COUNTER_NUM);
   /* A counter block per map, then per group of passes traced in one batch (flush_group()). */
@@ -503,7 +507,11 @@ size_t PhotonCausticsGPU::memory_size()
                            &histogram_,
                            &path_counts_,
                            &path_offsets_,
-                           &caustic_pixels_};
+                           &caustic_pixels_,
+                           &cache_photons_,
+                           &cache_cells_,
+                           &cache_volume_photons_,
+                           &cache_accel_};
   for (device_memory *mem : mems) {
     size += mem->memory_size();
   }
@@ -738,11 +746,13 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
                                    const int max_batch_paths,
                                    const KernelPhotonMap &map,
                                    PhotonPassGPUStats &stats,
+                                   const bool cache,
                                    const size_t max_stored)
 {
   stats = PhotonPassGPUStats();
   stats.paths_kept = num_paths;
   has_pending_ = true;
+  pending_cache_ = cache;
   pending_photons_ = 0;
   pending_volume_ = 0;
   pending_counted_ = false;
@@ -817,7 +827,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     trace_pointers_set_ = true;
   }
 
-  if (max_stored == 0 && trace_pass_fast(num_paths, max_batch_paths, stats)) {
+  if (max_stored == 0 && !cache && trace_pass_fast(num_paths, max_batch_paths, stats)) {
     return !device_->have_error();
   }
   /* A synchronous pass: the deferred passes go first (their grids then don't wait for it). */
@@ -1269,6 +1279,249 @@ void PhotonCausticsGPU::begin_maps()
   map_volume_accel_used_ = 0;
 }
 
+void PhotonCausticsGPU::cache_clear()
+{
+  cache_.clear();
+  cache_max_ = 0;
+  cache_photons_used_ = 0;
+  cache_cells_used_ = 0;
+  cache_volume_used_ = 0;
+  cache_accel_used_ = 0;
+}
+
+void PhotonCausticsGPU::cache_begin(const uint64_t generation)
+{
+  if (generation != cache_generation_) {
+    if (!cache_.empty()) {
+      LOG_DEBUG << "Caustic photons (GPU): the scene changed, " << cache_.size()
+                << " maps dropped from the map cache";
+    }
+    cache_clear();
+    cache_generation_ = generation;
+  }
+}
+
+bool PhotonCausticsGPU::cache_wants(const int pass) const
+{
+  const int limit = (cache_max_ > 0) ? cache_max_ : photon_caustics_cache_max_passes();
+  return cache_max_ >= 0 && pass >= 1 && pass <= limit && int(cache_.size()) < limit;
+}
+
+const PhotonCausticsGPU::CachedMap *PhotonCausticsGPU::find_cached(const KernelPhotonEmit &emit,
+                                                                   const int num_paths) const
+{
+  for (const CachedMap &entry : cache_) {
+    if (entry.pass == emit.pass && entry.seed == emit.seed && entry.num_paths == num_paths &&
+        entry.volume_store_probability == emit.volume_store_probability)
+    {
+      return &entry;
+    }
+  }
+  return nullptr;
+}
+
+bool PhotonCausticsGPU::cache_has(const KernelPhotonEmit &emit, const int num_paths) const
+{
+  return find_cached(emit, num_paths) != nullptr;
+}
+
+bool PhotonCausticsGPU::cache_reserve(const size_t num_surface,
+                                      const size_t num_volume,
+                                      const int chunk)
+{
+  if (cache_max_ != 0) {
+    return cache_max_ > 0;
+  }
+  const int limit = photon_caustics_cache_max_passes();
+  if (limit <= 0) {
+    cache_max_ = -1;
+    return false;
+  }
+  /* Room per map for passes that store a quarter more than this one. */
+  const size_t per_photons = num_surface + num_surface / 4 + 1024;
+  const size_t per_cells = photon_grid_table_size(per_photons) + 1;
+  const size_t per_volume = (num_volume > 0) ? num_volume + num_volume / 4 + 1024 : 0;
+  const size_t per_accel = (num_volume > 0) ? volume_accel_bytes(per_volume, chunk) : 0;
+  const size_t map_bytes = per_photons * sizeof(KernelPhotonGPU) + per_cells * sizeof(uint) +
+                           per_volume * sizeof(KernelPhotonGPU) + per_accel;
+  const auto growth = [&](const size_t n) {
+    const auto grow = [](const size_t want, const size_t have, const size_t bytes) {
+      return (want > have) ? (want - have) * bytes : size_t(0);
+    };
+    return grow(n * per_photons, cache_photons_.data_size, sizeof(KernelPhotonGPU)) +
+           grow(n * per_cells, cache_cells_.data_size, sizeof(uint)) +
+           grow(n * per_volume, cache_volume_photons_.data_size, sizeof(KernelPhotonGPU)) +
+           grow(n * per_accel, cache_accel_.data_size, 1);
+  };
+  /* As many maps as the map memory's share holds, at least PHOTON_CACHE_MIN_PASSES; fewer where
+   * the device lacks the memory for them and one more map beside them (D52: the cache takes
+   * memory only where the passes after it keep theirs). */
+  int num = int(std::min(std::max(map_budget_ / std::max(map_bytes, size_t(1)),
+                                  size_t(PHOTON_CACHE_MIN_PASSES)),
+                         size_t(limit)));
+  while (num > 0 && growth(num) != 0 && !device_has_memory(growth(num) + map_bytes)) {
+    num--;
+  }
+  if (num == 0) {
+    LOG_INFO << "Caustic photons (GPU): no memory for the map cache (maps of "
+             << string_human_readable_size(map_bytes) << ")";
+    cache_max_ = -1;
+    return false;
+  }
+  const auto alloc = [&](auto &mem, const size_t want) {
+    if (want > mem.data_size) {
+      mem.alloc_to_device(want, false);
+    }
+  };
+  alloc(cache_photons_, num * per_photons);
+  alloc(cache_cells_, num * per_cells);
+  alloc(cache_volume_photons_, num * per_volume);
+  alloc(cache_accel_, num * per_accel);
+  if (device_->have_error()) {
+    cache_max_ = -1;
+    return false;
+  }
+  cache_max_ = num;
+  LOG_INFO << "Caustic photons (GPU): map cache for the first " << num << " passes, "
+           << string_human_readable_size(cache_photons_.memory_size() + cache_cells_.memory_size() +
+                                         cache_volume_photons_.memory_size() +
+                                         cache_accel_.memory_size());
+  return true;
+}
+
+bool PhotonCausticsGPU::cache_fits(const size_t num_surface, const size_t num_volume, const int chunk)
+{
+  const size_t num_cells = (num_surface > 0) ? photon_grid_table_size(num_surface) + 1 : 0;
+  return int(cache_.size()) < cache_max_ &&
+         cache_photons_used_ + num_surface <= cache_photons_.data_size &&
+         cache_cells_used_ + num_cells <= cache_cells_.data_size &&
+         cache_volume_used_ + num_volume <= cache_volume_photons_.data_size &&
+         (num_volume == 0 ||
+          (chunk > 0 &&
+           cache_accel_used_ + volume_accel_bytes(num_volume, chunk) <= cache_accel_.data_size));
+}
+
+int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
+                                      const int num_paths,
+                                      const float radius,
+                                      PhotonPassGPUStats &stats)
+{
+  stats = PhotonPassGPUStats();
+  const CachedMap *entry = find_cached(emit, num_paths);
+  if (entry == nullptr) {
+    return -1;
+  }
+  if (num_maps_ >= max_maps()) {
+    return 0;
+  }
+  /* After the deferred passes so far: a group's maps are consecutive (flush_group()). */
+  flush_group();
+  KernelPhotonMap map = entry->map;
+  /* The grid serves gathers up to the radius it was built for (cells of twice that), the beam's
+   * acceleration structure those up to the radius its boxes are grown by. */
+  const bool grid_serves = entry->num_surface == 0 || radius <= entry->radius;
+  const bool beam_serves = entry->num_volume == 0 || radius <= entry->radius;
+  if (!grid_serves || !beam_serves) {
+    const double start = time_dt();
+    const size_t num_surface = entry->num_surface;
+    const size_t num_volume = entry->num_volume;
+    const size_t table_size = (num_surface > 0) ? photon_grid_table_size(num_surface) : 0;
+    int chunk = 0;
+    if (!beam_serves) {
+      if (!alloc_volume_accel_scratch(num_volume, chunk)) {
+        return -1;
+      }
+      const size_t accel = volume_accel_bytes(num_volume, chunk);
+      if (map_volume_accel_used_ + accel > map_volume_accel_.data_size) {
+        if (num_maps_ > 0) {
+          return 0;
+        }
+        if (!device_has_memory(map_volume_accel_used_ + accel - map_volume_accel_.data_size)) {
+          return -1;
+        }
+        map_volume_accel_.alloc_to_device(map_volume_accel_used_ + accel, false);
+        if (device_->have_error()) {
+          return -1;
+        }
+      }
+    }
+    if (!grid_serves) {
+      if (num_surface > capacity_) {
+        return -1;
+      }
+      if (map_photons_used_ + num_surface > map_photons_.data_size ||
+          map_cells_used_ + table_size + 1 > map_cells_.data_size)
+      {
+        if (num_maps_ > 0) {
+          return 0;
+        }
+        if (!alloc_map_memory_for(num_surface, false) ||
+            map_photons_used_ + num_surface > map_photons_.data_size ||
+            map_cells_used_ + table_size + 1 > map_cells_.data_size)
+        {
+          return -1;
+        }
+      }
+      /* The kept records are sorted by their slots of the old grid: sorted again by the new
+       * grid's (stably), the same photons in another order within a slot than a pass traced now
+       * (the same gather up to float order). */
+      const device_ptr d_photons_out = map_photons_.device_pointer +
+                                       map_photons_used_ * sizeof(KernelPhotonGPU);
+      const device_ptr d_cells_out = map_cells_.device_pointer + map_cells_used_ * sizeof(uint);
+      PhotonCausticsPass::set_map_radius(map, radius);
+      bool order_in_b = false;
+      build_grid(device_ptr(entry->map.gpu_photons),
+                 num_surface,
+                 num_surface,
+                 table_size,
+                 map.cell_size_inv,
+                 d_photons_out,
+                 d_cells_out,
+                 order_in_b);
+      map.gpu_photons = (const KernelPhotonGPU *)d_photons_out;
+      map.cell_start = (const uint *)d_cells_out;
+      map.table_mask = uint(table_size - 1);
+      map_photons_used_ += num_surface;
+      map_cells_used_ += table_size + 1;
+    }
+    if (!beam_serves) {
+      /* The boxes' padding reads the volume photons' bounds (photon_volume_aabbs). */
+      float *bounds = volume_bounds_.data();
+      bounds[0] = entry->map.volume_bounds_min.x;
+      bounds[1] = entry->map.volume_bounds_min.y;
+      bounds[2] = entry->map.volume_bounds_min.z;
+      bounds[3] = entry->map.volume_bounds_max.x;
+      bounds[4] = entry->map.volume_bounds_max.y;
+      bounds[5] = entry->map.volume_bounds_max.z;
+      queue_->copy_to_device(volume_bounds_);
+      map.radius = radius;
+      if (!build_volume_accel(device_ptr(entry->map.gpu_volume_photons),
+                              num_volume,
+                              chunk,
+                              map_volume_accel_,
+                              map_volume_accel_used_,
+                              map,
+                              stats))
+      {
+        return -1;
+      }
+    }
+    stats.build_time = time_dt() - start;
+    LOG_TRACE << "Caustic photons (GPU): pass " << emit.pass << " from the map cache, its "
+              << (grid_serves ? "" : "grid ") << (beam_serves ? "" : "beam ")
+              << "built again for radius " << radius << " (kept for " << entry->radius << ") in "
+              << stats.build_time << " s";
+  }
+  PhotonCausticsPass::set_map_gather_radius(map, radius);
+  map.caustic_pixels = caustic_pixels_pointer(int(emit.pass));
+  maps_.data()[num_maps_] = map;
+  num_maps_++;
+  stats.num_paths = 0;
+  stats.num_stored = entry->num_surface + entry->num_volume;
+  stats.num_volume = entry->num_volume_stored;
+  return device_->have_error() ? -1 : 1;
+}
+
 /* The beam estimate's acceleration structure (Volume Caustics, photon_beam_* in
  * kernel/integrator/photon_caustics.h): records per cluster, a custom primitive, and clusters per
  * GAS, by default and with CYCLES_PHOTON_BEAM_CLUSTER and CYCLES_PHOTON_BEAM_CHUNK (debug settings,
@@ -1392,8 +1645,11 @@ bool PhotonCausticsGPU::alloc_volume_accel_scratch(const size_t num_volume,
   }
 }
 
-bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
+bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
+                                           const size_t num_volume,
                                            const int chunk,
+                                           device_only_memory<uchar> &out,
+                                           size_t &out_used,
                                            KernelPhotonMap &map,
                                            PhotonPassGPUStats &stats)
 {
@@ -1403,7 +1659,7 @@ bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
   if (chunk <= 0 || !volume_accel_sizes(num_volume, chunk, output, temp) ||
       temp > volume_accel_temp_.data_size ||
       size_t(chunk) * 6 > volume_aabbs_.data_size ||
-      map_volume_accel_used_ + output > map_volume_accel_.data_size)
+      out_used + output > out.data_size)
   {
     return false;
   }
@@ -1421,11 +1677,10 @@ bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
   }
   const size_t chunks = divide_up(clusters, size_t(chunk));
   KernelPhotonAccelInstance *instances = volume_instances_.alloc(chunks);
-  device_ptr d_records = map_volume_photons_.device_pointer +
-                         map_volume_used_ * sizeof(KernelPhotonGPU);
+  device_ptr d_records = records;
   device_ptr d_aabbs = volume_aabbs_.device_pointer;
   device_ptr d_bounds = volume_bounds_.device_pointer;
-  device_ptr d_out = map_volume_accel_.device_pointer + map_volume_accel_used_;
+  device_ptr d_out = out.device_pointer + out_used;
   int n = int(num_volume);
   int k = int(cluster_size);
   float radius = map.radius;
@@ -1486,9 +1741,9 @@ bool PhotonCausticsGPU::build_volume_accel(const size_t num_volume,
   map.volume_traversable = ias;
   map.volume_cluster_size = uint(cluster_size);
   map.volume_chunk_clusters = uint(chunk);
-  const size_t used = size_t(d_out - map_volume_accel_.device_pointer);
-  stats.accel_bytes += used - map_volume_accel_used_;
-  map_volume_accel_used_ = used;
+  const size_t used = size_t(d_out - out.device_pointer);
+  stats.accel_bytes += used - out_used;
+  out_used = used;
   /* Also before the next build reallocates the instances: the instance AS's build reads them. */
   queue_->synchronize();
   stats.accel_time += time_dt() - start;
@@ -1653,7 +1908,32 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
    * default, or smaller where the device lacks the memory for its build, whose scratch this claims
    * (alloc_volume_accel_scratch()); smaller chunks make more GASes, so more output memory. */
   int chunk = 0;
-  for (int attempt = 0;; attempt++) {
+  /* A pass to keep goes into the cache's memory if that has room (sized by the generation's first
+   * such pass); otherwise it is built as any other pass, into the call's map memory. */
+  bool to_cache = false;
+  if (pending_cache_) {
+    if (!pending_counted_) {
+      pending_volume_ = use_volume_ ? count_volume(pending_photons_) : 0;
+      pending_counted_ = true;
+      if (device_->have_error()) {
+        return false;
+      }
+    }
+    const size_t num_volume = pending_volume_;
+    const size_t num_surface = pending_photons_ - num_volume;
+    if (num_volume > 0 && !alloc_volume_accel_scratch(num_volume, chunk)) {
+      chunk = 0;
+    }
+    if (device_->have_error()) {
+      return false;
+    }
+    to_cache = (num_volume == 0 || chunk > 0) && cache_reserve(num_surface, num_volume, chunk) &&
+               cache_fits(num_surface, num_volume, chunk);
+    if (device_->have_error()) {
+      return false;
+    }
+  }
+  for (int attempt = 0; !to_cache; attempt++) {
     if (!pending_counted_) {
       /* Without Volume Caustics a pass has no volume photons. */
       pending_volume_ = use_volume_ ? count_volume(pending_photons_) : 0;
@@ -1749,6 +2029,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
                     pending_max_batch_paths_,
                     pending_map_params_,
                     stats,
+                    pending_cache_,
                     fitting))
     {
       return false;
@@ -1759,7 +2040,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   const size_t num_surface = num_photons - num_volume;
   const size_t table_size = (num_surface > 0) ? photon_grid_table_size(num_surface) : 0;
   const size_t num_cells = (num_surface > 0) ? table_size + 1 : 0;
-  if (num_maps_ == 0 && max_maps() > 1 && !logged_one_map_ && num_photons > 0 &&
+  if (!to_cache && num_maps_ == 0 && max_maps() > 1 && !logged_one_map_ && num_photons > 0 &&
       (map_photons_.data_size < 2 * num_surface || map_cells_.data_size < 2 * num_cells ||
        map_volume_photons_.data_size < 2 * num_volume))
   {
@@ -1770,6 +2051,18 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   }
 
   const double build_start = time_dt();
+  /* Into the call's map memory, or the cache's. */
+  const device_ptr d_photons_out = to_cache ? cache_photons_.device_pointer +
+                                                  cache_photons_used_ * sizeof(KernelPhotonGPU) :
+                                              map_photons_.device_pointer +
+                                                  map_photons_used_ * sizeof(KernelPhotonGPU);
+  const device_ptr d_cells_out = to_cache ?
+                                     cache_cells_.device_pointer + cache_cells_used_ * sizeof(uint) :
+                                     map_cells_.device_pointer + map_cells_used_ * sizeof(uint);
+  const device_ptr d_volume_out = to_cache ? cache_volume_photons_.device_pointer +
+                                                 cache_volume_used_ * sizeof(KernelPhotonGPU) :
+                                             map_volume_photons_.device_pointer +
+                                                 map_volume_used_ * sizeof(KernelPhotonGPU);
   KernelPhotonMap &map = maps_.data()[num_maps_];
   map = pending_map_;
   map.photons = nullptr;
@@ -1782,10 +2075,24 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   size_t num_beam = 0;
   if (num_photons > 0) {
     bool order_in_b = false;
-    const device_ptr d_order = build_grid(num_photons, num_surface, table_size, order_in_b);
+    const device_ptr d_order = build_grid(pass_photons_.device_pointer,
+                                          num_photons,
+                                          num_surface,
+                                          table_size,
+                                          pending_map_.cell_size_inv,
+                                          d_photons_out,
+                                          d_cells_out,
+                                          order_in_b);
     if (num_volume > 0) {
-      build_volume(d_order, order_in_b, num_surface, num_volume, map);
-      if (build_volume_accel(num_volume, chunk, map, stats)) {
+      build_volume(d_order, order_in_b, num_surface, num_volume, d_volume_out, map);
+      if (build_volume_accel(d_volume_out,
+                             num_volume,
+                             chunk,
+                             to_cache ? cache_accel_ : map_volume_accel_,
+                             to_cache ? cache_accel_used_ : map_volume_accel_used_,
+                             map,
+                             stats))
+      {
         num_beam = num_volume;
       }
       else {
@@ -1793,9 +2100,9 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
           return false;
         }
         /* Not expected: the loop above checked the build's scratch and output memory for this
-         * chunk (map_fits()). The map then has no volume photons, and the pass's beam is missing
-         * (logged; not counted as dropped photons, which path_trace.cpp reports as a pass that
-         * keeps its first paths' photons). */
+         * chunk (map_fits(), cache_fits()). The map then has no volume photons, and the pass's beam
+         * is missing (logged; not counted as dropped photons, which path_trace.cpp reports as a
+         * pass that keeps its first paths' photons). */
         if (!logged_no_accel_) {
           LOG_WARNING << "Caustic photons (GPU): the acceleration structure over the " << num_volume
                       << " volume photons of pass " << pending_emit_.pass
@@ -1806,21 +2113,37 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
       }
     }
   }
-  map.gpu_photons = (num_surface > 0) ?
-                        (const KernelPhotonGPU *)map_photons_.device_pointer + map_photons_used_ :
-                        nullptr;
-  map.cell_start = (num_surface > 0) ? (const uint *)map_cells_.device_pointer + map_cells_used_ :
-                                       nullptr;
+  map.gpu_photons = (num_surface > 0) ? (const KernelPhotonGPU *)d_photons_out : nullptr;
+  map.cell_start = (num_surface > 0) ? (const uint *)d_cells_out : nullptr;
   map.num_photons = uint(num_surface);
   map.table_mask = (num_surface > 0) ? uint(table_size - 1) : 0u;
   map.num_volume_photons = uint(num_beam);
-  map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)
-                                                    map_volume_photons_.device_pointer +
-                                                map_volume_used_ :
-                                            nullptr;
-  map_photons_used_ += num_surface;
-  map_cells_used_ += num_cells;
-  map_volume_used_ += num_volume;
+  map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)d_volume_out : nullptr;
+  if (to_cache) {
+    cache_photons_used_ += num_surface;
+    cache_cells_used_ += num_cells;
+    cache_volume_used_ += num_volume;
+    CachedMap entry;
+    entry.pass = pending_emit_.pass;
+    entry.seed = pending_emit_.seed;
+    entry.num_paths = pending_num_paths_;
+    entry.volume_store_probability = pending_emit_.volume_store_probability;
+    entry.map = map;
+    entry.map.caustic_pixels = nullptr;
+    entry.radius = map.radius;
+    entry.num_surface = num_surface;
+    entry.num_volume = num_beam;
+    entry.num_volume_stored = num_volume;
+    cache_.push_back(entry);
+    LOG_DEBUG << "Caustic photons (GPU): pass " << entry.pass << " kept in the map cache ("
+              << cache_.size() << " of " << cache_max_ << " maps, " << num_surface
+              << " surface and " << num_beam << " volume photons)";
+  }
+  else {
+    map_photons_used_ += num_surface;
+    map_cells_used_ += num_cells;
+    map_volume_used_ += num_volume;
+  }
   queue_->synchronize();
   stats.build_time += time_dt() - build_start;
   stats.num_volume = num_volume;
@@ -1852,12 +2175,16 @@ void PhotonCausticsGPU::use_maps(const int first_sample)
   }
 }
 
-device_ptr PhotonCausticsGPU::build_grid(const size_t num_photons,
+device_ptr PhotonCausticsGPU::build_grid(const device_ptr photons,
+                                         const size_t num_photons,
                                          const size_t num_surface,
                                          const size_t table_size,
+                                         const float cell_size_inv_in,
+                                         const device_ptr out_photons,
+                                         const device_ptr out_cells,
                                          bool &r_order_in_b)
 {
-  device_ptr d_photons = pass_photons_.device_pointer;
+  device_ptr d_photons = photons;
   device_ptr d_keys = keys_.device_pointer;
   device_ptr d_values = values_.device_pointer;
   int n = int(num_photons);
@@ -1868,7 +2195,7 @@ device_ptr PhotonCausticsGPU::build_grid(const size_t num_photons,
     queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, args);
     return d_values;
   }
-  float cell_size_inv = pending_map_.cell_size_inv;
+  float cell_size_inv = cell_size_inv_in;
   int mask = int(table_size - 1);
   {
     const DeviceKernelArguments args(&d_photons, &n, &cell_size_inv, &mask, &d_keys, &d_values);
@@ -1887,14 +2214,14 @@ device_ptr PhotonCausticsGPU::build_grid(const size_t num_photons,
                                                                              table_size));
   device_ptr d_order = in_b ? d_values_b : d_values;
   device_ptr d_sorted_keys = in_b ? d_keys_b : d_keys;
-  device_ptr d_sorted = map_photons_.device_pointer + map_photons_used_ * sizeof(KernelPhotonGPU);
+  device_ptr d_sorted = out_photons;
   int n_surface = int(num_surface);
   {
     const DeviceKernelArguments args(&d_photons, &d_order, &d_sorted, &n_surface);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n_surface, args);
   }
   /* The slot starts from the sorted keys, as a scan of the slots' counts would give them. */
-  device_ptr d_cells = map_cells_.device_pointer + map_cells_used_ * sizeof(uint);
+  device_ptr d_cells = out_cells;
   int num_slots = int(table_size);
   {
     const DeviceKernelArguments args(&d_sorted_keys, &n_surface, &num_slots, &d_cells);
@@ -1908,6 +2235,7 @@ void PhotonCausticsGPU::build_volume(const device_ptr order,
                                      const bool order_in_b,
                                      const size_t num_surface,
                                      const size_t num_volume,
+                                     const device_ptr out,
                                      KernelPhotonMap &map)
 {
   device_ptr d_photons = pass_photons_.device_pointer;
@@ -1962,8 +2290,7 @@ void PhotonCausticsGPU::build_volume(const device_ptr order,
   }
   const bool in_b = sort_pairs(d_keys, d_values, d_keys_b, d_values_b, n, 30);
   device_ptr d_morton_order = in_b ? d_values_b : d_values;
-  device_ptr d_out = map_volume_photons_.device_pointer +
-                     map_volume_used_ * sizeof(KernelPhotonGPU);
+  device_ptr d_out = out;
   {
     const DeviceKernelArguments args(&d_photons, &d_morton_order, &d_out, &n);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n, args);

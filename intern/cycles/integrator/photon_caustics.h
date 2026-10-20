@@ -96,6 +96,33 @@ struct PhotonCausticsParams {
   bool use_volume = false;
   /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
   PhotonCausticsSceneData scene;
+  /* The photon map cache's generation (Session::run_update_for_next_iteration()): a new one
+   * whenever a pass's photons can differ (the scene, these settings, the seed, the camera with
+   * motion blur), so that the maps cached under another are never used. */
+  uint64_t cache_generation = 0;
+};
+
+/* The photon map cache (M3 design §3): the maps of a scene state's first passes are kept, so a
+ * render that starts again after a camera move (every viewport navigation step), a re-render with
+ * Persistent Data, or the next tile reuses them instead of tracing them again. At most this many
+ * passes, by default PHOTON_CACHE_MAX_PASSES; CYCLES_PHOTON_CACHE=N sets N (0: no cache, a debug
+ * setting for comparisons). The memory for them sets how many are kept, at least
+ * PHOTON_CACHE_MIN_PASSES where it allows. */
+static constexpr int PHOTON_CACHE_MAX_PASSES = 16;
+static constexpr int PHOTON_CACHE_MIN_PASSES = 4;
+int photon_caustics_cache_max_passes();
+
+/* A photon map on the host, sorted into its grids (PhotonCausticsPass::build()), as the CPU's map
+ * cache keeps it. */
+struct PhotonCausticsHostMap {
+  vector<KernelPhoton> photons;
+  vector<uint> cell_start;
+  vector<KernelPhoton> volume_photons;
+  vector<uint> volume_cell_start;
+  /* Points into the arrays above. */
+  KernelPhotonMap map;
+
+  size_t memory_size() const;
 };
 
 /* What one photon pass on the GPU did (PhotonCausticsGPU::trace_pass()). */
@@ -196,6 +223,13 @@ class PhotonCausticsPass {
   {
     return volume_store_probability_;
   }
+  /* The paths of the pass the volume budget was set for, when it traces another number than
+   * update_volume_budget() was given (a pass during viewport navigation): the probability doesn't
+   * depend on them, the next pass's does. */
+  void set_volume_budget_paths(const int num_paths)
+  {
+    volume_budget_paths_ = num_paths;
+  }
 
   /* Take the photons of this pass and build the grid for gather radius `radius`. With
    * `intensity_scale` the photons' light is scaled (a pass that kept the photons of its first
@@ -210,6 +244,15 @@ class PhotonCausticsPass {
   KernelPhotonMap map_params(float radius) const;
   /* Set the gather parameters of `map` that depend on the radius. */
   static void set_map_radius(KernelPhotonMap &map, float radius);
+  /* Those of them a gather with a radius up to the one the grid was built for (cell size twice
+   * that) takes: the grid's cells stay, any smaller radius lies in a gather's 2x2x2 cells
+   * (photon_grid_gather_corner()); on the CPU the volume grid's cells are larger still. */
+  static void set_map_gather_radius(KernelPhotonMap &map, float radius);
+
+  /* A copy of the map built last (build()), its pointers into `r_map`'s arrays. */
+  void copy_map(PhotonCausticsHostMap &r_map) const;
+  /* Free the host memory of the photon map. */
+  void free_memory();
 
   const KernelPhotonMap *kernel_map() const
   {

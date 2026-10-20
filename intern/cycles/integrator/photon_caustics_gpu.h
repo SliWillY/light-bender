@@ -54,15 +54,35 @@ class PhotonCausticsGPU {
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
    * the gather parameters of `map` (PhotonCausticsPass::map_params()). With `emitters_changed` the
    * emitter arrays that `emit` points to are uploaded first. With `max_stored`, the pass keeps at
-   * most that many photons (those of its first paths) and the photon arrays don't grow. Returns
-   * false if the device has an error. */
+   * most that many photons (those of its first paths) and the photon arrays don't grow. With
+   * `cache`, build_map() puts its map in the map cache, if that has room (cache_wants()); such a
+   * pass is traced synchronously. Returns false if the device has an error. */
   bool trace_pass(const KernelPhotonEmit &emit,
                   bool emitters_changed,
                   int num_paths,
                   int max_batch_paths,
                   const KernelPhotonMap &map,
                   PhotonPassGPUStats &stats,
+                  bool cache = false,
                   size_t max_stored = 0);
+
+  /* The map cache (PhotonCausticsParams::cache_generation, M3 design §3): the maps of the first
+   * passes of one scene state, in memory of their own, kept across render calls and renders.
+   * cache_begin() drops them if `generation` is another. cache_wants(): whether pass `pass` would
+   * be kept (within the passes the cache's memory holds). add_cached_map(): if pass `emit` of
+   * `num_paths` paths is kept, add its map as the call's next one with gather radius `radius`:
+   * as it is up to the radius it was built for, else with its grid (and its beam's acceleration
+   * structure) built again for `radius` from the kept photons in the call's map memory. Returns 1
+   * if added (stats.num_volume: the volume photons the pass stored, for the volume budget), 0 if
+   * the call's map memory has no room beside its other maps (the next call's first map), -1 if
+   * the pass isn't kept or can't be added (trace it). */
+  void cache_begin(uint64_t generation);
+  bool cache_wants(int pass) const;
+  bool cache_has(const KernelPhotonEmit &emit, int num_paths) const;
+  int add_cached_map(const KernelPhotonEmit &emit,
+                     int num_paths,
+                     float radius,
+                     PhotonPassGPUStats &stats);
 
   /* The maps of one render call. begin_maps() drops the last call's. build_map() builds the grid
    * of the pass traced last as the call's next map, if the map memory has room for it beside the
@@ -127,17 +147,26 @@ class PhotonCausticsGPU {
   /* After trace_batch(): the batch path of the batch's photon `room` in path order, so the number
    * of its first paths whose photons all fit in `room`, with their photons in r_num_kept. */
   int batch_paths_fitting(size_t room, size_t &r_num_kept);
-  /* The grid over the pass's num_surface surface photons, of its num_photons photons, into the map
-   * memory at map_photons_used_ and map_cells_used_, with `table_size` slots. The pass's volume
-   * photons are left after the surface photons in path order: returns the device array of the
-   * pass's photon indices in that order, in values_ or values_b_ (r_order_in_b). */
-  device_ptr build_grid(size_t num_photons,
+  /* The grid over the num_surface surface photons among the num_photons photons at `photons` (the
+   * pass array, or a kept map's records), cells of 1 / cell_size_inv, `table_size` slots: the
+   * photons sorted by slot to `out_photons`, the slot starts to `out_cells`. The volume photons
+   * are left after the surface photons in their order: returns the device array of the photons'
+   * indices in that order, in values_ or values_b_ (r_order_in_b). */
+  device_ptr build_grid(device_ptr photons,
+                        size_t num_photons,
                         size_t num_surface,
                         size_t table_size,
+                        float cell_size_inv,
+                        device_ptr out_photons,
+                        device_ptr out_cells,
                         bool &r_order_in_b);
-  /* The volume photons of the pass, `order` from num_surface on (build_grid()), into Morton order in
-   * the volume map memory at map_volume_used_, and their bounds into `map`. */
-  void build_volume(device_ptr order, bool order_in_b, size_t num_surface, size_t num_volume,
+  /* The volume photons of the pass, `order` from num_surface on (build_grid()), into Morton order at
+   * `out` (volume map memory), and their bounds into `map`. */
+  void build_volume(device_ptr order,
+                    bool order_in_b,
+                    size_t num_surface,
+                    size_t num_volume,
+                    device_ptr out,
                     KernelPhotonMap &map);
   /* The number of volume photons among the pass's num_photons photons. */
   size_t count_volume(size_t num_photons);
@@ -162,12 +191,15 @@ class PhotonCausticsGPU {
    * large as the device has the memory for, at least PHOTON_GPU_BEAM_MIN_CHUNK clusters: the
    * chunk size in r_chunk_clusters. False if not even the smallest chunks get the memory. */
   bool alloc_volume_accel_scratch(size_t num_volume, int &r_chunk_clusters);
-  /* Build it over the num_volume volume photons just put in the volume map memory
-   * (build_volume()) into the accel map memory, its traversable into `map`, in chunks of `chunk`
-   * clusters, whose scratch and output memory build_map() checked (alloc_volume_accel_scratch()).
-   * False if they don't suffice or on a device error. */
-  bool build_volume_accel(size_t num_volume,
+  /* Build it over the num_volume volume photons at `records` (build_volume()), their boxes grown
+   * by map.radius, into `out` from `out_used` on (advanced past it), its traversable into `map`, in
+   * chunks of `chunk` clusters, whose scratch and output memory the caller checked
+   * (alloc_volume_accel_scratch()). False if they don't suffice or on a device error. */
+  bool build_volume_accel(device_ptr records,
+                          size_t num_volume,
                           int chunk,
+                          device_only_memory<uchar> &out,
+                          size_t &out_used,
                           KernelPhotonMap &map,
                           PhotonPassGPUStats &stats);
   /* The exactly-once check of the map just built (CYCLES_PHOTON_BEAM_CHECK=N, a debug setting):
@@ -366,6 +398,47 @@ class PhotonCausticsGPU {
   device_vector<uint> caustic_pixel_counts_;
   int caustic_mark_last_pass_ = 0;
   uchar *caustic_pixels_pointer(int pass) const;
+
+  /* The map cache (cache_begin()). A kept map: the pass it is of (its emission's pass, seed, paths
+   * and volume store probability, so the same photons), its map with pointers into the cache's
+   * memory, the radius it was built for, its photons, and the volume photons the pass stored (for
+   * the volume budget, also when the map has none of them). */
+  struct CachedMap {
+    uint pass = 0;
+    uint seed = 0;
+    int num_paths = 0;
+    float volume_store_probability = 1.0f;
+    KernelPhotonMap map;
+    float radius = 0.0f;
+    size_t num_surface = 0;
+    size_t num_volume = 0;
+    size_t num_volume_stored = 0;
+  };
+  const CachedMap *find_cached(const KernelPhotonEmit &emit, int num_paths) const;
+  /* Size the cache's memory for maps like the pending pass's (num_surface surface and num_volume
+   * volume photons, the beam built in chunks of `chunk` clusters), once per generation: as many as
+   * the map memory's share holds, at least PHOTON_CACHE_MIN_PASSES, at most
+   * photon_caustics_cache_max_passes(), fewer where the device lacks the memory. False without a
+   * cache for this generation. */
+  bool cache_reserve(size_t num_surface, size_t num_volume, int chunk);
+  /* Whether the cache's memory has room for such a map. */
+  bool cache_fits(size_t num_surface, size_t num_volume, int chunk);
+  /* Drop the kept maps (their memory stays). */
+  void cache_clear();
+  vector<CachedMap> cache_;
+  uint64_t cache_generation_ = ~uint64_t(0);
+  /* Maps the cache's memory holds: 0 not sized yet in this generation, -1 no cache. */
+  int cache_max_ = 0;
+  device_only_memory<KernelPhotonGPU> cache_photons_;
+  device_only_memory<uint> cache_cells_;
+  device_only_memory<KernelPhotonGPU> cache_volume_photons_;
+  device_only_memory<uchar> cache_accel_;
+  size_t cache_photons_used_ = 0;
+  size_t cache_cells_used_ = 0;
+  size_t cache_volume_used_ = 0;
+  size_t cache_accel_used_ = 0;
+  /* The pending pass goes to the cache (trace_pass()). */
+  bool pending_cache_ = false;
 };
 
 CCL_NAMESPACE_END

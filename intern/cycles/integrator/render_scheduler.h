@@ -167,6 +167,13 @@ class RenderScheduler {
    * requested for work to render the scheduler considers the work done. */
   int get_num_rendered_samples() const;
 
+  /* The resolution divider of the final image (the Pixel Size): the render's divider is above it
+   * while the viewport starts again after a change (the caustic photon pass's map cache). */
+  int get_pixel_size() const
+  {
+    return pixel_size_;
+  }
+
   /* Get total number of samples rendered since the last scheduling reset, including all rendered
    * samples across frames with an active real-time denoiser. */
   int get_total_rendered_samples() const;

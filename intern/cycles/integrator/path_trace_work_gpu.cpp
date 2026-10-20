@@ -1412,7 +1412,8 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
                                           const bool emitters_changed,
                                           const int num_paths,
                                           const KernelPhotonMap &map,
-                                          PhotonPassGPUStats &stats)
+                                          PhotonPassGPUStats &stats,
+                                          const bool cache)
 {
   /* Normally reserved before the integrator states (photon_reserve()). */
   if (!photon_caustics_) {
@@ -1426,7 +1427,32 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
   photon_caustics_->set_use_volume(
       (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
   return photon_caustics_->trace_pass(
-      emit, emitters_changed, num_paths, max_num_paths_, map, stats);
+      emit, emitters_changed, num_paths, max_num_paths_, map, stats, cache);
+}
+
+void PathTraceWorkGPU::photon_cache_begin(const uint64_t generation)
+{
+  if (photon_caustics_) {
+    photon_caustics_->cache_begin(generation);
+  }
+}
+
+bool PathTraceWorkGPU::photon_cache_wants(const int pass) const
+{
+  return photon_caustics_ && photon_caustics_->cache_wants(pass);
+}
+
+bool PathTraceWorkGPU::photon_cache_has(const KernelPhotonEmit &emit, const int num_paths) const
+{
+  return photon_caustics_ && photon_caustics_->cache_has(emit, num_paths);
+}
+
+int PathTraceWorkGPU::photon_add_cached_map(const KernelPhotonEmit &emit,
+                                            const int num_paths,
+                                            const float radius,
+                                            PhotonPassGPUStats &stats)
+{
+  return photon_caustics_ ? photon_caustics_->add_cached_map(emit, num_paths, radius, stats) : -1;
 }
 
 void PathTraceWorkGPU::photon_begin_device_maps()

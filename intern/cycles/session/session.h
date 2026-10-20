@@ -254,6 +254,11 @@ class Session {
    * Is a single full-frame path tracer for interactive viewport rendering.
    * A path tracer for the current big-tile for an offline rendering. */
   unique_ptr<PathTrace> path_trace_;
+
+  /* The caustic photon pass's map cache (PhotonCausticsParams::cache_generation): its generation,
+   * and the seed it was made with. */
+  uint64_t photon_cache_generation_ = 0;
+  uint photon_cache_seed_ = 0;
 };
 
 CCL_NAMESPACE_END
