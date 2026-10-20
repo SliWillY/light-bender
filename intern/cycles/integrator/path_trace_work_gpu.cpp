@@ -140,6 +140,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
         kernel_features, integrator_state_soa_volume_stack_size_);
 
     max_num_paths_ = queue_->num_concurrent_states(single_state_size);
+    states_sized_with_photons_ = (photon_caustics_ != nullptr);
 
     /* A 1:4 busy:total ratio was found to give good performance, independent of the
      * total state count. This is the number of states which keeps the device occupied
@@ -236,6 +237,24 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
     LOG_TRACE << "GPU SoA state size: " << string_human_readable_size(total_soa_size);
   }
+}
+
+void PathTraceWorkGPU::free_integrator_soa()
+{
+  if (max_num_paths_ == 0) {
+    return;
+  }
+  queue_->synchronize();
+  integrator_state_soa_.clear();
+  /* The arrays' pointers come first in the struct, the counters and sort pointers after them. */
+  memset(&integrator_state_gpu_, 0, offsetof(IntegratorStateGPU, queue_counter));
+  integrator_state_soa_kernel_features_ = 0;
+  integrator_state_soa_volume_stack_size_ = 0;
+  queued_paths_.free();
+  max_num_paths_ = 0;
+  min_num_active_main_paths_ = 0;
+  max_active_main_path_index_ = 0;
+  states_sized_with_photons_ = false;
 }
 
 void PathTraceWorkGPU::alloc_integrator_queue()
@@ -1397,15 +1416,44 @@ bool PathTraceWorkGPU::supports_photon_caustics() const
 void PathTraceWorkGPU::photon_reserve(const int num_paths)
 {
   if (!supports_photon_caustics()) {
+    photon_release();
     return;
   }
-  if (!photon_caustics_) {
-    photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
+  const uint64_t features = device_scene_->data.kernel_features;
+  const bool shade_raytrace = (features & KERNEL_FEATURE_NODE_RAYTRACE) != 0;
+  const bool volume = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0;
+  const bool full = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES) != 0;
+  if (photon_caustics_ && photon_caustics_->reservation_holds(num_paths, shade_raytrace, volume, full))
+  {
+    return;
   }
-  photon_caustics_->reserve(
-      num_paths,
-      (device_scene_->data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0,
-      (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
+  if (photon_caustics_ || (max_num_paths_ != 0 && !states_sized_with_photons_)) {
+    /* The photon memory first, then the states (decision D50): both again. */
+    LOG_INFO << "Caustic photons (GPU): "
+             << (photon_caustics_ ? "the photon memory is reserved again" :
+                                    "photon memory reserved")
+             << " for " << num_paths << " photon paths per pass"
+             << (volume ? ", Volume Caustics" : "") << (full ? ", the full photon trace" : "")
+             << ", and the integrator states sized again";
+    photon_caustics_.reset();
+    free_integrator_soa();
+  }
+  photon_caustics_ = make_unique<PhotonCausticsGPU>(device_, queue_.get());
+  photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
+}
+
+void PathTraceWorkGPU::photon_release()
+{
+  if (!photon_caustics_ && !states_sized_with_photons_) {
+    return;
+  }
+  if (photon_caustics_) {
+    LOG_INFO << "Caustic photons (GPU): photon memory freed ("
+             << string_human_readable_size(photon_caustics_->memory_size())
+             << "), the integrator states sized again";
+    photon_caustics_.reset();
+  }
+  free_integrator_soa();
 }
 
 bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,

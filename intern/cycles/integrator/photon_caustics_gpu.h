@@ -46,9 +46,13 @@ class PhotonCausticsGPU {
   /* Claim the memory of passes of `num_paths` photon paths: the photon kernels' stack and local
    * memory (with `shade_raytrace`, also that of shading with shader ray-tracing nodes; with
    * `volume`, Volume Caustics, that of volume shading), the batch output, the photon arrays for a
-   * first estimate of the stored photons, and the map memory. Call before the integrator states
-   * are allocated; later calls do nothing (the arrays grow by need while passes are traced). */
-  void reserve(int num_paths, bool shade_raytrace, bool volume);
+   * first estimate of the stored photons, and the map memory; `full`: the photon trace is the
+   * full one (KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES). Call before the integrator states
+   * are allocated; later calls do nothing (the arrays grow by need while passes are traced).
+   * reservation_holds(): whether the reservation serves such passes (up to twice the paths
+   * reserved, no pipeline it didn't claim the launch memory of). */
+  void reserve(int num_paths, bool shade_raytrace, bool volume, bool full);
+  bool reservation_holds(int num_paths, bool shade_raytrace, bool volume, bool full) const;
 
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
@@ -284,6 +288,11 @@ class PhotonCausticsGPU {
   bool launch_room_released_ = false;
   /* The map memory's share of the budget (reserve()). */
   size_t map_budget_ = 0;
+  /* What reserve() reserved for. */
+  int reserved_paths_ = 0;
+  bool reserved_raytrace_ = false;
+  bool reserved_volume_ = false;
+  bool reserved_full_ = false;
 
   /* The pass's photons in path order, and the grid sort's keys and values. */
   device_only_memory<KernelPhotonGPU> pass_photons_;

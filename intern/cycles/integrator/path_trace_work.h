@@ -193,8 +193,15 @@ class PathTraceWork {
     return false;
   }
   /* Reserve the photon pass's memory for passes of `num_paths` photon paths. Called before
-   * alloc_work_memory(), so that the integrator states take what is left. */
+   * alloc_work_memory(), so that the integrator states take what is left. A reservation that
+   * holds such passes is kept; else (more than twice the paths reserved, Volume Caustics or
+   * shading with shader ray-tracing nodes turned on, the photon trace's pipeline switched between
+   * the lean and the full one) the photon memory and the integrator states are freed, the memory
+   * reserved again and the states sized again. */
   virtual void photon_reserve(const int /*num_paths*/) {}
+  /* Without the photon pass (photons off, or a device that can't run them): free its memory and,
+   * if the integrator states were sized beside it, the states, so that they are sized again. */
+  virtual void photon_release() {}
   /* Trace pass `emit` of `num_paths` photon paths, to be built with the gather parameters of
    * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
    * With `cache`, its map goes to the device's map cache if that has room. Returns false on a

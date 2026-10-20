@@ -434,11 +434,29 @@ size_t PhotonCausticsGPU::batch_bytes_per_photon()
   return sizeof(KernelPhotonGPU) + 4 * sizeof(uint);
 }
 
-void PhotonCausticsGPU::reserve(const int num_paths, const bool shade_raytrace, const bool volume)
+bool PhotonCausticsGPU::reservation_holds(const int num_paths,
+                                          const bool shade_raytrace,
+                                          const bool volume,
+                                          const bool full) const
+{
+  /* A lower count keeps the memory: no thrashing while Photons is dragged. */
+  return int64_t(num_paths) <= 2 * int64_t(reserved_paths_) &&
+         (!shade_raytrace || reserved_raytrace_) && (!volume || reserved_volume_) &&
+         full == reserved_full_;
+}
+
+void PhotonCausticsGPU::reserve(const int num_paths,
+                                const bool shade_raytrace,
+                                const bool volume,
+                                const bool full)
 {
   if (capacity_ != 0) {
     return;
   }
+  reserved_paths_ = num_paths;
+  reserved_raytrace_ = shade_raytrace;
+  reserved_volume_ = volume;
+  reserved_full_ = full;
   /* The photon kernels' stack and local memory first, so that the free memory below and the
    * integrator states after it leave them out. */
   reserve_launch_memory(shade_raytrace, volume);
@@ -943,6 +961,19 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
                                                           PHOTON_GPU_MAX_BATCH_PATHS,
                               max_batch_paths,
                               PHOTON_GPU_FAST_MAX_PATHS});
+  const size_t want_counts = size_t(std::min(max_batch_paths, PHOTON_GPU_FAST_MAX_PATHS));
+  if (path_counts_.data_size != 0 && path_counts_.data_size < want_counts && group_.empty() &&
+      fast_maps_.empty() &&
+      device_has_memory((want_counts - path_counts_.data_size) * 2 * sizeof(uint)))
+  {
+    /* Grown with the batches the integrator states allow (R1 m3), between render calls' groups:
+     * the last call's kernels have finished (its samples were rendered). */
+    path_counts_.alloc_to_device(want_counts, false);
+    path_offsets_.alloc_to_device(want_counts, false);
+    if (device_->have_error()) {
+      return false;
+    }
+  }
   if (path_counts_.data_size != 0) {
     /* The per-path counts, claimed by the first such pass and kept (below), bound a group's paths:
      * a later call may allow larger batches (integrator states sized anew). */

@@ -98,9 +98,21 @@ void PathTrace::alloc_work_memory()
   /* The caustic photon pass on the GPU reserves its memory first: the integrator states take what
    * is left. */
   const bool reserve_photons = photon_caustics_active();
+  if (!reserve_photons &&
+      (photon_caustics_buffer_.capacity() != 0 || photon_caustics_pass_.memory_size() != 0 ||
+       !photon_cpu_cache_.empty()))
+  {
+    /* Photons turned off: their host memory too (the CPU's maps and the map cache). */
+    photon_caustics_free_host_memory();
+  }
   for (auto &&path_trace_work : path_trace_works_) {
+    /* Re-reserved when the photon pass needs more, freed without it, with the states sized again
+     * either way (PathTraceWork::photon_reserve()). */
     if (reserve_photons) {
       path_trace_work->photon_reserve(photon_caustics_params_.num_photons);
+    }
+    else {
+      path_trace_work->photon_release();
     }
     path_trace_work->alloc_work_memory();
   }

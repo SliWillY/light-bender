@@ -58,6 +58,7 @@ class PathTraceWorkGPU : public PathTraceWork {
     return true;
   }
   void photon_reserve(int num_paths) override;
+  void photon_release() override;
   bool photon_pass_device(const KernelPhotonEmit &emit,
                           bool emitters_changed,
                           int num_paths,
@@ -84,6 +85,9 @@ class PathTraceWorkGPU : public PathTraceWork {
 
  protected:
   void alloc_integrator_soa();
+  /* Free the integrator states, so that the next alloc_integrator_soa() sizes them again for the
+   * device's free memory (the caustic photon pass's memory claimed or freed). */
+  void free_integrator_soa();
   void alloc_integrator_queue();
   void alloc_integrator_sorting();
   void alloc_integrator_path_split();
@@ -177,6 +181,8 @@ class PathTraceWorkGPU : public PathTraceWork {
 
   /* Caustic photon pass, created by photon_reserve(). */
   unique_ptr<PhotonCausticsGPU> photon_caustics_;
+  /* The integrator states were sized beside a photon reservation. */
+  bool states_sized_with_photons_ = false;
 
   /* Temporary buffer to get an array of queued path for a particular kernel. */
   device_vector<int> queued_paths_;
