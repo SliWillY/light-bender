@@ -24,6 +24,17 @@ enum PhotonCausticsCasters {
   PHOTON_CAUSTICS_CASTERS_NUM,
 };
 
+/* How the first pass's gather radius is set (scene setting Radius Mode). */
+enum PhotonCausticsRadiusMode {
+  /* Detail pixels of the camera's footprint where the first pass's photons land, so the same
+   * setting works at any scene scale. */
+  PHOTON_CAUSTICS_RADIUS_AUTO = 0,
+  /* A radius in scene units (Radius). */
+  PHOTON_CAUSTICS_RADIUS_FIXED = 1,
+
+  PHOTON_CAUSTICS_RADIUS_NUM,
+};
+
 /* What the caustic photon pass takes from the scene's objects, materials and lights. */
 struct PhotonCausticsSceneData {
   /* Bounding sphere of the geometry photons can hit, for the photons of sun lights and the world;
@@ -62,8 +73,12 @@ struct PhotonCausticsSceneData {
 struct PhotonCausticsParams {
   bool use = false;
   /* Photon paths emitted per sample pass. */
-  int num_photons = 100000;
-  /* Gather radius of the first pass. */
+  int num_photons = 1000000;
+  /* Radius Mode Auto: the first pass's gather radius is `detail` pixels of the camera's footprint
+   * (photon_caustics_auto_radius()). Fixed: it is `radius`. */
+  bool radius_auto = true;
+  float detail = 2.0f;
+  /* Gather radius of the first pass (Radius Mode Fixed). */
   float radius = 0.02f;
   /* Radius schedule r_k^2 = r_1^2 * k^(alpha - 1) (probabilistic progressive photon mapping,
    * Knaus and Zwicker 2011), which makes the estimate consistent. */

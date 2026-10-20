@@ -728,15 +728,39 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     photon_caustics_photons: IntProperty(
         name="Photons",
-        description="Number of photon paths traced from the lights for every sample",
+        description="Number of photon paths traced from the lights for every sample. Photon noise "
+        "is per pixel: with Radius Mode Auto, a larger image needs more photons for the same noise",
         min=1, max=1 << 30, soft_max=1 << 24,
-        default=100000,
+        default=1000000,
+    )
+
+    photon_caustics_radius_mode: EnumProperty(
+        name="Radius Mode",
+        description="How the radius within which photons are gathered is set",
+        items=(
+            ('AUTO', "Auto",
+             "Set the radius in pixels (Detail), from where the first sample's photons land as seen "
+             "from the camera, so the same settings work at any scene scale"),
+            ('FIXED', "Fixed",
+             "Set the radius in scene units (Radius); files saved before Radius Mode keep this"),
+        ),
+        default='AUTO',
+    )
+
+    photon_caustics_detail: FloatProperty(
+        name="Detail",
+        description="Sharpness of photon caustics, as the radius in pixels within which photons are "
+        "gathered at the first sample: smaller is sharper and noisier, larger smoother and blurrier. "
+        "The radius shrinks with every sample, so the result converges",
+        min=0.01, soft_min=0.5, soft_max=16.0,
+        default=2.0,
+        subtype='PIXEL',
     )
 
     photon_caustics_radius: FloatProperty(
         name="Radius",
-        description="Radius within which photons are gathered at the first sample. "
-        "It shrinks with every sample, so the result converges",
+        description="Radius within which photons are gathered at the first sample (Radius Mode "
+        "Fixed). It shrinks with every sample, so the result converges",
         min=1e-6, soft_min=1e-4, soft_max=1.0,
         default=0.02,
         subtype='DISTANCE',

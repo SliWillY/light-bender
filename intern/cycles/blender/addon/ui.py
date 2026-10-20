@@ -779,7 +779,11 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         sub = col.column(align=True)
         sub.active = cscene.use_photon_caustics
         sub.prop(cscene, "photon_caustics_photons")
-        sub.prop(cscene, "photon_caustics_radius")
+        sub.prop(cscene, "photon_caustics_radius_mode", text="Radius Mode")
+        if cscene.photon_caustics_radius_mode == 'AUTO':
+            sub.prop(cscene, "photon_caustics_detail", text="Detail")
+        else:
+            sub.prop(cscene, "photon_caustics_radius", text="Radius")
         sub.prop(cscene, "photon_caustics_casters", text="Casters")
         sub.prop(cscene, "photon_caustics_intensity", text="Intensity")
         sub.prop(cscene, "photon_caustics_volume", text="Volume Caustics")

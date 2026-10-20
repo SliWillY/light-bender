@@ -123,7 +123,15 @@ NODE_DEFINE(Integrator)
   SOCKET_FLOAT(filter_glossy, "Filter Glossy", 1.0f);
 
   SOCKET_BOOLEAN(use_photon_caustics, "Photon Caustics", false);
-  SOCKET_INT(photon_caustics_photons, "Photon Caustics Photons", 100000);
+  SOCKET_INT(photon_caustics_photons, "Photon Caustics Photons", 1000000);
+  static NodeEnum photon_caustics_radius_mode_enum;
+  photon_caustics_radius_mode_enum.insert("auto", PHOTON_CAUSTICS_RADIUS_AUTO);
+  photon_caustics_radius_mode_enum.insert("fixed", PHOTON_CAUSTICS_RADIUS_FIXED);
+  SOCKET_ENUM(photon_caustics_radius_mode,
+              "Photon Caustics Radius Mode",
+              photon_caustics_radius_mode_enum,
+              PHOTON_CAUSTICS_RADIUS_AUTO);
+  SOCKET_FLOAT(photon_caustics_detail, "Photon Caustics Detail", 2.0f);
   SOCKET_FLOAT(photon_caustics_radius, "Photon Caustics Radius", 0.02f);
   static NodeEnum photon_caustics_casters_enum;
   photon_caustics_casters_enum.insert("all", PHOTON_CAUSTICS_CASTERS_ALL);
@@ -588,8 +596,10 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   /* The CPU, and OptiX with SVM shading (M4core). Elsewhere the setting has no effect and Cycles
    * renders as usual. */
   const bool use_gpu = device->info.type == DEVICE_OPTIX && !scene_uses_osl_;
+  const bool radius_auto = (photon_caustics_radius_mode == PHOTON_CAUSTICS_RADIUS_AUTO);
   params.use = use_photon_caustics && (device->info.type == DEVICE_CPU || use_gpu) &&
-               photon_caustics_photons > 0 && photon_caustics_radius > 0.0f;
+               photon_caustics_photons > 0 &&
+               (radius_auto ? photon_caustics_detail > 0.0f : photon_caustics_radius > 0.0f);
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX && !use_gpu) {
     /* Logged once; scene updates of several sessions can get here at once. */
     static std::atomic<bool> logged{false};
@@ -606,6 +616,8 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   }
   /* At most 2^30 photon paths per pass (photon path indices are 32-bit, decision D50). */
   params.num_photons = min(photon_caustics_photons, 1 << 30);
+  params.radius_auto = radius_auto;
+  params.detail = photon_caustics_detail;
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);

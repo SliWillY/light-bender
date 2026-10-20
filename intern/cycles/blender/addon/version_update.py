@@ -64,6 +64,30 @@ def custom_bake_remap(scene):
 
 
 @persistent
+def photon_caustics_radius_mode_store(_):
+    # Photon caustics' Radius Mode is stored on every scene a file saves, so that do_versions() can
+    # tell files saved before the setting existed: those keep Radius Mode Fixed with their radius.
+    for scene in bpy.data.scenes:
+        if scene.library is None:
+            cscene = scene.cycles
+            if not cscene.is_property_set("photon_caustics_radius_mode"):
+                cscene.photon_caustics_radius_mode = cscene.photon_caustics_radius_mode
+
+
+def photon_caustics_radius_mode_versions():
+    # Files saved before photon caustics had Radius Mode set the radius in scene units: they keep it
+    # (Radius Mode Fixed). Files saved since store the mode (photon_caustics_radius_mode_store()).
+    for scene in bpy.data.scenes:
+        cscene = scene.cycles
+        if not cscene.is_property_set("photon_caustics_radius_mode"):
+            try:
+                cscene.photon_caustics_radius_mode = 'FIXED'
+            except (AttributeError, RuntimeError):
+                # Linked scenes that can't be edited keep the default.
+                pass
+
+
+@persistent
 def do_versions(self):
     if bpy.context.preferences.version <= (2, 78, 1):
         prop = bpy.context.preferences.addons[__package__].preferences
@@ -93,6 +117,8 @@ def do_versions(self):
     # have all the default values only.
     if not bpy.data.is_saved:
         return
+
+    photon_caustics_radius_mode_versions()
 
     # Map of versions used by libraries.
     library_versions = {}

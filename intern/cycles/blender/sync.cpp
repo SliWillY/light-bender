@@ -383,6 +383,12 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   integrator->set_caustics_refractive(get_boolean(cscene, "caustics_refractive"));
   integrator->set_use_photon_caustics(get_boolean(cscene, "use_photon_caustics"));
   integrator->set_photon_caustics_photons(get_int(cscene, "photon_caustics_photons"));
+  integrator->set_photon_caustics_radius_mode(
+      (PhotonCausticsRadiusMode)get_enum(cscene,
+                                         "photon_caustics_radius_mode",
+                                         PHOTON_CAUSTICS_RADIUS_NUM,
+                                         PHOTON_CAUSTICS_RADIUS_AUTO));
+  integrator->set_photon_caustics_detail(get_float(cscene, "photon_caustics_detail"));
   integrator->set_photon_caustics_radius(get_float(cscene, "photon_caustics_radius"));
   integrator->set_photon_caustics_casters(
       (PhotonCausticsCasters)get_enum(cscene,
