@@ -1449,6 +1449,11 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
   photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
 }
 
+size_t PathTraceWorkGPU::photon_device_memory()
+{
+  return photon_caustics_ ? photon_caustics_->memory_size() : 0;
+}
+
 void PathTraceWorkGPU::photon_free_volume_memory()
 {
   if (photon_caustics_) {

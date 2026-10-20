@@ -288,6 +288,11 @@ class PathTraceWork {
     r_positions.clear();
   }
   virtual void photon_set_device_pending_radius(float /*radius*/) {}
+  /* The device memory the photon pass holds, in bytes (PhotonCausticsGPU::memory_size()). */
+  virtual size_t photon_device_memory()
+  {
+    return 0;
+  }
   /* For a custom camera: the angle between the rays through the image centre and its neighbouring
    * pixels; 0 where the camera can't be evaluated here. */
   virtual float photon_custom_camera_angle()

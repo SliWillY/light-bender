@@ -60,6 +60,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   void photon_reserve(int num_paths) override;
   void photon_release() override;
   void photon_free_volume_memory() override;
+  size_t photon_device_memory() override;
   bool photon_pass_device(const KernelPhotonEmit &emit,
                           bool emitters_changed,
                           int num_paths,

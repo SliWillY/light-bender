@@ -1380,7 +1380,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
              << " photons beyond the photon memory, " << device_totals.num_fast
              << " passes traced without round trips; " << num_calls
              << " render calls, maps per call: "
-             << (num_calls ? double(num_rendered) / double(num_calls) : 0.0);
+             << (num_calls ? double(num_rendered) / double(num_calls) : 0.0)
+             << "; photon memory " << string_human_readable_size(path_trace_work->photon_device_memory());
   }
 
   const double work_time = time_dt() - start_time;
