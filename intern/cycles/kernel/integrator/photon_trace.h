@@ -3289,6 +3289,14 @@ struct PhotonVolumeScatter {
   uint g_bits;
 };
 
+/* A volume photon whose caustic share, throughput - throughput_kept, is at most this share of its
+ * throughput is a float residue, not stored (M3.T5): a path that no cut touched keeps the two
+ * equal but for rounding, about 1e-7 of the throughput (in world fog the CPU stored 9 times as many
+ * such residues, of power about 1e-11, as real volume photons, and the volume budget counted
+ * them). A real share below it (a closure carrying a hundred-thousandth of a vertex's light) is
+ * lost: at most that share of those photons' light. */
+#  define PHOTON_VOLUME_RESIDUE 1e-5f
+
 /* What a GPU volume record keeps of the phase functions `phases` where the photon scattered: if
  * they are exactly one Henyey-Greenstein lobe, its anisotropy g (float bits), with which the beam
  * through a heterogeneous volume evaluates the photon where the camera's phase functions are one
@@ -4534,7 +4542,14 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * (photon_volume_gather()). With Casters: Selected only light that has left a caster.
          * Not stored if no camera path that scatters here could use it (Volume Bounces 0). */
         const float3 P = ray.P + ray.D * scatter.t;
-        Spectrum caustic = (throughput - throughput_kept) * power;
+        /* Where no cut made the kept throughput another the two still differ by rounding (the
+         * CPU's contracted multiply-adds), by about 1e-7 of the throughput: such a photon carries
+         * no caustic, and isn't stored, by one rule on both devices (PHOTON_VOLUME_RESIDUE). */
+        const Spectrum caustic_share = throughput - throughput_kept;
+        Spectrum caustic = (reduce_max(fabs(caustic_share)) >
+                            PHOTON_VOLUME_RESIDUE * reduce_max(fabs(throughput))) ?
+                               caustic_share * power :
+                               zero_spectrum();
         /* Within the pass's budget: stored with probability volume_store_probability, its power
          * divided by it. */
         const float store_probability = emit->volume_store_probability;
