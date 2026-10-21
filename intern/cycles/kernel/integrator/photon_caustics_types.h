@@ -369,7 +369,52 @@ struct KernelPhotonMap {
    * and CYCLES_PHOTON_GATHER_COOP (PhotonCausticsGPU::use_maps()); unused on the CPU. */
   int gather_mode = 0;
   uint gather_coop_min = 32;
+  /* Most records a surface gather visits (photon_gather_subset()), 0 for no limit: a query whose
+   * cells hold more gathers a stratified subset of them. Set per pass on both devices
+   * (PhotonCausticsPass::gather_cap()). */
+  uint gather_cap = 0;
 };
+
+/* The records a surface gather visits when its cells hold num_records > cap of them: every
+ * stride-th from `offset` in the query's record order (its cells' records in slot order), with
+ * stride = ceil(num_records / cap) and offset uniform in [0, stride) from the camera path's
+ * random sequence (`rand`), each weighted by stride. Every record is visited with probability
+ * 1 / stride, so the gather stays unbiased; the records of a cell lie in the order the photon
+ * paths stored them, so the subset is spread over the cells like the whole. Without a cap, or with
+ * few records, stride 1 and offset 0: every record, as before. */
+struct PhotonGatherSubset {
+  uint stride;
+  uint offset;
+};
+
+ccl_device_inline PhotonGatherSubset photon_gather_subset(const uint num_records,
+                                                          const uint cap,
+                                                          const float rand)
+{
+  PhotonGatherSubset subset;
+  subset.stride = 1u;
+  subset.offset = 0u;
+  if (cap > 0u && num_records > cap) {
+    subset.stride = (num_records - 1u) / cap + 1u;
+    subset.offset = min(uint(rand * float(subset.stride)), subset.stride - 1u);
+  }
+  return subset;
+}
+
+/* The first record of a slot's range [begin, begin + len) that the subset visits, as an offset from
+ * begin, `base` being the number of the query's records before that slot, `first` the query's first
+ * visited record and `step` the distance between visited records (len if none). */
+ccl_device_inline uint photon_gather_subset_first(const uint base,
+                                                  const uint first,
+                                                  const uint step,
+                                                  const uint len)
+{
+  if (first >= base) {
+    return min(first - base, len);
+  }
+  const uint skip = (step - (base - first) % step) % step;
+  return min(skip, len);
+}
 
 /* How the CUDA photon kernels gather at surfaces (KernelPhotonMap::gather_mode). Every mode but
  * SKIP gives the same image up to float order; AUTO, WARP and THREAD give the same bits. */

@@ -121,6 +121,30 @@ static constexpr int PHOTON_CACHE_MAX_PASSES = 16;
 static constexpr int PHOTON_CACHE_MIN_PASSES = 4;
 int photon_caustics_cache_max_passes();
 
+/* A kept map's grid and the radius (M3.T5): a grid serves any radius up to the one it was built for
+ * (cells of twice that), exactly. At the final resolution divider:
+ * - a larger radius (the view zoomed out, with Radius Mode Auto) builds it again, for
+ *   PHOTON_CACHE_HEADROOM times the radius, and keeps that grid, so that the next steps out serve
+ *   as they are (before, every render call built the grid again while the radius stayed larger);
+ * - a radius below the built one over PHOTON_CACHE_COARSE (zoomed back in) builds it again for the
+ *   radius and keeps it, at most PHOTON_CACHE_REBUILDS_PER_CALL maps per render call, the coarse
+ *   grid serving until then (exact, only slower: its gathers walk cells too large).
+ * Above the final divider (navigation) a larger radius builds the grid in the call's memory, as
+ * before, and the kept one stays. */
+/* The surface gather's subset (M3.T5, photon_gather_subset()): with Radius Mode Auto the radius is
+ * a number of pixels, so where a caustic covers only a few pixels (the view zoomed far out) every
+ * gather near it holds a large share of the pass's photons: 44% at 1M paths with the sphere seen
+ * from 16 times its distance, against at most 1% in the usual view (records_per_query.py). A
+ * gather then visits a stratified subset of at most the larger of PHOTON_GATHER_CAP_MIN records
+ * and 1 / PHOTON_GATHER_CAP_SHARE of the pass's surface photons, unbiased, so that a pixel near
+ * such a caustic costs about as much as one in a bright caustic seen up close. */
+static constexpr int PHOTON_GATHER_CAP_MIN = 4096;
+static constexpr size_t PHOTON_GATHER_CAP_SHARE = 32;
+
+static constexpr float PHOTON_CACHE_HEADROOM = 1.25f;
+static constexpr float PHOTON_CACHE_COARSE = 1.5f;
+static constexpr int PHOTON_CACHE_REBUILDS_PER_CALL = 2;
+
 /* A photon map on the host, sorted into its grids (PhotonCausticsPass::build()), as the CPU's map
  * cache keeps it. */
 struct PhotonCausticsHostMap {
@@ -160,6 +184,10 @@ struct PhotonPassGPUStats {
   /* Of build_time, the beam estimate's acceleration structure (Volume Caustics), and its size. */
   double accel_time = 0.0;
   size_t accel_bytes = 0;
+  /* A kept map's grid built again and kept (PHOTON_CACHE_HEADROOM), and whether because it was too
+   * coarse (PHOTON_CACHE_COARSE). */
+  int num_rebuilt = 0;
+  bool rebuilt_coarse = false;
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
@@ -257,6 +285,10 @@ class PhotonCausticsPass {
    * that) takes: the grid's cells stay, any smaller radius lies in a gather's 2x2x2 cells
    * (photon_grid_gather_corner()); on the CPU the volume grid's cells are larger still. */
   static void set_map_gather_radius(KernelPhotonMap &map, float radius);
+  /* The most records a surface gather of a map with num_surface surface photons visits
+   * (KernelPhotonMap::gather_cap, photon_gather_subset()): PHOTON_GATHER_CAP_SHARE's share of the
+   * map, at least PHOTON_GATHER_CAP_MIN. */
+  static uint gather_cap(size_t num_surface);
 
   /* A copy of the map built last (build()), its pointers into `r_map`'s arrays. */
   void copy_map(PhotonCausticsHostMap &r_map) const;

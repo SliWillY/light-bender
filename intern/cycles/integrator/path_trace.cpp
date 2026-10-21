@@ -1030,9 +1030,12 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   };
   const uint scene_seed = uint(device_scene_->data.integrator.seed);
   const int max_volume_bounces = device_scene_->data.integrator.max_volume_bounce - 1;
-  /* Passes from the map cache, and photon paths traced, in this work. */
+  /* Passes from the map cache, and photon paths traced, in this work; kept grids built again and
+   * kept, and of them those that were too coarse (PHOTON_CACHE_REBUILDS_PER_CALL). */
   int num_cached = 0;
   int64_t traced_paths = 0;
+  int num_rebuilt = 0;
+  int coarse_rebuilds = 0;
 
   /* On the GPU one render call renders several samples (PhotonCausticsGPU): their passes are
    * traced first, each into a map of its own, as many as the device's map memory holds, and the
@@ -1084,7 +1087,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                           photon_cache_first_radius(pass, emit);
         if (kept) {
           const int added = path_trace_work->photon_add_cached_map(
-              emit, pass_paths, photon_caustics_pass_radius(pass) * radius_scale, stats);
+              emit,
+              pass_paths,
+              photon_caustics_pass_radius(pass) * radius_scale,
+              final_divider,
+              final_divider && coarse_rebuilds < PHOTON_CACHE_REBUILDS_PER_CALL,
+              stats);
+          num_rebuilt += stats.num_rebuilt;
+          coarse_rebuilds += stats.rebuilt_coarse ? 1 : 0;
           if (added == 0) {
             /* No room beside the call's other maps (a grid built again): the next call's. */
             device_pass_waiting = true;
@@ -1253,11 +1263,34 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         pass, pass_paths, max_volume_bounces, photon_last_volume_);
     KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, scene_seed, pass_paths);
-    const PhotonCPUCachedMap *kept = photon_cpu_cache_find(emit, pass_paths);
+    /* Its grids may be built again and kept below. */
+    PhotonCPUCachedMap *kept = const_cast<PhotonCPUCachedMap *>(
+        photon_cpu_cache_find(emit, pass_paths));
     if (kept != nullptr && photon_cache_first_radius(pass, emit)) {
       /* A kept map: as it is up to the radius its grids were built for, else built again from its
-       * photons (the same photons, in another order within a slot than a pass traced now). */
+       * photons (the same photons, in another order within a slot than a pass traced now). At the
+       * final divider the grids built again are kept, also those far too coarse for the radius
+       * (PHOTON_CACHE_HEADROOM, PHOTON_CACHE_COARSE). */
       const float radius = photon_caustics_pass_radius(pass) * radius_scale;
+      const bool coarse = final_divider && coarse_rebuilds < PHOTON_CACHE_REBUILDS_PER_CALL &&
+                          radius * PHOTON_CACHE_COARSE < kept->radius;
+      if (final_divider && (radius > kept->radius || coarse)) {
+        const float built = coarse ? radius : radius * PHOTON_CACHE_HEADROOM;
+        photon_caustics_buffer_.clear();
+        photon_caustics_buffer_.insert(
+            photon_caustics_buffer_.end(), kept->map.photons.begin(), kept->map.photons.end());
+        photon_caustics_buffer_.insert(photon_caustics_buffer_.end(),
+                                       kept->map.volume_photons.begin(),
+                                       kept->map.volume_photons.end());
+        photon_caustics_pass_.build(photon_caustics_buffer_, built, kept->intensity_scale);
+        photon_caustics_pass_.copy_map(kept->map);
+        LOG_TRACE << "Caustic photons: pass " << pass << "'s kept grids built again for radius "
+                  << built << " (" << (coarse ? "too coarse, " : "") << "was " << kept->radius
+                  << ", gathers " << radius << ")";
+        kept->radius = built;
+        num_rebuilt++;
+        coarse_rebuilds += coarse ? 1 : 0;
+      }
       if (radius <= kept->radius) {
         photon_cpu_cache_map_ = kept->map.map;
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
@@ -1415,7 +1448,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
            << " since the first pass), " << (num_rendered ? num_stored / num_rendered : 0)
            << " photons stored per pass, " << photon_time << " of " << work_time
            << " seconds spent on photons; " << num_cached << " passes from the map cache, "
-           << traced_paths << " photon paths traced, resolution divider " << divider;
+           << traced_paths << " photon paths traced, resolution divider " << divider << "; "
+           << num_rebuilt << " kept grids built again and kept, " << coarse_rebuilds
+           << " of them too coarse";
   if (photon_caustics_params_.use_volume) {
     LOG_INFO << "Caustic photons: of these, "
              << (num_rendered ? num_stored_volume / num_rendered : 0)

@@ -1605,10 +1605,13 @@ bool PhotonCausticsGPU::cache_fits(const size_t num_surface, const size_t num_vo
 int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
                                       const int num_paths,
                                       const float radius,
+                                      const bool keep_rebuilt,
+                                      const bool rebuild_coarse,
                                       PhotonPassGPUStats &stats)
 {
   stats = PhotonPassGPUStats();
-  const CachedMap *entry = find_cached(emit, num_paths);
+  /* The entry's grid may be built again and kept below. */
+  CachedMap *entry = const_cast<CachedMap *>(find_cached(emit, num_paths));
   if (entry == nullptr) {
     return -1;
   }
@@ -1617,11 +1620,72 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   }
   /* After the deferred passes so far: a group's maps are consecutive (flush_group()). */
   flush_group();
+
+  /* A grid that doesn't serve the radius, or one far too coarse for it, built again into the kept
+   * map's own memory and kept (PHOTON_CACHE_HEADROOM, PHOTON_CACHE_COARSE): from a copy of its
+   * records in the call's map memory, sorted by the new grid's slots back into its place. */
+  if (keep_rebuilt && entry->num_surface > 0 &&
+      (radius > entry->radius ||
+       (rebuild_coarse && radius * PHOTON_CACHE_COARSE < entry->radius)))
+  {
+    const double start = time_dt();
+    const bool coarse = (radius <= entry->radius);
+    const size_t num_surface = entry->num_surface;
+    if (num_surface > capacity_) {
+      return -1;
+    }
+    if (map_photons_used_ + num_surface > map_photons_.data_size) {
+      if (num_maps_ > 0) {
+        return 0;
+      }
+      if (!alloc_map_memory_for(num_surface, false) ||
+          map_photons_used_ + num_surface > map_photons_.data_size)
+      {
+        return -1;
+      }
+    }
+    const device_ptr d_copy = map_photons_.device_pointer +
+                              map_photons_used_ * sizeof(KernelPhotonGPU);
+    {
+      device_ptr d_order = values_.device_pointer;
+      device_ptr d_records = device_ptr(entry->map.gpu_photons);
+      device_ptr d_copy_out = d_copy;
+      int n = int(num_surface);
+      const DeviceKernelArguments iota_args(&d_order, &n);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, iota_args);
+      const DeviceKernelArguments gather_args(&d_records, &d_order, &d_copy_out, &n);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n, gather_args);
+    }
+    const float built = coarse ? radius : radius * PHOTON_CACHE_HEADROOM;
+    KernelPhotonMap built_map = entry->map;
+    PhotonCausticsPass::set_map_radius(built_map, built);
+    bool order_in_b = false;
+    build_grid(d_copy,
+               num_surface,
+               num_surface,
+               size_t(entry->map.table_mask) + 1,
+               built_map.cell_size_inv,
+               device_ptr(entry->map.gpu_photons),
+               device_ptr(entry->map.cell_start),
+               order_in_b);
+    if (device_->have_error()) {
+      return -1;
+    }
+    LOG_TRACE << "Caustic photons (GPU): pass " << emit.pass << "'s kept grid built again for radius "
+              << built << " (" << (coarse ? "too coarse, " : "") << "was " << entry->radius
+              << ", gathers " << radius << ")";
+    entry->map.cell_size_inv = built_map.cell_size_inv;
+    entry->radius = built;
+    stats.num_rebuilt = 1;
+    stats.rebuilt_coarse = coarse;
+    stats.build_time = time_dt() - start;
+  }
+
   KernelPhotonMap map = entry->map;
   /* The grid serves gathers up to the radius it was built for (cells of twice that), the beam's
    * acceleration structure those up to the radius its boxes are grown by. */
   const bool grid_serves = entry->num_surface == 0 || radius <= entry->radius;
-  const bool beam_serves = entry->num_volume == 0 || radius <= entry->radius;
+  const bool beam_serves = entry->num_volume == 0 || radius <= entry->beam_radius;
   if (!grid_serves || !beam_serves) {
     const double start = time_dt();
     const size_t num_surface = entry->num_surface;
@@ -1714,11 +1778,11 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
         return -1;
       }
     }
-    stats.build_time = time_dt() - start;
+    stats.build_time += time_dt() - start;
     LOG_TRACE << "Caustic photons (GPU): pass " << emit.pass << " from the map cache, its "
               << (grid_serves ? "" : "grid ") << (beam_serves ? "" : "beam ")
-              << "built again for radius " << radius << " (kept for " << entry->radius << ") in "
-              << stats.build_time << " s";
+              << "built again for radius " << radius << " (kept for " << entry->radius << ", "
+              << entry->beam_radius << ") in " << stats.build_time << " s";
   }
   PhotonCausticsPass::set_map_gather_radius(map, radius);
   map.caustic_pixels = caustic_pixels_pointer(int(emit.pass));
@@ -2509,6 +2573,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     entry.map = map;
     entry.map.caustic_pixels = nullptr;
     entry.radius = map.radius;
+    entry.beam_radius = map.radius;
     entry.num_surface = num_surface;
     entry.num_volume = num_beam;
     entry.num_volume_stored = num_volume;
@@ -2548,6 +2613,8 @@ void PhotonCausticsGPU::use_maps(const int first_sample)
   for (int i = 0; i < num_maps_; i++) {
     maps_.data()[i].gather_mode = gather_mode;
     maps_.data()[i].gather_coop_min = gather_coop_min;
+    /* The gather's subset (photon_gather_subset()), as the CPU's map has it. */
+    maps_.data()[i].gather_cap = PhotonCausticsPass::gather_cap(maps_.data()[i].num_photons);
   }
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);

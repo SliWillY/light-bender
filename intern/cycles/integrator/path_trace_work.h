@@ -231,6 +231,8 @@ class PathTraceWork {
   virtual int photon_add_cached_map(const KernelPhotonEmit & /*emit*/,
                                     int /*num_paths*/,
                                     float /*radius*/,
+                                    bool /*keep_rebuilt*/,
+                                    bool /*rebuild_coarse*/,
                                     PhotonPassGPUStats & /*stats*/)
   {
     return -1;

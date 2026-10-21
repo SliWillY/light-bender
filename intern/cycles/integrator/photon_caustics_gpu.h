@@ -83,13 +83,18 @@ class PhotonCausticsGPU {
    * structure) built again for `radius` from the kept photons in the call's map memory. Returns 1
    * if added (stats.num_volume: the volume photons the pass stored, for the volume budget), 0 if
    * the call's map memory has no room beside its other maps (the next call's first map), -1 if
-   * the pass isn't kept or can't be added (trace it). */
+   * the pass isn't kept or can't be added (trace it). With keep_rebuilt (the final resolution
+   * divider) a grid built again is built into the kept map's own memory and kept
+   * (PHOTON_CACHE_HEADROOM), and with rebuild_coarse also a grid too coarse for `radius`
+   * (PHOTON_CACHE_COARSE): stats.num_rebuilt. */
   void cache_begin(uint64_t generation);
   bool cache_wants(int pass) const;
   bool cache_has(const KernelPhotonEmit &emit, int num_paths) const;
   int add_cached_map(const KernelPhotonEmit &emit,
                      int num_paths,
                      float radius,
+                     bool keep_rebuilt,
+                     bool rebuild_coarse,
                      PhotonPassGPUStats &stats);
 
   /* The maps of one render call. begin_maps() drops the last call's. build_map() builds the grid
@@ -477,7 +482,9 @@ class PhotonCausticsGPU {
     int num_paths = 0;
     float volume_store_probability = 1.0f;
     KernelPhotonMap map;
+    /* The radii the grid and the beam's acceleration structure were built for. */
     float radius = 0.0f;
+    float beam_radius = 0.0f;
     size_t num_surface = 0;
     size_t num_volume = 0;
     size_t num_volume_stored = 0;

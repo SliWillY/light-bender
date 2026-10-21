@@ -85,6 +85,9 @@ struct PhotonGatherDeferred {
   int sample;
   int pixel_index;
   PhotonGatherBounces camera;
+  /* The random number of the query's subset (photon_gather_subset()), if its cells hold more than
+   * the map's gather_cap records. */
+  float subset_rand;
 };
 
 /* The slot travels as the KernelGlobals pointer from integrator_shade_surface_photon() through the
@@ -114,6 +117,9 @@ struct PhotonFastQuery {
   PhotonGatherBounces camera;
   uint begin[8];
   uint end[8];
+  /* The records visited (photon_gather_subset()): every stride-th from offset. */
+  uint stride;
+  uint offset;
 };
 
 /* Whether any block of 8^3 cells that the gather around P visits holds a surface photon. */
@@ -238,22 +244,28 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
       __fmul_rn(power.x, ratio), __fmul_rn(power.y, ratio), __fmul_rn(power.z, ratio));
 }
 
-/* Partial j of the query's sum: the compensated sum, in record order, of its records r with
- * r mod 32 = j (r counts the records of its cells in slot order). */
+/* Partial j of the query's sum: the compensated sum, in record order, of its visited records i
+ * (counted among the visited ones: record r = offset + stride i of its cells' records in slot
+ * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. */
 ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonFastQuery *q,
                                                        const uint j)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
-  uint r = 0;
+  const uint step = 32u * q->stride;
+  const uint first = q->offset + q->stride * j;
+  uint base = 0;
 #  pragma unroll
   for (int s = 0; s < 8; s++) {
     const uint end = q->end[s];
-    for (uint k = q->begin[s] + ((j - r) & 31u); k < end; k += 32u) {
+    const uint len = end - q->begin[s];
+    const uint skip = (q->stride == 1u) ? ((j - base) & 31u) :
+                                          photon_gather_subset_first(base, first, step, len);
+    for (uint k = q->begin[s] + skip; k < end; k += step) {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
     }
-    r += end - q->begin[s];
+    base += len;
   }
   return photon_gather_sum_get(&sum);
 }
@@ -332,7 +344,7 @@ ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFas
                                                      const uint num_records)
 {
   PhotonPairwiseSum tree;
-  if (num_records <= 32u) {
+  if (num_records <= 32u && q->stride == 1u) {
     /* One record per partial: the partial is 0 + its term, as its compensated sum gives it. */
     uint p = 0;
 #  pragma unroll
@@ -355,12 +367,18 @@ ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private Photo
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
+  uint base = 0;
 #  pragma unroll
   for (int s = 0; s < 8; s++) {
-    for (uint k = q->begin[s]; k < q->end[s]; k++) {
+    const uint len = q->end[s] - q->begin[s];
+    for (uint k = q->begin[s] + photon_gather_subset_first(base, q->offset, q->stride, len);
+         k < q->end[s];
+         k += q->stride)
+    {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
     }
+    base += len;
   }
   return photon_gather_sum_get(&sum);
 }
@@ -398,6 +416,8 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
     b->begin[s] = __shfl_sync(full, q->begin[s], src);
     b->end[s] = __shfl_sync(full, q->end[s], src);
   }
+  b->stride = __shfl_sync(full, q->stride, src);
+  b->offset = __shfl_sync(full, q->offset, src);
 }
 
 /* Write a deferred gather's sum S, as photon_gather_write() writes photon_gather()'s result
@@ -483,6 +503,12 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
   if (num_records == 0u) {
     return true;
   }
+  /* A subset of the records if they are too many (photon_gather_subset()). */
+  const bool capped = (map->gather_cap > 0u && num_records > map->gather_cap);
+  const float subset_rand = capped ? photon_gather_subset_rand(kg, state) : 0.0f;
+  const PhotonGatherSubset subset = photon_gather_subset(num_records, map->gather_cap, subset_rand);
+  q.stride = subset.stride;
+  q.offset = subset.offset;
   if (mode == PHOTON_GATHER_MODE_WARP ||
       (mode == PHOTON_GATHER_MODE_AUTO && num_records > map->gather_coop_min))
   {
@@ -503,13 +529,15 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     d->sample = INTEGRATOR_STATE(state, path, sample);
     d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
     d->camera = *camera;
+    d->subset_rand = subset_rand;
     return true;
   }
   /* Few records: here, by this thread. */
   const float3 S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
                                                        photon_fast_sum_thread(&q, num_records);
+  /* The subset's weight (exactly the sum without a subset). */
   photon_fast_write(map,
-                    S,
+                    S * float(q.stride),
                     weight,
                     throughput,
                     uint32_t(INTEGRATOR_STATE(state, path, visibility)),
@@ -547,6 +575,10 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     q.camera = d->camera;
     num_records = photon_fast_query_ranges(&q);
     mode = q.map->gather_mode;
+    const PhotonGatherSubset subset = photon_gather_subset(
+        num_records, q.map->gather_cap, d->subset_rand);
+    q.stride = subset.stride;
+    q.offset = subset.offset;
   }
   else {
     /* Never a source of the broadcasts below; set so that every lane offers defined values. */
@@ -560,6 +592,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     for (int s = 0; s < 8; s++) {
       q.begin[s] = q.end[s] = 0u;
     }
+    q.stride = 1u;
+    q.offset = 0u;
   }
 
   /* The warp's queries with many records, gathered together in lane order. Without a full warp
@@ -583,7 +617,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
                                             photon_fast_sum_thread(&q, num_records);
   }
-  photon_gather_deferred_write(d, S);
+  /* The subset's weight (exactly the sum without a subset). */
+  photon_gather_deferred_write(d, S * float(q.stride));
 }
 
 /* --------------------------------------------------------------------------------------------

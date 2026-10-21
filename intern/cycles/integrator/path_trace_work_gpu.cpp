@@ -1518,9 +1518,13 @@ bool PathTraceWorkGPU::photon_cache_has(const KernelPhotonEmit &emit, const int 
 int PathTraceWorkGPU::photon_add_cached_map(const KernelPhotonEmit &emit,
                                             const int num_paths,
                                             const float radius,
+                                            const bool keep_rebuilt,
+                                            const bool rebuild_coarse,
                                             PhotonPassGPUStats &stats)
 {
-  return photon_caustics_ ? photon_caustics_->add_cached_map(emit, num_paths, radius, stats) : -1;
+  return photon_caustics_ ? photon_caustics_->add_cached_map(
+                                emit, num_paths, radius, keep_rebuilt, rebuild_coarse, stats) :
+                            -1;
 }
 
 void PathTraceWorkGPU::photon_begin_device_maps()

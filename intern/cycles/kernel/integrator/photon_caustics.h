@@ -298,10 +298,23 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
           passes->throughput, light, map->inv_kernel_area, passes->intensity));
 }
 
+/* The random number of a camera vertex's gather subset (photon_gather_subset()): from the camera
+ * path's own sequence, scrambled away from stock's dimensions. */
+ccl_device_inline float photon_gather_subset_rand(KernelGlobals kg, ConstIntegratorState state)
+{
+  RNGState rng_state;
+  path_state_rng_load(state, &rng_state);
+  path_state_rng_scramble(&rng_state, 0x2c1f8e3b);
+  return path_state_rng_1D(kg, &rng_state, PRNG_SURFACE_BSDF);
+}
+
 /* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. With
- * use_passes, also the light passes' split and the light groups (PhotonGatherPasses). */
+ * use_passes, also the light passes' split and the light groups (PhotonGatherPasses). With more
+ * records in the query's cells than the map's gather_cap, a subset of them
+ * (photon_gather_subset()). */
 template<bool use_passes>
 ccl_device Spectrum photon_gather(KernelGlobals kg,
+                                  ConstIntegratorState state,
                                   ccl_private ShaderData *sd,
                                   const ccl_global KernelPhotonMap *map,
                                   const ccl_private PhotonGatherBounces *camera,
@@ -342,17 +355,39 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
+  uint begins[8];
+  uint ends[8];
+  uint num_records = 0;
   for (int s = 0; s < num_slots; s++) {
 #ifdef __KERNEL_GPU__
     /* Without the GPU grid's occupancy bits (PHOTON_GRID_OCCUPIED). */
-    const uint begin = map->cell_start[slots[s]] & PHOTON_GRID_START_MASK;
-    const uint end = map->cell_start[slots[s] + 1] & PHOTON_GRID_START_MASK;
+    begins[s] = map->cell_start[slots[s]] & PHOTON_GRID_START_MASK;
+    ends[s] = map->cell_start[slots[s] + 1] & PHOTON_GRID_START_MASK;
 #else
     /* The CPU's grid has no occupancy bits: its starts use all 32 bits. */
-    const uint begin = map->cell_start[slots[s]];
-    const uint end = map->cell_start[slots[s] + 1];
+    begins[s] = map->cell_start[slots[s]];
+    ends[s] = map->cell_start[slots[s] + 1];
 #endif
-    for (uint k = begin; k < end; k++) {
+    num_records += ends[s] - begins[s];
+  }
+  /* A subset of the records if they are too many, each weighted by the stride (an exact 1
+   * otherwise). */
+  const PhotonGatherSubset subset = photon_gather_subset(
+      num_records,
+      map->gather_cap,
+      (map->gather_cap > 0u && num_records > map->gather_cap) ?
+          photon_gather_subset_rand(kg, state) :
+          0.0f);
+  const float subset_weight = float(subset.stride);
+
+  uint base = 0;
+  for (int s = 0; s < num_slots; s++) {
+    const uint begin = begins[s];
+    const uint end = ends[s];
+    const uint len = end - begin;
+    const uint skip = photon_gather_subset_first(base, subset.offset, subset.stride, len);
+    base += len;
+    for (uint k = begin + skip; k < end; k += subset.stride) {
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
       const float3 d = photon_record_P(photon) - P;
       const float dist_sq = dot(d, d);
@@ -435,7 +470,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       photon_gather_sum_add(&L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
 
       if (use_passes) {
-        const float weight = pdf_diffuse / (pdf_all * cos_g);
+        const float weight = pdf_diffuse / (pdf_all * cos_g) * subset_weight;
         if (passes->split) {
           photon_gather_sum_add(&passes->diffuse, split_eval.diffuse * weight * power);
           photon_gather_sum_add(&passes->glossy, split_eval.glossy * weight * power);
@@ -448,7 +483,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
-  return photon_gather_sum_get(&L) * map->inv_kernel_area;
+  /* The subset's weight on the sum (exactly the sum without a subset). */
+  return photon_gather_sum_get(&L) * (map->inv_kernel_area * subset_weight);
 }
 
 /* Write gathered light to the light passes, always the Indirect ones (the camera path connects to
@@ -663,8 +699,8 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     return;
   }
 #endif
-  const Spectrum L = use_passes ? photon_gather<true>(kg, sd, map, &camera, &passes) :
-                                  photon_gather<false>(kg, sd, map, &camera, nullptr);
+  const Spectrum L = use_passes ? photon_gather<true>(kg, state, sd, map, &camera, &passes) :
+                                  photon_gather<false>(kg, state, sd, map, &camera, nullptr);
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
 }
 

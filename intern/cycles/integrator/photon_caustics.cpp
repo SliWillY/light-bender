@@ -1036,6 +1036,21 @@ void PhotonCausticsPass::set_map_radius(KernelPhotonMap &map, const float radius
   map.radius = radius;
 }
 
+uint PhotonCausticsPass::gather_cap(const size_t num_surface)
+{
+  /* CYCLES_PHOTON_GATHER_CAP=K: at most K records per gather, 0 for no limit (debug setting). */
+  static const int fixed_cap = [] {
+    const char *value = getenv("CYCLES_PHOTON_GATHER_CAP");
+    return value ? std::max(atoi(value), 0) : -1;
+  }();
+  if (fixed_cap >= 0) {
+    return (fixed_cap > 0) ? uint(std::max(fixed_cap, PHOTON_GATHER_CAP_MIN)) : 0u;
+  }
+  const size_t cap = std::max(size_t(PHOTON_GATHER_CAP_MIN),
+                              num_surface / PHOTON_GATHER_CAP_SHARE);
+  return uint(std::min(cap, size_t(UINT_MAX)));
+}
+
 void PhotonCausticsPass::set_map_gather_radius(KernelPhotonMap &map, const float radius)
 {
   map.radius_sq = radius * radius;
@@ -1128,6 +1143,7 @@ void PhotonCausticsPass::build(vector<KernelPhoton> &photons,
   kernel_map_.photons = photons_.data();
   kernel_map_.cell_start = cell_start_.data();
   kernel_map_.num_photons = uint(photons_.size());
+  kernel_map_.gather_cap = gather_cap(photons_.size());
   kernel_map_.radius_sq = radius * radius;
   kernel_map_.inv_kernel_area = 1.0f / (M_PI_F * radius * radius);
   kernel_map_.half_thickness = PHOTON_GATHER_HALF_THICKNESS * radius;
