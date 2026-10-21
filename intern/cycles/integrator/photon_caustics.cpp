@@ -952,7 +952,13 @@ void PhotonCausticsPass::update_volume_budget(const int pass,
                                               const int max_volume_bounces,
                                               const size_t previous_num_volume)
 {
-  const double budget = double(PHOTON_VOLUME_BUDGET_PER_PATH) * double(num_paths);
+  /* CYCLES_PHOTON_VOLUME_BUDGET: that many volume photons per path instead (a debug setting, to
+   * test scenes where the budget binds after the first pass). */
+  static const double per_path = []() {
+    const char *value = getenv("CYCLES_PHOTON_VOLUME_BUDGET");
+    return (value && *value) ? std::max(atof(value), 1e-6) : double(PHOTON_VOLUME_BUDGET_PER_PATH);
+  }();
+  const double budget = per_path * double(num_paths);
   double expected = (pass == 1) ? double(num_paths) * double(max(max_volume_bounces, 1)) :
                                   double(previous_num_volume) / double(volume_store_probability_);
   if (pass != 1 && volume_budget_paths_ > 0 && num_paths != volume_budget_paths_) {

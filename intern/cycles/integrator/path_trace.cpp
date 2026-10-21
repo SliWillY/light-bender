@@ -1002,16 +1002,24 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   int num_rendered = 0;
   int num_calls = 0;
 
-  /* The map cache (photon_cache_begin()). The radius follows the resolution divider: the same in
-   * divided pixels (the auto radius is the full resolution's, photon_caustics_auto_radius()).
-   * Above the final divider (the viewport starting again after a change) a pass that isn't kept
-   * traces Photons / divider^2 paths, the same per divided pixel, and isn't kept. */
+  /* The map cache (photon_cache_begin()). With Radius Mode Auto the radius follows the resolution
+   * divider: the same in rendered pixels (the auto radius is the full resolution's,
+   * photon_caustics_auto_radius()), so also the viewport's Pixel Size and the DLSS upscale. A Fixed
+   * radius is in metres: as in a final render, only scaled by the divider over the final one while
+   * the viewport starts again after a change (navigation), with fewer paths then. Above the final
+   * divider a pass that isn't kept traces Photons / divider^2 paths, the same per divided pixel, and
+   * isn't kept. */
   photon_cache_begin(photon_caustics_params_.cache_generation);
   const float divider = max(render_work.resolution_divider, 1.0f);
   const float navigation = max(render_work.denoised_resolution_divider /
                                    float(max(render_scheduler_.get_pixel_size(), 1)),
                                1.0f);
   const bool final_divider = navigation <= 1.0f;
+  const float radius_scale = radius_auto ? divider : navigation;
+  LOG_DEBUG << "Caustic photons: radius x " << radius_scale << " (Radius Mode "
+            << (radius_auto ? "Auto, the resolution divider " : "Fixed, the navigation divider ")
+            << (radius_auto ? divider : navigation) << "), pass " << first_pass << "'s radius "
+            << string_printf("%.9g", photon_caustics_pass_radius(first_pass) * radius_scale);
   const auto navigation_paths = [&](const int pass_paths) {
     return final_divider ? pass_paths :
                            max(int(double(pass_paths) / double(navigation * navigation)), 1);
@@ -1035,9 +1043,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* The emitter arrays are uploaded before the work's first trace. */
   bool emitters_uploaded = false;
   PhotonPassGPUStats stats;
-  /* The volume photons of the device's last pass, for the next pass's volume budget (on the CPU
-   * the host map's). Each pass's map is built before the next pass is traced. */
-  size_t device_last_volume = 0;
+  /* The volume budget of a pass follows the volume photons its previous pass stored
+   * (photon_last_volume_, one count for both devices, kept across works): each pass's map is built
+   * (or a kept one added) before the next pass's budget is set, so a pass's volume photons don't
+   * depend on where the scheduler's works begin (render timing). */
   for (int i = 0; map_on_device && i < num_samples;) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
@@ -1061,7 +1070,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         else {
           pass_paths = photon_pass_paths(pass);
           photon_caustics_pass_.update_volume_budget(
-              pass, pass_paths, max_volume_bounces, device_last_volume);
+              pass, pass_paths, max_volume_bounces, photon_last_volume_);
           emit = photon_caustics_pass_.emit_params(pass, sample, scene_seed, pass_paths);
         }
         device_pass_waiting = false;
@@ -1071,7 +1080,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                           photon_cache_first_radius(pass, emit);
         if (kept) {
           const int added = path_trace_work->photon_add_cached_map(
-              emit, pass_paths, photon_caustics_pass_radius(pass) * divider, stats);
+              emit, pass_paths, photon_caustics_pass_radius(pass) * radius_scale, stats);
           if (added == 0) {
             /* No room beside the call's other maps (a grid built again): the next call's. */
             device_pass_waiting = true;
@@ -1081,7 +1090,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             break;
           }
           if (added > 0) {
-            device_last_volume = stats.num_volume;
+            photon_last_volume_ = stats.num_volume;
             min_volume_store_probability = min(min_volume_store_probability,
                                                emit.volume_store_probability);
             num_stored += stats.num_stored;
@@ -1115,7 +1124,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                 !emitters_uploaded,
                 trace_paths,
                 photon_caustics_pass_.map_params(
-                    first_auto ? 1.0f : photon_caustics_pass_radius(pass) * divider),
+                    first_auto ? 1.0f : photon_caustics_pass_radius(pass) * radius_scale),
                 stats,
                 cache))
         {
@@ -1135,7 +1144,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             photon_cache_positions_valid_ = true;
           }
           path_trace_work->photon_set_device_pending_radius(photon_caustics_pass_radius(pass) *
-                                                            divider);
+                                                            radius_scale);
         }
       }
       if (!path_trace_work->photon_build_device_map(stats)) {
@@ -1145,7 +1154,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         break;
       }
       device_pass_waiting = false;
-      device_last_volume = stats.num_volume;
+      photon_last_volume_ = stats.num_volume;
       num_stored += stats.num_stored;
       num_stored_volume += stats.num_volume;
       num_capped += stats.num_capped;
@@ -1162,8 +1171,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                 << " photons per path";
       if (stats.num_volume != 0) {
         LOG_TRACE << "Caustic photon pass " << pass << " (GPU): " << stats.num_volume
-                  << " of them volume photons, beam AS in " << stats.accel_time
-                  << " s (part of the grid's time), " << stats.accel_bytes << " bytes";
+                  << " of them volume photons (stored with probability "
+                  << photon_caustics_pass_.volume_store_probability() << "), beam AS in "
+                  << stats.accel_time << " s (part of the grid's time), " << stats.accel_bytes
+                  << " bytes";
       }
       if (stats.num_dropped != 0 && !photon_caustics_dropped_logged_) {
         /* The photon memory holds fewer photons than the pass stores: its first paths are kept,
@@ -1242,7 +1253,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (kept != nullptr && photon_cache_first_radius(pass, emit)) {
       /* A kept map: as it is up to the radius its grids were built for, else built again from its
        * photons (the same photons, in another order within a slot than a pass traced now). */
-      const float radius = photon_caustics_pass_radius(pass) * divider;
+      const float radius = photon_caustics_pass_radius(pass) * radius_scale;
       if (radius <= kept->radius) {
         photon_cpu_cache_map_ = kept->map.map;
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
@@ -1339,11 +1350,16 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         fclose(f);
       }
     }
-    const float radius = photon_caustics_pass_radius(pass) * divider;
+    const float radius = photon_caustics_pass_radius(pass) * radius_scale;
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale);
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     photon_last_volume_ = photon_caustics_pass_.kernel_map()->num_volume_photons;
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
+    if (photon_last_volume_ != 0) {
+      LOG_TRACE << "Caustic photon pass " << pass << ": " << photon_last_volume_
+                << " of them volume photons (stored with probability "
+                << emit.volume_store_probability << ")";
+    }
     if (cache) {
       photon_cpu_cache_store(emit, trace_paths, radius, intensity_scale);
     }
