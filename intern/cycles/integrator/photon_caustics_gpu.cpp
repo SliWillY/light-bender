@@ -864,7 +864,12 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   device_emit.volume_keys = nullptr;
   device_emit.volume_coeffs = nullptr;
   device_emit.num_volume_slots = 0;
-  if (emit.num_volume_slots != 0) {
+  /* Debug setting CYCLES_PHOTON_VOLUME_TABLE=0: every segment evaluates its volumes. */
+  static const bool use_volume_table = [] {
+    const char *value = getenv("CYCLES_PHOTON_VOLUME_TABLE");
+    return value == nullptr || atoi(value) != 0;
+  }();
+  if (emit.num_volume_slots != 0 && use_volume_table) {
     const int num_slots = int(emit.num_volume_slots);
     photon_upload(queue_, volume_keys_, emit.volume_keys, num_slots);
     if (volume_coeffs_.data_size < size_t(num_slots)) {
