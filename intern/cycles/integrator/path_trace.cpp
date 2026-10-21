@@ -1114,7 +1114,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         }
         min_volume_store_probability = min(min_volume_store_probability,
                                            photon_caustics_pass_.volume_store_probability());
-        const bool cache = !kept && final_divider &&
+        const bool cache = photon_caustics_params_.use_cache && !kept && final_divider &&
                            trace_paths == photon_caustics_params_.num_photons &&
                            path_trace_work->photon_cache_wants(pass);
         /* With Radius Mode Auto pass 1 is traced before its radius is known: a placeholder. */
@@ -1289,7 +1289,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     min_volume_store_probability = min(min_volume_store_probability,
                                        photon_caustics_pass_.volume_store_probability());
-    const bool cache = final_divider && trace_paths == photon_caustics_params_.num_photons &&
+    const bool cache = photon_caustics_params_.use_cache && final_divider &&
+                       trace_paths == photon_caustics_params_.num_photons &&
                        photon_cpu_cache_wants(pass);
     photon_caustics_buffer_.clear();
     /* Paths that ended with light left to store, having stored as many photons as one path can. */

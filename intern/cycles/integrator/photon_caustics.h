@@ -104,11 +104,16 @@ struct PhotonCausticsParams {
    * whenever a pass's photons can differ (the scene, these settings, the seed, the camera with
    * motion blur), so that the maps cached under another are never used. */
   uint64_t cache_generation = 0;
+  /* Whether the map cache can be reused, so whether it keeps maps: in interactive (viewport)
+   * sessions, and in final renders with more than one tile (Session). A single-tile final render
+   * never renders a pass twice (a Persistent Data re-render re-syncs the scene: a new generation),
+   * so it keeps no maps and takes no memory for them. */
+  bool use_cache = true;
 };
 
 /* The photon map cache (M3 design §3): the maps of a scene state's first passes are kept, so a
- * render that starts again after a camera move (every viewport navigation step), a re-render with
- * Persistent Data, or the next tile reuses them instead of tracing them again. At most this many
+ * render that starts again after a camera move (every viewport navigation step) or the next tile
+ * reuses them instead of tracing them again (PhotonCausticsParams::use_cache). At most this many
  * passes, by default PHOTON_CACHE_MAX_PASSES; CYCLES_PHOTON_CACHE=N sets N (0: no cache, a debug
  * setting for comparisons). The memory for them sets how many are kept, at least
  * PHOTON_CACHE_MIN_PASSES where it allows. */

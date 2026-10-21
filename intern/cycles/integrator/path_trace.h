@@ -253,7 +253,8 @@ class PathTrace {
   /* The photon map cache (M3 design §3, PhotonCausticsParams::cache_generation): the maps of the
    * first passes of a scene state are kept (on the GPU by PhotonCausticsGPU, on the CPU here), and
    * a render that starts again while only the camera changed (viewport navigation, the resolution
-   * divider's steps), a Persistent Data re-render or the next tile reuses them. A pass is kept when
+   * divider's steps) or the next tile reuses them; only where they can be reused
+   * (PhotonCausticsParams::use_cache: not in a single-tile final render). A pass is kept when
    * traced at the final resolution divider with Photons paths; while the divider is above it (the
    * scene being edited) a pass that isn't kept traces Photons / divider^2 paths and isn't kept.
    * photon_cache_begin() drops what another generation kept. photon_cache_first_radius(): for a

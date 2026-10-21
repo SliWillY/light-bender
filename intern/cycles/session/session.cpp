@@ -388,6 +388,7 @@ RenderWork Session::run_update_for_next_iteration()
       }
     }
     photon_caustics_params.cache_generation = photon_cache_generation_;
+    photon_caustics_params.use_cache = !params.background || tile_manager_.has_multiple_tiles();
     path_trace_->set_photon_caustics_params(photon_caustics_params);
   }
 
