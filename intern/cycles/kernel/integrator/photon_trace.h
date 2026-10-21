@@ -823,8 +823,8 @@ struct PhotonLight {
    * Camera paths get its light by BSDF-sampled rays that leave the scene, if the world is visible
    * to their ray type, and by light sampling only with SHADER_USE_MIS. */
   bool is_world;
-  /* A point or spot light of radius 0, or a sun of angle 0: camera paths reach it by light
-   * sampling only. */
+  /* A point or spot light of radius 0, a sun of angle 0, or a collimated area light (Spread below
+   * PHOTON_SPREAD_COLLIMATED): camera paths reach it by light sampling only. */
   bool is_delta;
   /* A sun: camera paths see it at distance FLT_MAX. */
   bool is_distant;
@@ -1023,15 +1023,78 @@ ccl_device float photon_aim_pdf(const ccl_private KernelPhotonEmit *emit,
   return (total > 0.0f) ? float(count) / total : 0.0f;
 }
 
+/* Area light Spread (stock: area_light_spread_attenuation(), Light::copy_to_kernel()'s
+ * tan_half_spread and normalize_spread): the radiance toward D is the light's at full spread times
+ * max((T - tan theta) normalize_spread, 0), theta being D's angle to the light's normal and
+ * T = tan(Spread / 2). The light emits only inside the cone of half angle Spread / 2, and with
+ * Spread 0 it is a beam along its normal, which light sampling treats as a delta (area_light_eval()
+ * with tan_half_spread 0: the closest point of the light, attenuation pi, pdf 1). Photons sample
+ * their direction inside the cone with a density close to the radiance times the cosine, so that
+ * their weights barely vary at any spread (sampling the hemisphere, nearly all of a narrow
+ * spread's photons carried nothing and the rare others were fireflies):
+ *
+ * - T <= 1 (Spread up to 90 degrees): a point in the plane at unit distance along the normal, at
+ *   radius t = tan theta with an area density proportional to T - t on the disk of radius T (radial
+ *   CDF 3u^2 - 2u^3 in u = t / T, inverted in closed form). In solid angle
+ *   pdf = 3 (T - t) (1 + t^2)^(3/2) / (pi T^3), so radiance * cos / pdf is proportional to
+ *   1 / (1 + t^2)^2, within [1/4, 1].
+ * - T > 1: cosine-weighted inside the cone, pdf = cos / (pi sin^2(Spread / 2)); the weight is
+ *   proportional to T - tan theta.
+ * - Spread 180 degrees: the cosine-weighted hemisphere (PHOTON_EMIT_COSINE), as before.
+ * - Below PHOTON_SPREAD_COLLIMATED (Spread under about 0.01 degrees, where the beam spreads by less
+ *   than 0.1 mm per metre): exactly along the normal, with the beam's flux, as light sampling gives
+ *   a surface such a light lights (photon_emit_area_light_spread()). The spread's normalization
+ *   keeps the light's flux at every spread, so the caustic's energy is continuous toward 0. */
+#define PHOTON_SPREAD_COLLIMATED 1e-4f
+
+ccl_device_inline float3 photon_spread_direction_sample(const float3 N,
+                                                        const float T,
+                                                        const float2 rand)
+{
+  float3 X;
+  float3 Y;
+  make_orthonormals(N, &X, &Y);
+  const float phi = M_2PI_F * rand.y;
+  const float3 radial = cosf(phi) * X + sinf(phi) * Y;
+  if (T <= 1.0f) {
+    const float u = saturatef(
+        0.5f - sinf(asinf(clamp(1.0f - 2.0f * rand.x, -1.0f, 1.0f)) * (1.0f / 3.0f)));
+    return normalize(N + radial * (T * u));
+  }
+  const float sin_sq = 1.0f / (1.0f + sqr(1.0f / T));
+  const float s_sq = sin_sq * rand.x;
+  return radial * sqrtf(s_sq) + N * safe_sqrtf(1.0f - s_sq);
+}
+
+ccl_device_inline float photon_spread_direction_pdf(const float3 N, const float T, const float3 D)
+{
+  if (!(dot(D, N) > 0.0f)) {
+    return 0.0f;
+  }
+  /* tan theta as area_light_spread_attenuation() computes it, so that T - t is the radiance's. */
+  const float t = tan_angle(D, N);
+  if (!(t < T)) {
+    return 0.0f;
+  }
+  if (T <= 1.0f) {
+    const float s = 1.0f + sqr(t);
+    return 3.0f * (T - t) * s * sqrtf(s) / (M_PI_F * T * T * T);
+  }
+  const float sin_sq = 1.0f / (1.0f + sqr(1.0f / T));
+  return dot(D, N) * M_1_PI_F / sin_sq;
+}
+
 /* A light's own direction sampling: cosine-weighted about N (area lights), uniform on the sphere
- * (point lights), uniform in the cone of directions whose cosine to N is at least cos_cone
- * (spot lights), or cosine-weighted on both sides of the surface, |cos| / (2 pi) (emissive
- * triangles, which emit on both sides unless their shader says otherwise). */
+ * (point lights), uniform in the cone of directions whose cosine to N is at least `cone` (spot
+ * lights), cosine-weighted on both sides of the surface, |cos| / (2 pi) (emissive triangles, which
+ * emit on both sides unless their shader says otherwise), or inside an area light's spread, `cone`
+ * being the tangent of its half angle (photon_spread_direction_sample()). */
 enum PhotonEmitDirection {
   PHOTON_EMIT_COSINE,
   PHOTON_EMIT_SPHERE,
   PHOTON_EMIT_CONE,
   PHOTON_EMIT_COSINE_TWO_SIDED,
+  PHOTON_EMIT_SPREAD,
 };
 
 ccl_device_inline float3 photon_emit_direction_sample(const PhotonEmitDirection type,
@@ -1046,6 +1109,9 @@ ccl_device_inline float3 photon_emit_direction_sample(const PhotonEmitDirection 
   }
   else if (type == PHOTON_EMIT_SPHERE) {
     D = sample_uniform_sphere(rand);
+  }
+  else if (type == PHOTON_EMIT_SPREAD) {
+    D = photon_spread_direction_sample(N, cos_cone, rand);
   }
   else if (type == PHOTON_EMIT_COSINE_TWO_SIDED) {
     /* A side, then cosine-weighted about that side's normal. */
@@ -1073,6 +1139,9 @@ ccl_device_inline float photon_emit_direction_pdf(const PhotonEmitDirection type
   }
   if (type == PHOTON_EMIT_COSINE_TWO_SIDED) {
     return fabsf(dot(D, N)) * M_1_2PI_F;
+  }
+  if (type == PHOTON_EMIT_SPREAD) {
+    return photon_spread_direction_pdf(N, cos_cone, D);
   }
   const float one_minus_cos = 1.0f - cos_cone;
   return (one_minus_cos > 0.0f && dot(D, N) >= cos_cone) ? M_1_2PI_F / one_minus_cos : 0.0f;
@@ -1182,9 +1251,278 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   return pdf > 0.0f;
 }
 
+/* Aiming by position, for an area light whose spread cone is narrower than the casters look from
+ * it, where aimed directions would mostly leave the cone (photon_emit_area_light_spread()). The
+ * light's points are P = co + u Lu + v Lv with (u, v) in [-1/2, 1/2]^2 (the ellipse inscribed in
+ * it for an ellipse light), Lu and Lv its axes times their lengths. A ray from P at an angle below
+ * the half spread to the normal Ng goes at most z T across Ng while it advances z along it, and
+ * meets caster k's bounding sphere (centre c, radius r) only at z <= dot(c - co, Ng) + r + e, e
+ * being the light's extent along Ng (a sheared light's points lie off the plane through co): so
+ * such a P lies within R = r + (dot(c - co, Ng) + r + e) T of c across Ng. Those points of the
+ * light's plane fill an ellipse, whose box in (u, v) has the half widths R sqrt((G^-1)_uu) and
+ * R sqrt((G^-1)_vv), G being the Gram matrix of Lu and Lv projected across Ng; clipped to the light,
+ * it is caster k's box. With probability a the photon starts uniform in a box picked by its area,
+ * otherwise uniform on the light, and its density in (u, v) is
+ *
+ *   pdf(u, v) = (1 - a) U + a N(u, v) / sum_k A_k,
+ *
+ * U being 1 (4 / pi for an ellipse) inside the light, N(u, v) the number of boxes that hold the
+ * point and A_k their areas; a box's point outside an ellipse light emits nothing. Every point and
+ * direction of the cone that can meet a caster keeps a non-zero density, also with a = 1. */
+struct PhotonAreaAimFrame {
+  float3 co;
+  float3 Ng;
+  float3 Pu;
+  float3 Pv;
+  float guu;
+  float guv;
+  float gvv;
+  float det;
+  float extent;
+  float T;
+};
+
+ccl_device_inline void photon_area_aim_frame(const ccl_global KernelLight *klight,
+                                             const float T,
+                                             ccl_private PhotonAreaAimFrame *f)
+{
+  const float3 Ng = klight->area.dir;
+  const float3 Lu = klight->area.axis_u * klight->area.len_u;
+  const float3 Lv = klight->area.axis_v * klight->area.len_v;
+  f->co = klight->co;
+  f->Ng = Ng;
+  f->Pu = Lu - Ng * dot(Lu, Ng);
+  f->Pv = Lv - Ng * dot(Lv, Ng);
+  f->guu = dot(f->Pu, f->Pu);
+  f->guv = dot(f->Pu, f->Pv);
+  f->gvv = dot(f->Pv, f->Pv);
+  f->det = f->guu * f->gvv - sqr(f->guv);
+  f->extent = 0.5f * (fabsf(dot(Lu, Ng)) + fabsf(dot(Lv, Ng)));
+  f->T = T;
+}
+
+/* Caster k's distance along Ng from the light's farthest point, plus its radius: not positive if
+ * the caster lies wholly behind the light. */
+ccl_device_inline float photon_area_aim_depth(const ccl_private KernelPhotonEmit *emit,
+                                              const ccl_private PhotonAreaAimFrame *f,
+                                              const int k)
+{
+  return dot(float3(emit->casters[k].center) - f->co, f->Ng) + emit->casters[k].radius +
+         f->extent;
+}
+
+/* The tangent of the largest angle a caster in front of the light fills, seen from its centre:
+ * position aiming is used when the spread's half angle is below it. */
+ccl_device_inline float photon_area_aim_tan(const ccl_private KernelPhotonEmit *emit,
+                                            const ccl_private PhotonAreaAimFrame *f)
+{
+  float tan_max = 0.0f;
+  for (int k = 0; k < emit->num_casters; k++) {
+    if (!(photon_area_aim_depth(emit, f, k) > 0.0f)) {
+      continue;
+    }
+    const float r = emit->casters[k].radius;
+    const float dist_sq = len_squared(float3(emit->casters[k].center) - f->co);
+    if (!(dist_sq > sqr(r))) {
+      return FLT_MAX;
+    }
+    tan_max = fmaxf(tan_max, r / sqrtf(dist_sq - sqr(r)));
+  }
+  return tan_max;
+}
+
+/* Caster k's box (see above) as (u0, v0, u1, v1), and its area; 0 if it has none. */
+ccl_device_inline float photon_area_aim_box(const ccl_private KernelPhotonEmit *emit,
+                                            const ccl_private PhotonAreaAimFrame *f,
+                                            const int k,
+                                            ccl_private float4 *box)
+{
+  const float depth = photon_area_aim_depth(emit, f, k);
+  if (!(f->det > 0.0f) || !(depth > 0.0f)) {
+    return 0.0f;
+  }
+  const float R = emit->casters[k].radius + depth * f->T;
+  const float3 e = f->co - float3(emit->casters[k].center);
+  const float bu = dot(f->Pu, e);
+  const float bv = dot(f->Pv, e);
+  const float inv_det = 1.0f / f->det;
+  const float cu = (f->guv * bv - f->gvv * bu) * inv_det;
+  const float cv = (f->guv * bu - f->guu * bv) * inv_det;
+  const float hu = R * sqrtf(f->gvv * inv_det);
+  const float hv = R * sqrtf(f->guu * inv_det);
+  const float u0 = fmaxf(cu - hu, -0.5f);
+  const float u1 = fminf(cu + hu, 0.5f);
+  const float v0 = fmaxf(cv - hv, -0.5f);
+  const float v1 = fminf(cv + hv, 0.5f);
+  if (!(u0 < u1 && v0 < v1)) {
+    return 0.0f;
+  }
+  *box = make_float4(u0, v0, u1, v1);
+  return (u1 - u0) * (v1 - v0);
+}
+
+/* A point uniform on the light in (u, v): the square, or the ellipse inscribed in it. */
+ccl_device_inline float2 photon_area_uniform_uv(const bool is_ellipse, const float2 rand)
+{
+  return is_ellipse ? sample_uniform_disk(rand) * 0.5f :
+                      make_float2(rand.x - 0.5f, rand.y - 0.5f);
+}
+
+/* Emit a photon from an area light whose Spread is below 180 degrees (see
+ * PHOTON_SPREAD_COLLIMATED): its direction inside the spread cone (photon_spread_direction_sample()),
+ * or along the normal below PHOTON_SPREAD_COLLIMATED; with casters, the aiming mixture of
+ * directions (photon_emit_direction_aimed() with PHOTON_EMIT_SPREAD) where the cone is wider than
+ * the casters look from the light, else aiming by position (PhotonAreaAimFrame). */
+ccl_device bool photon_emit_area_light_spread(KernelGlobals kg,
+                                              IntegratorState state,
+                                              const ccl_private KernelPhotonEmit *emit,
+                                              const uint photon_index,
+                                              const ccl_private PhotonLight *light,
+                                              const float light_pdf,
+                                              const ccl_global KernelLight *klight,
+                                              const float T,
+                                              ccl_private Ray *ray,
+                                              ccl_private Spectrum *power)
+{
+  const bool collimated = (T < PHOTON_SPREAD_COLLIMATED);
+  const float a = light->aim_probability;
+  const bool is_ellipse = area_light_is_ellipse(&klight->area);
+  /* The density in (u, v) of a point uniform on the light. */
+  const float uniform_uv = is_ellipse ? 4.0f * M_1_PI_F : 1.0f;
+  const float2 rand_position = photon_rng_2D(emit, photon_index, PHOTON_RNG_POSITION);
+
+  PhotonAreaAimFrame frame;
+  bool aim_position = false;
+  float total = 0.0f;
+  if (a > 0.0f) {
+    photon_area_aim_frame(klight, T, &frame);
+    if (collimated || T < photon_area_aim_tan(emit, &frame)) {
+      aim_position = true;
+      for (int k = 0; k < emit->num_casters; k++) {
+        float4 box;
+        total += photon_area_aim_box(emit, &frame, k, &box);
+      }
+      if (!(total > 0.0f) && a >= 1.0f) {
+        /* Casters: Selected, and no point of the light reaches a caster in its cone. */
+        return false;
+      }
+    }
+  }
+
+  float2 uv;
+  float pdf_uv = uniform_uv;
+  if (aim_position && total > 0.0f) {
+    const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
+    int picked = -1;
+    if (rand_aim < a) {
+      /* The box where the cumulative area passes the target, or the last one with an area. */
+      const float target = rand_aim / a * total;
+      float sum = 0.0f;
+      float4 picked_box = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (int k = 0; k < emit->num_casters; k++) {
+        float4 box;
+        const float box_area = photon_area_aim_box(emit, &frame, k, &box);
+        if (box_area > 0.0f) {
+          picked = k;
+          picked_box = box;
+          sum += box_area;
+          if (target < sum) {
+            break;
+          }
+        }
+      }
+      uv = make_float2(picked_box.x + (picked_box.z - picked_box.x) * rand_position.x,
+                       picked_box.y + (picked_box.w - picked_box.y) * rand_position.y);
+      if (is_ellipse && sqr(uv.x) + sqr(uv.y) > 0.25f) {
+        return false;
+      }
+    }
+    else {
+      uv = photon_area_uniform_uv(is_ellipse, rand_position);
+    }
+    int count = 0;
+    for (int k = 0; k < emit->num_casters; k++) {
+      float4 box;
+      if (photon_area_aim_box(emit, &frame, k, &box) > 0.0f &&
+          (k == picked ||
+           (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w)))
+      {
+        count++;
+      }
+    }
+    pdf_uv = (1.0f - a) * uniform_uv + a * float(count) / total;
+  }
+  else {
+    /* The light's own sampling (also where every box is empty with a < 1). */
+    uv = photon_area_uniform_uv(is_ellipse, rand_position);
+  }
+  /* The light's area is len_u len_v times (u, v)'s (photon_area_light_area()). */
+  const float pdf_area = pdf_uv / (klight->area.len_u * klight->area.len_v);
+  const float3 P = klight->co + klight->area.axis_u * (klight->area.len_u * uv.x) +
+                   klight->area.axis_v * (klight->area.len_v * uv.y);
+
+  const float3 Ng = klight->area.dir;
+  float3 D = Ng;
+  float pdf_direction = 1.0f;
+  if (!collimated) {
+    const float2 rand_direction = photon_rng_2D(emit, photon_index, PHOTON_RNG_DIRECTION);
+    if (a == 0.0f || aim_position) {
+      D = photon_spread_direction_sample(Ng, T, rand_direction);
+      pdf_direction = photon_spread_direction_pdf(Ng, T, D);
+    }
+    else if (!photon_emit_direction_aimed(emit,
+                                          photon_index,
+                                          a,
+                                          P,
+                                          0.0f,
+                                          PHOTON_EMIT_SPREAD,
+                                          Ng,
+                                          T,
+                                          rand_direction,
+                                          &D,
+                                          &pdf_direction))
+    {
+      return false;
+    }
+  }
+  if (!(pdf_direction > 0.0f) || !(pdf_area > 0.0f)) {
+    return false;
+  }
+
+  /* Radiance leaving P in direction D, exactly as a camera path arriving along -D sees it; for
+   * the beam, what light sampling gives a surface it lights: eval_fac with the attenuation pi and
+   * pdf 1 (area_light_eval() with tan_half_spread 0), per unit area across the beam. */
+  float eval_fac;
+  float cos_light = 1.0f;
+  if (collimated) {
+    eval_fac = M_1_PI_F * fabsf(klight->area.invarea) * M_PI_F;
+  }
+  else {
+    cos_light = dot(D, Ng);
+    if (cos_light <= 0.0f) {
+      return false;
+    }
+    eval_fac = area_light_eval_from_intersection(klight, P + D, -D, 1.0f).eval_fac;
+  }
+  if (eval_fac == 0.0f) {
+    return false;
+  }
+  const float time = light->time;
+  Spectrum emission;
+  if (!photon_emit_shader_eval(kg, state, light, P, D, time, &emission)) {
+    return false;
+  }
+
+  *power = emission * (eval_fac * cos_light / (pdf_area * pdf_direction * light_pdf) *
+                       emit->inv_num_paths);
+
+  photon_emit_ray(ray, P, D, time);
+  return !is_zero(*power);
+}
+
 /* Emit a photon from an area light: uniform position, cosine-weighted direction (with casters, the
  * aiming mixture from that position). Returns false if the light emits nothing in the sampled
- * direction. */
+ * direction. Spread below 180 degrees: photon_emit_area_light_spread(). */
 ccl_device bool photon_emit_area_light(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
@@ -1201,6 +1539,18 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
     return false;
   }
   const float pdf_area = 1.0f / area;
+  if (klight->area.tan_half_spread != FLT_MAX) {
+    return photon_emit_area_light_spread(kg,
+                                         state,
+                                         emit,
+                                         photon_index,
+                                         light,
+                                         light_pdf,
+                                         klight,
+                                         klight->area.tan_half_spread,
+                                         ray,
+                                         power);
+  }
 
   const float3 half_u = klight->area.axis_u * (0.5f * klight->area.len_u);
   const float3 half_v = klight->area.axis_v * (0.5f * klight->area.len_v);
@@ -3981,6 +4331,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         kg, klight->shader_id, &constant_emission);
 
     if (klight->type == LIGHT_AREA) {
+      /* A collimated area light is a delta in direction, as a point light of radius 0 is in
+       * position: camera paths can't hit it through a mirror, and photons give its caustics. */
+      light.is_delta = (klight->area.tan_half_spread < PHOTON_SPREAD_COLLIMATED);
       if (!photon_emit_area_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
       {
         return 0;
