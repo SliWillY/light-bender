@@ -828,6 +828,10 @@ struct PhotonBeamQuery {
    * (photon_volume_record_g()), so that an anisotropy that varies in space is the photon's. */
   float t_start;
   Spectrum sigma_t;
+  /* The camera's scattering coefficient, for records whose power leaves it out
+   * (PHOTON_FLAG_VOLUME_CAMERA_SIGMA): the homogeneous segment's, or the chunk's where its phase
+   * functions are evaluated (photon_beam_chunk_phases()). */
+  Spectrum sigma_s;
   const ccl_private ShaderData *sd;
   const ccl_private ShaderVolumePhases *phases;
   const ccl_private float *walk_t;
@@ -861,6 +865,7 @@ ccl_device_inline void photon_beam_query_init(ccl_private PhotonBeamQuery *q,
   q->check_hash[1] = 0;
   q->t_start = 0.0f;
   q->sigma_t = zero_spectrum();
+  q->sigma_s = zero_spectrum();
   q->sd = nullptr;
   q->phases = nullptr;
   q->walk_t = nullptr;
@@ -932,7 +937,11 @@ ccl_device_inline void photon_beam_accumulate(KernelGlobals kg,
     return;
   }
   const float3 wi = photon_record_wi(record);
-  const Spectrum power = rgb_to_spectrum(photon_record_power(record));
+  Spectrum power = rgb_to_spectrum(photon_record_power(record));
+  if ((record.light_flags >> PHOTON_LIGHT_BITS) & PHOTON_FLAG_VOLUME_CAMERA_SIGMA) {
+    /* A Light Path node in a volume where it scattered: the camera's coefficient. */
+    power *= q->sigma_s;
+  }
   Spectrum term;
   if (q->walk_T != nullptr && q->chunk_single_hg && photon_volume_record_has_g(record)) {
     /* The camera's phase function is one Henyey-Greenstein lobe, and so was the photon's: with the
@@ -1057,13 +1066,15 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
   /* On the GPU the beam is a ray through the volume photons' acceleration structure
    * (photon_beam_trace()), from the part within r of them on, counting the photons with t in
    * [tmin, tmax] as below. The scattering coefficient is in their power: the photon's own where it
-   * scattered, which is the segment's in one homogeneous medium (photon_volume_record_encode()). */
-  (void)sigma_s;
+   * scattered, which is the segment's in one homogeneous medium (photon_volume_record_encode()),
+   * unless a Light Path node there can make it another: then the segment's, sigma_s
+   * (PHOTON_FLAG_VOLUME_CAMERA_SIGMA). */
   (void)L;
   PhotonBeamQuery q;
   photon_beam_query_init(&q, map);
   q.t_start = ray->tmin;
   q.sigma_t = sigma_t;
+  q.sigma_s = sigma_s;
   q.sd = sd;
   q.phases = &phases;
   q.camera = camera;

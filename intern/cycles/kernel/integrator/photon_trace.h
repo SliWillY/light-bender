@@ -433,7 +433,10 @@
  * CPU evaluates the camera's stack at each photon's projection. The two agree as the radius
  * shrinks; they also differ where other phase functions vary within a chunk (two volumes of
  * different anisotropy whose densities vary apart, a textured Fournier-Forand), and within r of a
- * boundary between volumes (on both kinds of segment).
+ * boundary between volumes (on both kinds of segment). Where a volume shader has a Light Path node
+ * (its coefficients for photons and for camera paths can differ) a photon that scattered in it
+ * brings no coefficient, and the beam takes the camera's: the segment's through H, as the CPU,
+ * and the chunk's point's through X (PHOTON_FLAG_VOLUME_CAMERA_SIGMA, M3.T5).
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
@@ -3650,6 +3653,39 @@ ccl_device_inline bool photon_volume_stack_can_scatter(KernelGlobals kg,
   }
 }
 
+/* Whether a volume on the camera path's stack can scatter (PHOTON_SHADER_VOLUME_SCATTER). */
+ccl_device_inline bool photon_camera_volume_stack_can_scatter(KernelGlobals kg,
+                                                              ConstIntegratorState state)
+{
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_volume_stack(state, i);
+    if (entry.shader == SHADER_NONE) {
+      return false;
+    }
+    if (kernel_data_fetch(shaders, entry.shader & SHADER_MASK).photon_flags &
+        PHOTON_SHADER_VOLUME_SCATTER)
+    {
+      return true;
+    }
+  }
+}
+
+/* Whether a volume shader on the photon's stack has a Light Path node, so that what it gives
+ * photons can differ from what it gives camera paths (PHOTON_FLAG_VOLUME_CAMERA_SIGMA). */
+ccl_device_inline bool photon_volume_stack_has_light_path(KernelGlobals kg,
+                                                          IntegratorShadowState volume_state)
+{
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      return false;
+    }
+    if (kernel_data_fetch(shaders, entry.shader & SHADER_MASK).flags & SD_HAS_LIGHT_PATH_NODE) {
+      return true;
+    }
+  }
+}
+
 /* Casters: Selected: whether the volumes on the photon's stack receive caustics (none has Receive
  * off). */
 ccl_device_inline bool photon_volume_stack_receives(KernelGlobals kg,
@@ -3906,6 +3942,12 @@ ccl_device_inline bool photon_beam_chunk_phases(KernelGlobals kg,
   /* One Henyey-Greenstein lobe: photons that scattered in one too take their own g
    * (photon_beam_accumulate()). */
   q->chunk_single_hg = found && photon_phases_g_bits(phases) != PHOTON_VOLUME_RECORD_NO_G;
+  /* The scattering coefficient there, the sum of the phase functions' weights, for photons whose
+   * power leaves theirs out (PHOTON_FLAG_VOLUME_CAMERA_SIGMA). */
+  q->sigma_s = zero_spectrum();
+  for (int i = 0; found && i < phases->num_closure; i++) {
+    q->sigma_s += phases->closure[i].weight;
+  }
   return found;
 }
 #  endif
@@ -3920,8 +3962,10 @@ ccl_device_inline bool photon_beam_chunk_phases(KernelGlobals kg,
  * is an unbiased estimate for every t at once (and for any majorant); below
  * PHOTON_BEAM_WALK_ROULETTE it goes on by Russian roulette. The walk is held in chunks of
  * PHOTON_BEAM_WALK_SIZE collisions, each gathering the photons whose t lies in its interval. On the
- * GPU each photon brings its own scattering coefficient, and a chunk's photons take the phase
- * functions of one point of it (photon_beam_chunk_phases()). */
+ * GPU each photon brings its own scattering coefficient (or takes the chunk's point's, see
+ * PHOTON_FLAG_VOLUME_CAMERA_SIGMA), and a chunk's photons take the phase functions of one point of
+ * it (photon_beam_chunk_phases()). A stack whose volumes can't scatter (absorption-only smoke while
+ * fog elsewhere has Volume Caustics on) gathers nothing and takes no walk. */
 ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
     KernelGlobals kg,
     IntegratorState state,
@@ -4538,8 +4582,19 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
 #  ifdef __KERNEL_OPTIX__
-          photon_gpu_store_volume(
-              emit, photon_index, state, store_index, photon, scatter.sigma_s, scatter.g_bits);
+          /* With a Light Path node in a volume here the beam takes the camera's scattering
+           * coefficient, as the CPU's gather does: not the photon's in its power. */
+          const bool camera_sigma = photon_volume_stack_has_light_path(kg, volume_state);
+          if (camera_sigma) {
+            photon.light_flags |= uint(PHOTON_FLAG_VOLUME_CAMERA_SIGMA) << PHOTON_LIGHT_BITS;
+          }
+          photon_gpu_store_volume(emit,
+                                  photon_index,
+                                  state,
+                                  store_index,
+                                  photon,
+                                  camera_sigma ? one_spectrum() : scatter.sigma_s,
+                                  scatter.g_bits);
 #  endif
         }
         if (is_zero(scatter.weight)) {

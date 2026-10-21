@@ -54,6 +54,10 @@ enum PhotonFlag {
   /* A volume photon (Volume Caustics): stored where the photon scattered in a homogeneous volume,
    * gathered along camera rays (photon_volume_gather()). Its N is zero. */
   PHOTON_FLAG_VOLUME = (1 << 6),
+  /* A GPU volume record whose power leaves out the scattering coefficient: a volume shader where
+   * the photon scattered has a Light Path node, so its coefficient for photons can differ from
+   * the camera's, and the beam takes the camera's, as the CPU does (photon_beam_accumulate()). */
+  PHOTON_FLAG_VOLUME_CAMERA_SIGMA = (1 << 7),
 };
 
 /* A stored photon, 60 bytes. */
@@ -100,7 +104,8 @@ ccl_device_inline uint8_t photon_count_saturate(const int count)
  * power times the scattering coefficient there (photon_volume_record_encode()). So the beam
  * estimate needs no scattering coefficient per photon, and through a textured anisotropy each
  * photon brings its own g (photon_beam_accumulate() in photon_caustics.h); the record stays 32
- * bytes. */
+ * bytes. Where a volume shader there has a Light Path node, the power leaves the coefficient out
+ * and the beam takes the camera's (PHOTON_FLAG_VOLUME_CAMERA_SIGMA). */
 struct ccl_align(16) KernelPhotonGPU {
   packed_float3 P;
   uint N;
