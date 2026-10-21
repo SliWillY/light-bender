@@ -2252,6 +2252,55 @@ ccl_device_inline bool photon_shader_has_sharp(const ccl_private ShaderData *sd)
   return false;
 }
 
+/* The sharp lobes of a vertex shaded from the photon's side, by closure index, and a signature of
+ * its closures (their number and types). The camera side's shading of the vertex can have another
+ * roughness (a Layer Weight or Backfacing input, a stochastic texture lookup), so a lobe near the
+ * threshold could be sharp on one side only and be estimated by both branches or by neither. So
+ * where the camera side's shading has the same closures it skips the photon side's sharp lobes,
+ * and every lobe is estimated once: by the photon's sharp samples or by the camera side's
+ * evaluation (M4 core gate review m1, M3.T5). Where the closures differ (a mix weight that drops a
+ * closure on one side, a closure beyond the 64 the mask holds) each side classifies its own, a
+ * remainder of D21's class. */
+struct PhotonSharpSet {
+  uint64_t mask;
+  uint signature;
+};
+
+ccl_device_inline uint photon_closure_signature(const ccl_private ShaderData *sd)
+{
+  uint h = uint(sd->num_closure);
+  for (int i = 0; i < sd->num_closure; i++) {
+    h = hash_uint2(h, uint(sd->closure[i].type));
+  }
+  return h;
+}
+
+ccl_device_inline PhotonSharpSet photon_sharp_set(const ccl_private ShaderData *sd)
+{
+  PhotonSharpSet set;
+  set.mask = 0;
+  for (int i = 0; i < min(sd->num_closure, 64); i++) {
+    if (photon_closure_is_sharp(&sd->closure[i])) {
+      set.mask |= uint64_t(1) << i;
+    }
+  }
+  set.signature = photon_closure_signature(sd);
+  return set;
+}
+
+/* Whether the camera side treats closure i of sd as a sharp lobe: as the photon's side does where
+ * sd has the same closures (`same`: its signature is set's), else by its own shading. */
+ccl_device_inline bool photon_camera_closure_is_sharp(const ccl_private ShaderData *sd,
+                                                      const int i,
+                                                      const ccl_private PhotonSharpSet *set,
+                                                      const bool same)
+{
+  if (same && i < 64) {
+    return (set->mask >> i) & uint64_t(1);
+  }
+  return photon_closure_is_sharp(&sd->closure[i]);
+}
+
 /* Sample the picked closure sc as surface_shader_bsdf_sample_closure() does: its direction wo, and
  * the value and pdf of all closures with multiple importance (Veach's one-sample model). With
  * sharp lobes among the closures (split_sharp, see the top), each closure's light is estimated
@@ -2338,15 +2387,18 @@ ccl_device int photon_bsdf_sample_closure(KernelGlobals kg,
 /* What a camera path arriving at sd (shaded from its side) takes toward the light side wi. For a
  * transparent sample, the sum of the transparent closures: their delta goes straight through. For
  * other samples, the BSDF closures evaluated toward wi, each with the cosine to its own normal, as
- * _surface_shader_bsdf_eval_mis() accumulates them, without the sharp lobes if skip_sharp (their
- * light comes from the photon's sharp samples). Singular closures evaluate to zero here. */
+ * _surface_shader_bsdf_eval_mis() accumulates them, without the sharp lobes of `skip_sharp` if it
+ * isn't null (their light comes from the photon's sharp samples, PhotonSharpSet). Singular
+ * closures evaluate to zero here. */
 ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
                                                    ccl_private ShaderData *sd,
                                                    const float3 wi,
                                                    const bool transparent,
-                                                   const bool skip_sharp)
+                                                   const ccl_private PhotonSharpSet *skip_sharp)
 {
   Spectrum eval = zero_spectrum();
+  const bool same = skip_sharp != nullptr &&
+                    photon_closure_signature(sd) == skip_sharp->signature;
   for (int i = 0; i < sd->num_closure; i++) {
     const ccl_private ShaderClosure *sc = &sd->closure[i];
     if (transparent) {
@@ -2355,7 +2407,9 @@ ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
       }
       continue;
     }
-    if (!CLOSURE_IS_BSDF(sc->type) || (skip_sharp && photon_closure_is_sharp(sc))) {
+    if (!CLOSURE_IS_BSDF(sc->type) ||
+        (skip_sharp != nullptr && photon_camera_closure_is_sharp(sd, i, skip_sharp, same)))
+    {
       continue;
     }
     float pdf = 0.0f;
@@ -2709,7 +2763,8 @@ enum PhotonSharpFilter {
  * fewer kinds than PHOTON_KINDS_BOUNCE, pdf_visible counts only the samples of those kinds. A
  * BSDF-sampled ray hits a mesh emitter if its kind sees the emitter's object, which the kinds of
  * the light segment already say, so the light's own test (photon_label_sees_light()) is left out
- * for it. `filter` and `filter_type` select the closures evaluated (PhotonSharpFilter). */
+ * for it. `filter` and `filter_type` select the closures evaluated (PhotonSharpFilter), the sharp
+ * lobes being those of `sharp_set` (photon_camera_closure_is_sharp()). */
 ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         ccl_private ShaderData *sd,
                                         const float3 wi,
@@ -2719,10 +2774,13 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
                                         const uint kinds,
                                         const PhotonSharpFilter filter,
                                         const ClosureType filter_type,
+                                        const ccl_private PhotonSharpSet *sharp_set,
                                         ccl_private PhotonClosureSums *sums)
 {
   const bool light_excludes = (light_shader_flags & PHOTON_LIGHT_EXCLUDE);
   const bool all_kinds = (kinds & PHOTON_KINDS_BOUNCE) == PHOTON_KINDS_BOUNCE;
+  const bool same_closures = filter != PHOTON_SHARP_ALL &&
+                             photon_closure_signature(sd) == sharp_set->signature;
   sums->num_types = 0;
   sums->kinds = kinds;
   for (int i = 0; i < sd->num_closure; i++) {
@@ -2742,7 +2800,7 @@ ccl_device void photon_camera_side_sums(KernelGlobals kg,
       continue;
     }
     if (filter != PHOTON_SHARP_ALL) {
-      const bool sharp = photon_closure_is_sharp(sc);
+      const bool sharp = photon_camera_closure_is_sharp(sd, i, sharp_set, same_closures);
       if ((filter == PHOTON_SHARP_SKIP) ? sharp : (!sharp || sc->type != filter_type)) {
         continue;
       }
@@ -4939,8 +4997,16 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     float pdf = 0.0f;
     float2 sampled_roughness = make_float2(1.0f, 1.0f);
     float eta = 1.0f;
-    /* With sharp lobes among the closures each closure's light is estimated once (see the top). */
+    /* With sharp lobes among the closures each closure's light is estimated once (see the top),
+     * the camera side's shading skipping these lobes (PhotonSharpSet). */
     const bool split_sharp = photon_shader_has_sharp(&sd);
+    PhotonSharpSet sharp_set;
+    sharp_set.mask = 0;
+    sharp_set.signature = 0;
+    if (split_sharp) {
+      sharp_set = photon_sharp_set(&sd);
+    }
+    const ccl_private PhotonSharpSet *skip_sharp = split_sharp ? &sharp_set : nullptr;
     const int label = photon_bsdf_sample_closure(
         kg, &sd, sc, rand_bsdf, split_sharp, &sample_eval, &wo, &pdf, &sampled_roughness, &eta);
     if (pdf == 0.0f || bsdf_eval_is_zero(&sample_eval)) {
@@ -5096,6 +5162,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 vertex_kinds,
                                 PHOTON_SHARP_ONLY,
                                 picked_type,
+                                &sharp_set,
                                 &full_sums);
         const float sum = average(photon_closure_sums_eval(&full_sums));
         const float share = (sum > 0.0f) ? average(photon_closure_sums_light_eval(
@@ -5140,12 +5207,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                 vertex_kinds,
                                 filter,
                                 CLOSURE_NONE_ID,
+                                &sharp_set,
                                 &full_sums);
         weight = photon_closure_sums_total(kg, state, &sd, &full_sums, side_light, wi, light_t) *
                  factor;
       }
       else {
-        weight = photon_camera_side_eval(kg, &sd, wi, transparent, split_sharp) * factor;
+        weight = photon_camera_side_eval(kg, &sd, wi, transparent, skip_sharp) * factor;
       }
       if (!transparent && emit->cut_keeps_glossy) {
         glossy_share = photon_camera_side_glossy_share(kg, &sd, wi);
@@ -5182,6 +5250,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                   vertex_kinds,
                                   filter,
                                   CLOSURE_NONE_ID,
+                                  &sharp_set,
                                   &kept_sums);
           if (sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) {
             photon_closure_sums_cap(&kept_sums, &full_sums);
@@ -5191,7 +5260,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                         factor;
         }
         else {
-          weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent, split_sharp) * factor;
+          weight_kept = photon_camera_side_eval(kg, &sd, wi, transparent, skip_sharp) * factor;
         }
         if (!transparent && emit->cut_keeps_glossy &&
             !photon_kept_has_other_closures(full_types, photon_closure_types(&sd)))
