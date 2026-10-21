@@ -52,11 +52,11 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
  *   its closures evaluates to max(dot(N, wo), 0) / pi with that pdf, so photon_gather()'s one-sample
  *   MIS ratio pdf_diffuse / pdf_all is 1 where the photon arrived above Ng and 0 below it, and the
  *   sum is W / pi * sum(power * cos(N) / cos(Ng)) with W the closures' weights: the same up to float
- *   order, with no closure evaluated per photon. Its query is deferred to the end of the kernel
- *   (photon_gather_deferred_finish()), where the warp is converged: a query whose cells hold more
- *   than gather_coop_min records is gathered by the whole warp, consecutive records in
- *   consecutive lanes (coalesced loads, and one heavy pixel no longer holds 31 lanes idle); the
- *   others by their own thread.
+ *   order, with no closure evaluated per photon. A query whose cells hold more than
+ *   gather_coop_min records is deferred to the end of the kernel (photon_gather_deferred_finish()),
+ *   where the warp is converged and gathers it together, consecutive records in consecutive lanes
+ *   (coalesced loads, and one heavy pixel no longer holds 31 lanes idle); the others are gathered
+ *   at once by their own thread.
  * - Other receivers gather in place with photon_gather().
  *
  * Both ways a query's sum is formed the same way (photon_fast_lane_partial()): record r of the
@@ -153,49 +153,6 @@ ccl_device_forceinline bool photon_gather_lambertian(KernelGlobals kg,
     return false;
   }
   *r_weight = weight;
-  return true;
-}
-
-ccl_device bool photon_gather_cuda(KernelGlobals kg,
-                                   ConstIntegratorState state,
-                                   ccl_private ShaderData *sd,
-                                   const ccl_global KernelPhotonMap *map,
-                                   const ccl_private PhotonGatherBounces *camera,
-                                   ccl_global float *buffer,
-                                   const Spectrum throughput,
-                                   const uint32_t path_flag,
-                                   const bool use_passes)
-{
-  const int mode = map->gather_mode;
-  if (mode == PHOTON_GATHER_MODE_LEGACY) {
-    return false;
-  }
-  if (mode == PHOTON_GATHER_MODE_SKIP || !photon_grid_occupied(map, sd->P)) {
-    return true;
-  }
-  Spectrum weight;
-  if (use_passes || mode == PHOTON_GATHER_MODE_EARLY ||
-      !photon_gather_lambertian(kg, sd, &weight))
-  {
-    return false;
-  }
-  ccl_private PhotonGatherDeferred *d = (ccl_private PhotonGatherDeferred *)kg;
-  d->pending = 1;
-  d->camera_above = dot(sd->Ng, sd->wi) > 0.0f;
-  d->P = sd->P;
-  d->Ng = sd->Ng;
-  d->N = sd->N;
-  /* As photon_gather(). */
-  d->half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(sd->P));
-  d->weight = weight;
-  d->throughput = throughput;
-  d->map = map;
-  d->buffer = buffer;
-  d->path_flag = path_flag;
-  d->visibility = uint32_t(INTEGRATOR_STATE(state, path, visibility));
-  d->sample = INTEGRATOR_STATE(state, path, sample);
-  d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
-  d->camera = *camera;
   return true;
 }
 
@@ -431,32 +388,122 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
 
 /* Write a deferred gather's sum S, as photon_gather_write() writes photon_gather()'s result
  * without light passes and light groups. */
-ccl_device_forceinline void photon_gather_deferred_write(const ccl_private PhotonGatherDeferred *d,
-                                                         const float3 S)
+ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *map,
+                                              const float3 S,
+                                              const Spectrum weight,
+                                              const Spectrum throughput,
+                                              const uint32_t visibility,
+                                              const uint32_t path_flag,
+                                              const int sample,
+                                              const int pixel_index,
+                                              ccl_global float *buffer)
 {
-  const ccl_global KernelPhotonMap *map = d->map;
-  const Spectrum L = rgb_to_spectrum(S) * d->weight * map->inv_kernel_area;
+  const Spectrum L = rgb_to_spectrum(S) * weight * map->inv_kernel_area;
   if (is_zero(L)) {
     return;
   }
   /* The photon budget's caustic pixels, as photon_gather_write(). */
   if (map->caustic_pixels != nullptr) {
-    map->caustic_pixels[d->pixel_index] = 1;
+    map->caustic_pixels[pixel_index] = 1;
   }
-  Spectrum contribution = d->throughput * L;
+  Spectrum contribution = throughput * L;
   if (map->intensity != 1.0f) {
     contribution *= map->intensity;
   }
   contribution = ensure_finite(contribution);
-  film_write_combined_pass(nullptr,
-                           PathRayVisibility(d->visibility),
-                           d->path_flag,
-                           d->sample,
-                           contribution,
-                           d->buffer);
+  film_write_combined_pass(
+      nullptr, PathRayVisibility(visibility), path_flag, sample, contribution, buffer);
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
-    film_write_pass_spectrum(d->buffer + kernel_data.film.pass_caustics, contribution);
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
+}
+
+ccl_device_forceinline void photon_gather_deferred_write(const ccl_private PhotonGatherDeferred *d,
+                                                         const float3 S)
+{
+  photon_fast_write(d->map,
+                    S,
+                    d->weight,
+                    d->throughput,
+                    d->visibility,
+                    d->path_flag,
+                    d->sample,
+                    d->pixel_index,
+                    d->buffer);
+}
+
+ccl_device bool photon_gather_cuda(KernelGlobals kg,
+                                   ConstIntegratorState state,
+                                   ccl_private ShaderData *sd,
+                                   const ccl_global KernelPhotonMap *map,
+                                   const ccl_private PhotonGatherBounces *camera,
+                                   ccl_global float *buffer,
+                                   const Spectrum throughput,
+                                   const uint32_t path_flag,
+                                   const bool use_passes)
+{
+  const int mode = map->gather_mode;
+  if (mode == PHOTON_GATHER_MODE_LEGACY) {
+    return false;
+  }
+  if (mode == PHOTON_GATHER_MODE_SKIP || !photon_grid_occupied(map, sd->P)) {
+    return true;
+  }
+  Spectrum weight;
+  if (use_passes || mode == PHOTON_GATHER_MODE_EARLY ||
+      !photon_gather_lambertian(kg, sd, &weight))
+  {
+    return false;
+  }
+  PhotonFastQuery q;
+  q.P = sd->P;
+  q.Ng = sd->Ng;
+  q.N = sd->N;
+  /* As photon_gather(). */
+  q.half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(sd->P));
+  q.radius_sq = map->radius_sq;
+  q.camera_above = dot(sd->Ng, sd->wi) > 0.0f;
+  q.map = map;
+  q.camera = *camera;
+  const uint num_records = photon_fast_query_ranges(&q);
+  if (num_records == 0u) {
+    return true;
+  }
+  if (mode == PHOTON_GATHER_MODE_WARP ||
+      (mode == PHOTON_GATHER_MODE_AUTO && num_records > map->gather_coop_min))
+  {
+    /* For the warp, at the end of the kernel. */
+    ccl_private PhotonGatherDeferred *d = (ccl_private PhotonGatherDeferred *)kg;
+    d->pending = 1;
+    d->camera_above = q.camera_above;
+    d->P = q.P;
+    d->Ng = q.Ng;
+    d->N = q.N;
+    d->half_thickness = q.half_thickness;
+    d->weight = weight;
+    d->throughput = throughput;
+    d->map = map;
+    d->buffer = buffer;
+    d->path_flag = path_flag;
+    d->visibility = uint32_t(INTEGRATOR_STATE(state, path, visibility));
+    d->sample = INTEGRATOR_STATE(state, path, sample);
+    d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
+    d->camera = *camera;
+    return true;
+  }
+  /* Few records: here, by this thread. */
+  const float3 S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
+                                                       photon_fast_sum_thread(&q, num_records);
+  photon_fast_write(map,
+                    S,
+                    weight,
+                    throughput,
+                    uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                    path_flag,
+                    INTEGRATOR_STATE(state, path, sample),
+                    INTEGRATOR_STATE(state, path, render_pixel_index),
+                    buffer);
+  return true;
 }
 
 /* The deferred Lambertian gathers of the warp, at the end of the kernel (every thread of the block
@@ -475,7 +522,6 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
   PhotonFastQuery q;
   uint num_records = 0;
   int mode = PHOTON_GATHER_MODE_AUTO;
-  uint coop_min = 0;
   if (pending) {
     q.P = d->P;
     q.Ng = d->Ng;
@@ -487,7 +533,6 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     q.camera = d->camera;
     num_records = photon_fast_query_ranges(&q);
     mode = q.map->gather_mode;
-    coop_min = q.map->gather_coop_min;
   }
   else {
     /* Never a source of the broadcasts below; set so that every lane offers defined values. */
@@ -504,9 +549,7 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
 
   /* The warp's queries with many records, gathered together in lane order. Without a full warp
    * (a block size that isn't a multiple of 32) every query is its thread's. */
-  const bool coop = pending && lanes == 32u && num_records > 0u &&
-                    (mode == PHOTON_GATHER_MODE_WARP ||
-                     (mode == PHOTON_GATHER_MODE_AUTO && num_records > coop_min));
+  const bool coop = pending && lanes == 32u;
   const uint coop_mask = __ballot_sync(warp_mask, coop);
   float3 S = zero_float3();
   for (uint m = coop_mask; m != 0u; m &= m - 1u) {
