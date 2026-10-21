@@ -559,6 +559,35 @@ struct KernelPhotonMeshEmitter {
 };
 
 /* What the photon tracing kernel needs to emit the photons of one pass. */
+/* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
+ * volume shader sees a bounce ray). */
+#define PHOTON_VOLUME_VISIBILITY \
+  (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT | \
+   PATH_RAY_VISIBILITY_VOLUME_SCATTER)
+
+/* The GPU photon trace's table of homogeneous volumes: per volume stack entry (object, shader), its
+ * coefficients as an evaluation of that entry alone gives them, evaluated once per pass before the
+ * trace (photon_volume_coeffs in kernel/device/cuda/kernel_photon.cu) at the slot that the host's
+ * open-addressing key table gives it (KernelPhotonEmit::volume_keys, photon_volume_coeff_find() in
+ * photon_trace.h). Valid only for volumes whose coefficients can't depend on the ray or the photon:
+ * homogeneous, no Light Path node, no object motion. */
+#define PHOTON_VOLUME_COEFF_PHASES 4
+enum PhotonVolumeCoeffFlag {
+  PHOTON_VOLUME_COEFF_VALID = (1 << 0),
+  PHOTON_VOLUME_COEFF_EXTINCTION = (1 << 1),
+  PHOTON_VOLUME_COEFF_SCATTER = (1 << 2),
+  /* More phase functions than the entry holds: a scatter evaluates the volumes. */
+  PHOTON_VOLUME_COEFF_MANY_PHASES = (1 << 3),
+};
+struct KernelPhotonVolumeCoeff {
+  uint flags;
+  int num_closure;
+  int num_phases;
+  float sigma_t[3];
+  float sigma_s[3];
+  ShaderVolumeClosure phases[PHOTON_VOLUME_COEFF_PHASES];
+};
+
 struct KernelPhotonEmit {
   /* Emitters, chosen with probability mostly proportional to an estimate of their power: a light
    * (its index in the kernel's light array), or mesh emitter i as ~i. */
@@ -609,6 +638,12 @@ struct KernelPhotonEmit {
    * it, so that the volume photons of a pass stay within a budget
    * (PhotonCausticsPass::update_volume_budget()). One draws no random number. */
   float volume_store_probability = 1.0f;
+  /* The homogeneous volumes' coefficient table (KernelPhotonVolumeCoeff): num_volume_slots slots (a
+   * power of two, or 0), each with its key (object, shader index; shader -1: empty). Read on the GPU
+   * only: the CPU's segments evaluate their volumes. */
+  const int2 *volume_keys = nullptr;
+  const KernelPhotonVolumeCoeff *volume_coeffs = nullptr;
+  uint num_volume_slots = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
 

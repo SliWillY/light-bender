@@ -433,12 +433,47 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
   data.mesh_in_volume.assign(data.mesh_emitters.size(), false);
   vector<BoundBox> volumes;
   vector<int> volume_objects;
+  /* The volume stack entries that can occur (object, shader index), for the GPU trace's table. */
+  vector<int2> entries;
   for (size_t i = 0; i < scene->objects.size(); i++) {
     const Object *object = scene->objects[i];
     const Geometry *geometry = object->get_geometry();
     if (geometry && geometry->has_volume && object->bounds.valid()) {
       volumes.push_back(photon_caustics_object_bounds(scene, object));
       volume_objects.push_back(int(i));
+      for (const Node *node : geometry->get_used_shaders()) {
+        const Shader *shader = static_cast<const Shader *>(node);
+        if (shader->has_volume) {
+          entries.push_back(make_int2(int(i), int(shader->id)));
+        }
+      }
+    }
+  }
+  {
+    const Shader *world = scene->background->get_shader(scene);
+    if (world && world->has_volume) {
+      /* The world's stack entry has the background light's object, if any
+       * (photon_volume_stack_init()). */
+      entries.push_back(make_int2(dscene.data.background.object_index, int(world->id)));
+    }
+  }
+  data.volume_keys.clear();
+  if (!entries.empty()) {
+    /* Open addressing with linear probing, at most half full, as photon_volume_coeff_find()
+     * probes it. */
+    uint size = 16;
+    while (size < 2 * entries.size()) {
+      size *= 2;
+    }
+    data.volume_keys.assign(size, make_int2(0, -1));
+    for (const int2 &e : entries) {
+      uint slot = hash_uint2(uint(e.x), uint(e.y)) & (size - 1);
+      while (data.volume_keys[slot].y >= 0 &&
+             !(data.volume_keys[slot].x == e.x && data.volume_keys[slot].y == e.y))
+      {
+        slot = (slot + 1) & (size - 1);
+      }
+      data.volume_keys[slot] = e;
     }
   }
   if (volumes.empty()) {
@@ -892,6 +927,8 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.mesh_emitters = scene_.mesh_emitters.data();
   emit.mesh_prims = scene_.mesh_prims.data();
   emit.mesh_cdf = scene_.mesh_cdf.data();
+  emit.volume_keys = scene_.volume_keys.data();
+  emit.num_volume_slots = uint(scene_.volume_keys.size());
   emit.pass = uint(pass);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;

@@ -2843,15 +2843,61 @@ ccl_device void photon_volume_stack_set_emitter(KernelGlobals kg,
  * (integrate_transparent_volume_shadow()): exact for homogeneous volumes, else by null scattering
  * or, with Volumes > Biased, ray marching. Its random numbers come from the photon's own seed and
  * pass (set on the shadow path at the start) and the step. */
+#  ifdef __KERNEL_GPU__
+ccl_device_noinline bool photon_volume_stack_coeffs(KernelGlobals kg,
+                                                    IntegratorShadowState volume_state,
+                                                    const ccl_private Ray *ray,
+                                                    const ccl_private KernelPhotonEmit *emit,
+                                                    const int step,
+                                                    const PathRayVisibility visibility,
+                                                    ccl_private Spectrum *r_sigma_t,
+                                                    ccl_private Spectrum *r_sigma_s,
+                                                    ccl_private uint *r_flags);
+#  endif
+
+/* The segment's transmittance through the volumes on the photon's stack, as stock's shadow rays
+ * have it. On the GPU (`emit` given) a homogeneous stack takes it from the pass's coefficient table
+ * (photon_volume_stack_coeffs()), as volume_shadow_null_scattering() computes it from an evaluation
+ * of the stack: the same up to float order. */
 ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
                                                 IntegratorShadowState shadow_state,
                                                 const ccl_private Ray *ray,
                                                 const float tmax,
-                                                const int step)
+                                                const int step,
+                                                const ccl_private KernelPhotonEmit *emit)
 {
   if (integrator_state_shadow_volume_stack_is_empty(kg, shadow_state)) {
     return one_spectrum();
   }
+#  ifdef __KERNEL_GPU__
+  if (emit != nullptr && emit->num_volume_slots != 0 &&
+      !kernel_data.integrator.volume_ray_marching && volume_is_homogeneous<true>(kg, shadow_state))
+  {
+    Ray piece = *ray;
+    piece.tmax = tmax;
+    Spectrum sigma_t;
+    Spectrum sigma_s;
+    uint flags;
+    if (photon_volume_stack_coeffs(kg,
+                                   shadow_state,
+                                   &piece,
+                                   emit,
+                                   step,
+                                   PATH_RAY_VISIBILITY_SHADOW,
+                                   &sigma_t,
+                                   &sigma_s,
+                                   &flags))
+    {
+      Spectrum transmittance = one_spectrum();
+      if ((flags & SR_EXTINCTION) && !is_zero(sigma_t)) {
+        transmittance *= volume_color_transmittance(sigma_t, tmax - ray->tmin);
+      }
+      return transmittance;
+    }
+  }
+#  else
+  (void)emit;
+#  endif
   Ray segment = *ray;
   segment.tmax = tmax;
   segment.dP = differential_zero_compact();
@@ -2911,11 +2957,137 @@ ccl_device_inline uint photon_phases_g_bits(const ccl_private ShaderVolumePhases
   return PHOTON_VOLUME_RECORD_NO_G;
 }
 
-/* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
- * volume shader sees a bounce ray). */
-#  define PHOTON_VOLUME_VISIBILITY \
-    (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY | PATH_RAY_VISIBILITY_TRANSMIT | \
-     PATH_RAY_VISIBILITY_VOLUME_SCATTER)
+
+/* The segment's volumes evaluated for the photon at its start, as volume_shader_sample() takes
+ * them. */
+ccl_device_inline void photon_volume_segment_eval(KernelGlobals kg,
+                                                  IntegratorShadowState volume_state,
+                                                  const ccl_private KernelPhotonEmit *emit,
+                                                  const int step,
+                                                  const ccl_private Ray *segment,
+                                                  ccl_private ShaderData *sd)
+{
+  shader_setup_from_volume(sd, segment, OBJECT_NONE);
+  sd->lcg_state = lcg_state_init(
+      INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel), uint(step), emit->pass, 0x15b4f88d);
+  photon_volume_shader_eval<true>(
+      kg, volume_state, sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+}
+
+#  ifdef __KERNEL_GPU__
+/* The coefficient table of homogeneous volumes (KernelPhotonVolumeCoeff): the cost of a photon's
+ * segment in fog was the evaluation of the fog's shader, for coefficients that a homogeneous volume
+ * has constant (M3.T0, Q4). The table's entry of a stack entry, if it is valid. */
+ccl_device_inline const ccl_global KernelPhotonVolumeCoeff *photon_volume_coeff_find(
+    const ccl_private KernelPhotonEmit *emit, const VolumeStack &entry)
+{
+  const uint mask = emit->num_volume_slots - 1u;
+  const int shader = entry.shader & SHADER_MASK;
+  uint slot = hash_uint2(uint(entry.object), uint(shader)) & mask;
+  for (uint n = 0; n <= mask; n++, slot = (slot + 1u) & mask) {
+    const int2 key = emit->volume_keys[slot];
+    if (key.y < 0) {
+      return nullptr;
+    }
+    if (key.x == entry.object && key.y == shader) {
+      const ccl_global KernelPhotonVolumeCoeff *coeff = &emit->volume_coeffs[slot];
+      return (coeff->flags & PHOTON_VOLUME_COEFF_VALID) ? coeff : nullptr;
+    }
+  }
+  return nullptr;
+}
+
+/* The phase functions of the photon's homogeneous volume stack where the volumes it sees scatter,
+ * from the table, as volume_shader_copy_phases() copies them from an evaluation of the stack. False
+ * if an entry has more than the table holds. */
+ccl_device_inline bool photon_volume_stack_phases(KernelGlobals kg,
+                                                  IntegratorShadowState volume_state,
+                                                  const ccl_private KernelPhotonEmit *emit,
+                                                  ccl_private ShaderVolumePhases *phases)
+{
+  phases->num_closure = 0;
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      return true;
+    }
+    if (entry.object != OBJECT_NONE &&
+        !(kernel_data_fetch(objects, entry.object).visibility & PHOTON_VOLUME_VISIBILITY))
+    {
+      continue;
+    }
+    const ccl_global KernelPhotonVolumeCoeff *coeff = photon_volume_coeff_find(emit, entry);
+    if (coeff == nullptr || (coeff->flags & PHOTON_VOLUME_COEFF_MANY_PHASES)) {
+      return false;
+    }
+    for (int k = 0; k < coeff->num_phases; k++) {
+      if (phases->num_closure >= MAX_VOLUME_CLOSURE) {
+        return true;
+      }
+      phases->closure[phases->num_closure++] = coeff->phases[k];
+    }
+  }
+}
+
+ccl_device_noinline bool photon_volume_stack_coeffs(KernelGlobals kg,
+                                                    IntegratorShadowState volume_state,
+                                                    const ccl_private Ray *ray,
+                                                    const ccl_private KernelPhotonEmit *emit,
+                                                    const int step,
+                                                    const PathRayVisibility visibility,
+                                                    ccl_private Spectrum *r_sigma_t,
+                                                    ccl_private Spectrum *r_sigma_s,
+                                                    ccl_private uint *r_flags)
+{
+  (void)ray;
+  (void)step;
+  Spectrum sigma_t = zero_spectrum();
+  Spectrum sigma_s = zero_spectrum();
+  uint flags = 0;
+  int num_closure = 0;
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_shadow_volume_stack(volume_state, i);
+    if (entry.shader == SHADER_NONE) {
+      break;
+    }
+    /* As volume_shader_eval_entry() skips the volumes the ray doesn't see. */
+    if (entry.object != OBJECT_NONE &&
+        !(kernel_data_fetch(objects, entry.object).visibility & visibility))
+    {
+      continue;
+    }
+    const ccl_global KernelPhotonVolumeCoeff *coeff = photon_volume_coeff_find(emit, entry);
+    if (coeff == nullptr) {
+      return false;
+    }
+    const uint coeff_flags = coeff->flags;
+    if (coeff_flags & PHOTON_VOLUME_COEFF_EXTINCTION) {
+      const Spectrum t = rgb_to_spectrum(
+          make_float3(coeff->sigma_t[0], coeff->sigma_t[1], coeff->sigma_t[2]));
+      sigma_t = (flags & SR_EXTINCTION) ? sigma_t + t : t;
+      flags |= SR_EXTINCTION;
+    }
+    if (coeff_flags & PHOTON_VOLUME_COEFF_SCATTER) {
+      sigma_s += rgb_to_spectrum(
+          make_float3(coeff->sigma_s[0], coeff->sigma_s[1], coeff->sigma_s[2]));
+      flags |= SR_SCATTER;
+    }
+    num_closure += coeff->num_closure;
+  }
+  /* An evaluation of the stack would drop closures beyond this. */
+#    ifdef __KERNEL_OPTIX_PHOTON_LEAN__
+  if (num_closure > min(kernel_data.max_closures, MAX_CLOSURE)) {
+#    else
+  if (num_closure > kernel_data.max_closures) {
+#    endif
+    return false;
+  }
+  *r_sigma_t = sigma_t;
+  *r_sigma_s = sigma_s;
+  *r_flags = flags;
+  return true;
+}
+#  endif
 
 /* A random number of a null-scattering walk after its first collision, below 1 so that an
  * exponential step stays finite. */
@@ -3217,25 +3389,42 @@ photon_volume_sample(KernelGlobals kg,
         kg, volume_state, emit, photon_index, step, ray, tmax, channel_weights, weight, scatter);
   }
 
-  /* The coefficients, as volume_shader_sample() takes them. */
+  /* The coefficients, as volume_shader_sample() takes them: on the GPU from the pass's table
+   * (photon_volume_stack_coeffs()), the volumes then evaluated only for a scatter's phase functions;
+   * else from an evaluation of the stack. */
   ShaderData sd;
   Ray segment = *ray;
   segment.tmax = tmax;
-  shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
-  sd.lcg_state = lcg_state_init(
-      INTEGRATOR_STATE(volume_state, shadow_path, rng_pixel), uint(step), emit->pass, 0x15b4f88d);
-  photon_volume_shader_eval<true>(
-      kg, volume_state, &sd, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
   Spectrum sigma_s = zero_spectrum();
-  if (sd.runtime_flag & SR_SCATTER) {
-    for (int i = 0; i < sd.num_closure; i++) {
-      if (CLOSURE_IS_VOLUME(sd.closure[i].type)) {
-        sigma_s += sd.closure[i].weight;
+  Spectrum sigma_t = zero_spectrum();
+  bool evaluated = false;
+#  ifdef __KERNEL_GPU__
+  uint flags = 0;
+  if (emit->num_volume_slots == 0 ||
+      !photon_volume_stack_coeffs(kg,
+                                  volume_state,
+                                  &segment,
+                                  emit,
+                                  step,
+                                  PHOTON_VOLUME_VISIBILITY,
+                                  &sigma_t,
+                                  &sigma_s,
+                                  &flags))
+#  endif
+  {
+    photon_volume_segment_eval(kg, volume_state, emit, step, &segment, &sd);
+    evaluated = true;
+    if (sd.runtime_flag & SR_SCATTER) {
+      for (int i = 0; i < sd.num_closure; i++) {
+        if (CLOSURE_IS_VOLUME(sd.closure[i].type)) {
+          sigma_s += sd.closure[i].weight;
+        }
       }
     }
+    if (sd.runtime_flag & SR_EXTINCTION) {
+      sigma_t = sd.closure_transparent_extinction;
+    }
   }
-  const Spectrum sigma_t = (sd.runtime_flag & SR_EXTINCTION) ? sd.closure_transparent_extinction :
-                                                               zero_spectrum();
   const float ray_length = tmax - ray->tmin;
   if (is_zero(sigma_s)) {
     /* Absorption only: the segment's transmittance from these coefficients, the same as the
@@ -3272,9 +3461,21 @@ photon_volume_sample(KernelGlobals kg,
   *weight = safe_divide(volume_color_transmittance(sigma_t, dt), pdf);
   scatter->t = ray->tmin + dt;
 
-  sd.P = ray->P + ray->D * scatter->t;
   ShaderVolumePhases phases;
-  volume_shader_copy_phases(&phases, &sd);
+#  ifdef __KERNEL_GPU__
+  if (!evaluated && photon_volume_stack_phases(kg, volume_state, emit, &phases)) {
+    /* The phase functions from the table; the shader data only for the sampling's directions. */
+    shader_setup_from_volume(&sd, &segment, OBJECT_NONE);
+  }
+  else
+#  endif
+  {
+    if (!evaluated) {
+      photon_volume_segment_eval(kg, volume_state, emit, step, &segment, &sd);
+    }
+    volume_shader_copy_phases(&phases, &sd);
+  }
+  sd.P = ray->P + ray->D * scatter->t;
   float2 rand_phase = make_float2(rand.z, rand.w);
   const ccl_private ShaderVolumeClosure *svc = volume_shader_phase_pick(&phases, &rand_phase);
   BsdfEval phase_eval ccl_optional_struct_init;
@@ -3848,7 +4049,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       Ray outward = ray;
       outward.D = -ray.D;
       outward.tmin = 0.0f;
-      power *= photon_volume_transmittance(kg, volume_state, &outward, FLT_MAX, -1);
+      power *= photon_volume_transmittance(kg, volume_state, &outward, FLT_MAX, -1, nullptr);
       if (is_zero(power)) {
         return 0;
       }
@@ -3926,7 +4127,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         if (!hit) {
           break;
         }
-        volume_weight = photon_volume_transmittance(kg, volume_state, &ray, isect.t, step);
+        volume_weight = photon_volume_transmittance(kg, volume_state, &ray, isect.t, step, emit);
       }
       if (is_zero(volume_weight)) {
         break;

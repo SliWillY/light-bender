@@ -82,6 +82,8 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
       light_cdf_(device, "photon_light_cdf", MEM_READ_ONLY),
       light_aim_probability_(device, "photon_light_aim_probability", MEM_READ_ONLY),
       light_volume_init_(device, "photon_light_volume_init", MEM_READ_ONLY),
+      volume_keys_(device, "photon_volume_keys", MEM_READ_ONLY),
+      volume_coeffs_(device, "photon_volume_coeffs"),
       mesh_emitters_(device, "photon_mesh_emitters", MEM_READ_ONLY),
       mesh_prims_(device, "photon_mesh_prims", MEM_READ_ONLY),
       mesh_cdf_(device, "photon_mesh_cdf", MEM_READ_ONLY),
@@ -858,6 +860,28 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   device_emit.mesh_emitters = (const KernelPhotonMeshEmitter *)mesh_emitters_.device_pointer;
   device_emit.mesh_prims = (const int *)mesh_prims_.device_pointer;
   device_emit.mesh_cdf = (const float *)mesh_cdf_.device_pointer;
+  /* The homogeneous volumes' coefficients for this pass, before its trace (in queue order). */
+  device_emit.volume_keys = nullptr;
+  device_emit.volume_coeffs = nullptr;
+  device_emit.num_volume_slots = 0;
+  if (emit.num_volume_slots != 0) {
+    const int num_slots = int(emit.num_volume_slots);
+    photon_upload(queue_, volume_keys_, emit.volume_keys, num_slots);
+    if (volume_coeffs_.data_size < size_t(num_slots)) {
+      volume_coeffs_.free();
+      volume_coeffs_.alloc_to_device(num_slots, false);
+    }
+    if (!device_->have_error()) {
+      device_ptr d_keys = volume_keys_.device_pointer;
+      device_ptr d_coeffs = volume_coeffs_.device_pointer;
+      int n = num_slots;
+      const DeviceKernelArguments args(&d_keys, &n, &d_coeffs);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_VOLUME_COEFFS, num_slots, args);
+      device_emit.volume_keys = (const int2 *)volume_keys_.device_pointer;
+      device_emit.volume_coeffs = (const KernelPhotonVolumeCoeff *)volume_coeffs_.device_pointer;
+      device_emit.num_volume_slots = emit.num_volume_slots;
+    }
+  }
   if (!trace_pointers_set_) {
     /* The trace finds the emission parameters and its batch through launch parameters. Their
      * device pointers stay the same from the first copy on (emit_ just now, batch_ in the

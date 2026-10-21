@@ -291,6 +291,10 @@ class PhotonCausticsGPU {
   device_vector<float> light_cdf_;
   device_vector<float> light_aim_probability_;
   device_vector<int> light_volume_init_;
+  /* The trace's table of homogeneous volumes (KernelPhotonVolumeCoeff): its keys, and the
+   * coefficients filled before each pass's trace. */
+  device_vector<int2> volume_keys_;
+  device_only_memory<KernelPhotonVolumeCoeff> volume_coeffs_;
   device_vector<KernelPhotonMeshEmitter> mesh_emitters_;
   device_vector<int> mesh_prims_;
   device_vector<float> mesh_cdf_;

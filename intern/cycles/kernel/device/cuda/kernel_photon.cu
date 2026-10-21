@@ -911,6 +911,96 @@ ccl_device_forceinline void photon_grid_occupancy_set(ccl_global uint *cell_star
   }
 }
 
+/* --------------------------------------------------------------------------------------------
+ * The pass's coefficient table of homogeneous volumes (KernelPhotonVolumeCoeff), before its trace:
+ * the volume of each key evaluated alone, as volume_shader_eval() evaluates each entry of a stack,
+ * with the photons' visibility; the trace sums the entries of a stack that a ray sees. */
+
+PHOTON_GPU_KERNEL(photon_volume_coeffs)(const int2 *keys,
+                                        const uint num_slots,
+                                        KernelPhotonVolumeCoeff *coeffs)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= num_slots) {
+    return;
+  }
+  KernelPhotonVolumeCoeff &coeff = coeffs[index];
+  coeff.flags = 0;
+  const int2 key = keys[index];
+  if (key.y < 0) {
+    return;
+  }
+  const uint shader_flag = kernel_data_fetch(shaders, key.y).flags;
+  if ((shader_flag & (SD_HETEROGENEOUS_VOLUME | SD_HAS_LIGHT_PATH_NODE)) ||
+      (key.x != OBJECT_NONE && (kernel_data_fetch(object_flag, key.x) & SD_OBJECT_MOTION)))
+  {
+    return;
+  }
+  /* A homogeneous volume doesn't depend on where it is evaluated. */
+  Ray ray;
+  ray.P = zero_float3();
+  ray.D = make_float3(0.0f, 0.0f, 1.0f);
+  ray.tmin = 0.0f;
+  ray.tmax = 1.0f;
+  ray.time = 0.5f;
+  ray.dP = differential_zero_compact();
+  ray.dD = differential_zero_compact();
+  ShaderData sd;
+  shader_setup_from_volume(&sd, &ray, OBJECT_NONE);
+  sd.lcg_state = lcg_state_init(uint(index), 0u, 0u, 0x15b4f88d);
+  sd.num_closure = 0;
+  sd.num_closure_left = kernel_data.max_closures;
+  sd.shader_flag = 0;
+  sd.runtime_flag = SR_IS_VOLUME_SHADER_EVAL | (sd.runtime_flag & ~SR_CLOSURE_FLAG);
+  sd.object_flag = 0;
+  VolumeStack entry;
+  entry.object = key.x;
+  entry.shader = key.y;
+  volume_shader_eval_entry<false, KERNEL_FEATURE_NODE_MASK_VOLUME>(
+      nullptr, IntegratorShadowState(0), &sd, entry, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+  if (sd.runtime_flag & SR_CACHE_MISS) {
+    return;
+  }
+  uint flags = PHOTON_VOLUME_COEFF_VALID;
+  float3 sigma_t = zero_float3();
+  float3 sigma_s = zero_float3();
+  if (sd.runtime_flag & SR_EXTINCTION) {
+    flags |= PHOTON_VOLUME_COEFF_EXTINCTION;
+    sigma_t = spectrum_to_rgb(sd.closure_transparent_extinction);
+  }
+  int num_phases = 0;
+  if (sd.runtime_flag & SR_SCATTER) {
+    flags |= PHOTON_VOLUME_COEFF_SCATTER;
+    Spectrum s = zero_spectrum();
+    for (int i = 0; i < sd.num_closure; i++) {
+      const ccl_private ShaderClosure *sc = &sd.closure[i];
+      if (CLOSURE_IS_VOLUME(sc->type)) {
+        s += sc->weight;
+      }
+      if (CLOSURE_IS_VOLUME_SCATTER(sc->type)) {
+        if (num_phases < PHOTON_VOLUME_COEFF_PHASES) {
+          /* As volume_shader_copy_phases() copies them. */
+          coeff.phases[num_phases] = *((const ccl_private ShaderVolumeClosure *)sc);
+        }
+        num_phases++;
+      }
+    }
+    sigma_s = spectrum_to_rgb(s);
+  }
+  if (num_phases > PHOTON_VOLUME_COEFF_PHASES) {
+    flags |= PHOTON_VOLUME_COEFF_MANY_PHASES;
+  }
+  coeff.num_closure = sd.num_closure;
+  coeff.num_phases = min(num_phases, PHOTON_VOLUME_COEFF_PHASES);
+  coeff.sigma_t[0] = sigma_t.x;
+  coeff.sigma_t[1] = sigma_t.y;
+  coeff.sigma_t[2] = sigma_t.z;
+  coeff.sigma_s[0] = sigma_s.x;
+  coeff.sigma_s[1] = sigma_s.y;
+  coeff.sigma_s[2] = sigma_s.z;
+  coeff.flags = flags;
+}
+
 PHOTON_GPU_KERNEL(photon_grid_occupancy)(const KernelPhotonGPU *photons,
                                          const uint n,
                                          const float cell_size_inv,

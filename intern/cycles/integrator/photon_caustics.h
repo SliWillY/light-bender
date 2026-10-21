@@ -37,6 +37,10 @@ enum PhotonCausticsRadiusMode {
 
 /* What the caustic photon pass takes from the scene's objects, materials and lights. */
 struct PhotonCausticsSceneData {
+  /* The GPU trace's key table of homogeneous volumes (KernelPhotonEmit::volume_keys): per slot a
+   * volume stack entry's object and shader index, shader -1 for an empty slot; empty without
+   * volumes. */
+  vector<int2> volume_keys;
   /* Bounding sphere of the geometry photons can hit, for the photons of sun lights and the world;
    * zero if the scene has no sun and a black world. */
   float3 bounds_center = zero_float3();
