@@ -237,6 +237,10 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_beam_check_brute";
     case DEVICE_KERNEL_PHOTON_CAUSTIC_PIXELS:
       return "photon_caustic_pixels";
+    case DEVICE_KERNEL_PHOTON_GRID_OCCUPANCY:
+      return "photon_grid_occupancy";
+    case DEVICE_KERNEL_PHOTON_GRID_OCCUPANCY_GROUP:
+      return "photon_grid_occupancy_group";
     case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
       return "photon_beam_check";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:

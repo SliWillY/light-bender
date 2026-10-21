@@ -343,8 +343,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
   }
 
   for (int s = 0; s < num_slots; s++) {
-    const uint begin = map->cell_start[slots[s]];
-    const uint end = map->cell_start[slots[s] + 1];
+    /* Without the GPU grid's occupancy bits (PHOTON_GRID_OCCUPIED). */
+    const uint begin = map->cell_start[slots[s]] & PHOTON_GRID_START_MASK;
+    const uint end = map->cell_start[slots[s] + 1] & PHOTON_GRID_START_MASK;
     for (uint k = begin; k < end; k++) {
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
       const float3 d = photon_record_P(photon) - P;
@@ -599,6 +600,21 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
   }
 }
 
+#if defined(__KERNEL_CUDA_PHOTON__)
+/* The CUDA photon kernels' gather (kernel/device/cuda/kernel_photon.cu): the early-out by the
+ * grid's occupancy bits, and Lambertian receivers deferred to the end of the kernel, where the
+ * warp gathers them. Returns false for a vertex that photon_gather() is to gather. */
+ccl_device bool photon_gather_cuda(KernelGlobals kg,
+                                   ConstIntegratorState state,
+                                   ccl_private ShaderData *sd,
+                                   const ccl_global KernelPhotonMap *map,
+                                   const ccl_private PhotonGatherBounces *camera,
+                                   ccl_global float *buffer,
+                                   const Spectrum throughput,
+                                   const uint32_t path_flag,
+                                   const bool use_passes);
+#endif
+
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
  * combined and Caustics passes, and to the light passes and light groups if the scene has them.
  * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
@@ -632,9 +648,17 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   const PhotonGatherBounces camera = photon_gather_camera_bounces(state);
 
   PhotonGatherPasses passes;
-  const Spectrum L = photon_gather_passes_init(kg, map, path_flag, buffer, throughput, &passes) ?
-                         photon_gather<true>(kg, sd, map, &camera, &passes) :
-                         photon_gather<false>(kg, sd, map, &camera, nullptr);
+  const bool use_passes = photon_gather_passes_init(
+      kg, map, path_flag, buffer, throughput, &passes);
+#if defined(__KERNEL_CUDA_PHOTON__)
+  if (photon_gather_cuda(
+          kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes))
+  {
+    return;
+  }
+#endif
+  const Spectrum L = use_passes ? photon_gather<true>(kg, sd, map, &camera, &passes) :
+                                  photon_gather<false>(kg, sd, map, &camera, nullptr);
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
 }
 

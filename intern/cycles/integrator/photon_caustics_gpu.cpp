@@ -1192,11 +1192,20 @@ void PhotonCausticsGPU::flush_group()
     const DeviceKernelArguments args(&d_pass, &d_order, &d_sorted, &n);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n, args);
   }
+  device_ptr d_cells = map_cells_.device_pointer + group_cells_base_ * sizeof(uint);
   {
-    device_ptr d_cells = map_cells_.device_pointer + group_cells_base_ * sizeof(uint);
     int slots = int(num_slots);
     const DeviceKernelArguments args(&d_sorted_keys, &n, &slots, &d_cells);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_CELLS, n + 1, args);
+  }
+  {
+    /* The grids' occupancy bits, for the gather's early-out. */
+    int room_int = int(room);
+    device_ptr d_maps = maps_.device_pointer + size_t(first_map) * sizeof(KernelPhotonMap);
+    int slots = int(table_size);
+    const DeviceKernelArguments args(
+        &d_pass, &n, &room_int, &d_maps, &d_pass_counters, &slots, &d_cells);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_OCCUPANCY_GROUP, n, args);
   }
 
   for (int j = 0; j < num_passes; j++) {
@@ -2433,6 +2442,20 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
 
 void PhotonCausticsGPU::use_maps(const int first_sample)
 {
+  /* The CUDA photon kernels' gather (debug settings: PhotonGatherMode, and the fewest records of a
+   * query that its warp gathers together). */
+  static const int gather_mode = [] {
+    const char *value = getenv("CYCLES_PHOTON_GATHER_MODE");
+    return value ? atoi(value) : int(PHOTON_GATHER_MODE_AUTO);
+  }();
+  static const uint gather_coop_min = [] {
+    const char *value = getenv("CYCLES_PHOTON_GATHER_COOP");
+    return value ? uint(max(atoi(value), 0)) : 32u;
+  }();
+  for (int i = 0; i < num_maps_; i++) {
+    maps_.data()[i].gather_mode = gather_mode;
+    maps_.data()[i].gather_coop_min = gather_coop_min;
+  }
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);
   KernelPhotonMapsGPU &table = *maps_table_.data();
@@ -2502,6 +2525,11 @@ device_ptr PhotonCausticsGPU::build_grid(const device_ptr photons,
   {
     const DeviceKernelArguments args(&d_sorted_keys, &n_surface, &num_slots, &d_cells);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_CELLS, n_surface + 1, args);
+  }
+  {
+    /* The grid's occupancy bits, for the gather's early-out. */
+    const DeviceKernelArguments args(&d_sorted, &n_surface, &cell_size_inv, &mask, &d_cells);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_OCCUPANCY, n_surface, args);
   }
   r_order_in_b = in_b;
   return d_order;

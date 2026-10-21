@@ -363,6 +363,33 @@ struct KernelPhotonMap {
    * Threshold, PathTrace::photon_pass_paths()); null: not marked, as in every pass after the first
    * adaptive interval. The CPU's are in its kernel globals (ThreadKernelGlobalsCPU). */
   uchar *caustic_pixels = nullptr;
+  /* The surface gather of the CUDA photon kernels (photon_gather_cuda() in
+   * kernel/device/cuda/kernel_photon.cu): a PhotonGatherMode, and the fewest records a query's
+   * cells must hold for the warp to gather it together. Debug settings CYCLES_PHOTON_GATHER_MODE
+   * and CYCLES_PHOTON_GATHER_COOP (PhotonCausticsGPU::use_maps()); unused on the CPU. */
+  int gather_mode = 0;
+  uint gather_coop_min = 32;
+};
+
+/* How the CUDA photon kernels gather at surfaces (KernelPhotonMap::gather_mode). Every mode but
+ * SKIP gives the same image up to float order; AUTO, WARP and THREAD give the same bits. */
+enum PhotonGatherMode {
+  /* The early-out by the grid's occupancy bits; Lambertian receivers deferred to the end of the
+   * kernel and gathered by the warp together where a query's cells hold more than
+   * gather_coop_min records, by their own thread otherwise. */
+  PHOTON_GATHER_MODE_AUTO = 0,
+  /* No gather (timing). */
+  PHOTON_GATHER_MODE_SKIP = 1,
+  /* The early-out; Lambertian receivers each summed by their own thread in record order. */
+  PHOTON_GATHER_MODE_FAST = 2,
+  /* As AUTO, every Lambertian query gathered by the warp. */
+  PHOTON_GATHER_MODE_WARP = 3,
+  /* photon_gather() for every receiver, as before M3.T4. */
+  PHOTON_GATHER_MODE_LEGACY = 4,
+  /* The early-out, then photon_gather() for every receiver. */
+  PHOTON_GATHER_MODE_EARLY = 5,
+  /* As AUTO, every Lambertian query gathered by its own thread. */
+  PHOTON_GATHER_MODE_THREAD = 6,
 };
 
 /* Declares `name` as surface photon k of the map, as the gather reads it: a reference to the CPU's
@@ -631,6 +658,24 @@ ccl_device_inline int3 photon_grid_gather_corner(const float3 P, const float cel
 ccl_device_inline uint photon_grid_slot(const int3 cell, const uint table_mask)
 {
   return hash_uint3(uint(cell.x), uint(cell.y), uint(cell.z)) & table_mask;
+}
+
+/* Occupancy bits of a GPU grid: bit 31 of cell_start[photon_grid_slot(B)] is set for every block B
+ * of 8^3 cells that holds a surface photon (photon_grid_occupancy in
+ * kernel/device/cuda/kernel_photon.cu). The starts themselves stay below 2^31 (photon counts up to
+ * 2^30), so a reader masks them with PHOTON_GRID_START_MASK; the CPU's grid has no bits. A gather
+ * whose cells lie in unmarked blocks finds nothing: every photon within its radius lies in one of
+ * its cells (photon_grid_gather_corner()). */
+#define PHOTON_GRID_OCCUPIED 0x80000000u
+#define PHOTON_GRID_START_MASK 0x7fffffffu
+#define PHOTON_GRID_BLOCK_SHIFT 3
+
+ccl_device_inline int3 photon_grid_block(const int3 cell)
+{
+  /* Arithmetic shifts: floor division, also for negative cells. */
+  return make_int3(cell.x >> PHOTON_GRID_BLOCK_SHIFT,
+                   cell.y >> PHOTON_GRID_BLOCK_SHIFT,
+                   cell.z >> PHOTON_GRID_BLOCK_SHIFT);
 }
 
 CCL_NAMESPACE_END
