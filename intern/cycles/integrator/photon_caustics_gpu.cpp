@@ -875,18 +875,38 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     return value == nullptr || atoi(value) != 0;
   }();
   if (emit.num_volume_slots != 0 && use_volume_table) {
-    const int num_slots = int(emit.num_volume_slots);
-    photon_upload(queue_, volume_keys_, emit.volume_keys, num_slots);
-    if (volume_coeffs_.data_size < size_t(num_slots)) {
+    const size_t num_slots = size_t(emit.num_volume_slots);
+    /* The keys are the scene's (PhotonCausticsSceneData::volume_keys): uploaded once per cache
+     * generation, which every scene change starts. The table takes photon memory only where the
+     * device has it (D50 C); without, every segment evaluates its volumes, the same photons. */
+    const bool keys_resized = volume_keys_.size() != num_slots;
+    const size_t growth = (keys_resized ? num_slots * sizeof(int2) : 0) +
+                          ((volume_coeffs_.data_size < num_slots) ?
+                               num_slots * sizeof(KernelPhotonVolumeCoeff) :
+                               0);
+    const bool table_fits = growth == 0 || device_has_memory(growth);
+    if (table_fits && (keys_resized || !volume_keys_uploaded_ ||
+                       volume_keys_generation_ != cache_generation_))
+    {
+      photon_upload(queue_, volume_keys_, emit.volume_keys, int(num_slots));
+      volume_keys_uploaded_ = true;
+      volume_keys_generation_ = cache_generation_;
+    }
+    if (table_fits && volume_coeffs_.data_size < num_slots) {
       volume_coeffs_.free();
       volume_coeffs_.alloc_to_device(num_slots, false);
     }
-    if (!device_->have_error()) {
+    if (!table_fits && !logged_no_volume_table_) {
+      LOG_INFO << "Caustic photons (GPU): no memory for the table of " << num_slots
+               << " homogeneous volumes: their segments evaluate the volumes";
+      logged_no_volume_table_ = true;
+    }
+    if (table_fits && !device_->have_error()) {
       device_ptr d_keys = volume_keys_.device_pointer;
       device_ptr d_coeffs = volume_coeffs_.device_pointer;
-      int n = num_slots;
+      int n = int(num_slots);
       const DeviceKernelArguments args(&d_keys, &n, &d_coeffs);
-      queue_->enqueue(DEVICE_KERNEL_PHOTON_VOLUME_COEFFS, num_slots, args);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_VOLUME_COEFFS, n, args);
       device_emit.volume_keys = (const int2 *)volume_keys_.device_pointer;
       device_emit.volume_coeffs = (const KernelPhotonVolumeCoeff *)volume_coeffs_.device_pointer;
       device_emit.num_volume_slots = emit.num_volume_slots;

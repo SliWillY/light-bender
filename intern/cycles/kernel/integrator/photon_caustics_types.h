@@ -558,7 +558,6 @@ struct KernelPhotonMeshEmitter {
   int num_prims;
 };
 
-/* What the photon tracing kernel needs to emit the photons of one pass. */
 /* The visibility that volume shaders are evaluated with for photons (the Light Path node in a
  * volume shader sees a bounce ray). */
 #define PHOTON_VOLUME_VISIBILITY \
@@ -588,6 +587,7 @@ struct KernelPhotonVolumeCoeff {
   ShaderVolumeClosure phases[PHOTON_VOLUME_COEFF_PHASES];
 };
 
+/* What the photon tracing kernel needs to emit the photons of one pass. */
 struct KernelPhotonEmit {
   /* Emitters, chosen with probability mostly proportional to an estimate of their power: a light
    * (its index in the kernel's light array), or mesh emitter i as ~i. */

@@ -195,6 +195,11 @@ class PathTrace {
    * that the buffer is "uniformly" sampled at the moment of this callback). */
   std::function<void(void)> progress_update_cb;
 
+  /* Free the memory of the caustic photon pass's volume maps (Volume Caustics): after a final
+   * render (device_free()), and at the end of each frame with Persistent Data
+   * (Session::photon_caustics_frame_finish()). */
+  void photon_caustics_free_volume_memory();
+
  protected:
   /* Actual implementation of the rendering pipeline.
    * Calls steps in order, checking for the cancel to be requested in between.
@@ -284,14 +289,6 @@ class PathTrace {
                               float intensity_scale);
   /* Free the host memory of the CPU's photon maps (photons turned off). */
   void photon_caustics_free_host_memory();
-
- public:
-  /* Free the memory of the caustic photon pass's volume maps (Volume Caustics): after a final
-   * render (device_free()), and at the end of each frame with Persistent Data
-   * (Session::photon_caustics_frame_finish()). */
-  void photon_caustics_free_volume_memory();
-
- protected:
 
   /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
    * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace

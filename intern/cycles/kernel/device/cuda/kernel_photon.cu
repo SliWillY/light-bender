@@ -87,6 +87,20 @@ struct PhotonGatherDeferred {
   PhotonGatherBounces camera;
 };
 
+/* The slot travels as the KernelGlobals pointer from integrator_shade_surface_photon() through the
+ * surface shading to photon_gather_cuda(), the only two places that convert it. This binary's GPU
+ * code never reads through KernelGlobals otherwise (kernel_data and the photon maps are constants),
+ * which kernel/device/cuda/globals.h notes for code added later. */
+ccl_device_forceinline KernelGlobals photon_gather_deferred_globals(ccl_private PhotonGatherDeferred *d)
+{
+  return (KernelGlobals)d;
+}
+
+ccl_device_forceinline ccl_private PhotonGatherDeferred *photon_gather_deferred_slot(KernelGlobals kg)
+{
+  return (ccl_private PhotonGatherDeferred *)kg;
+}
+
 /* A Lambertian query as the photon terms read it, with its cells' record ranges (the slots of
  * photon_gather()'s walk in its order, a slot seen before empty). */
 struct PhotonFastQuery {
@@ -473,7 +487,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
       (mode == PHOTON_GATHER_MODE_AUTO && num_records > map->gather_coop_min))
   {
     /* For the warp, at the end of the kernel. */
-    ccl_private PhotonGatherDeferred *d = (ccl_private PhotonGatherDeferred *)kg;
+    ccl_private PhotonGatherDeferred *d = photon_gather_deferred_slot(kg);
     d->pending = 1;
     d->camera_above = q.camera_above;
     d->P = q.P;
@@ -540,7 +554,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     q.half_thickness = q.radius_sq = 0.0f;
     q.camera_above = 0;
     q.map = nullptr;
-    q.camera = d->camera;
+    q.camera.bounce = q.camera.diffuse = q.camera.glossy = 0;
+    q.camera.transmission = q.camera.transparent = q.camera.volume = 0;
 #  pragma unroll
     for (int s = 0; s < 8; s++) {
       q.begin[s] = q.end[s] = 0u;
@@ -590,7 +605,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(
-        integrator_shade_surface((KernelGlobals)&deferred, state, render_buffer));
+        integrator_shade_surface(photon_gather_deferred_globals(&deferred), state, render_buffer));
   }
   photon_gather_deferred_finish(&deferred);
 }

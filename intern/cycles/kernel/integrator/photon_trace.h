@@ -2846,9 +2846,7 @@ ccl_device void photon_volume_stack_set_emitter(KernelGlobals kg,
 #  ifdef __KERNEL_GPU__
 ccl_device_noinline bool photon_volume_stack_coeffs(KernelGlobals kg,
                                                     IntegratorShadowState volume_state,
-                                                    const ccl_private Ray *ray,
                                                     const ccl_private KernelPhotonEmit *emit,
-                                                    const int step,
                                                     const PathRayVisibility visibility,
                                                     ccl_private Spectrum *r_sigma_t,
                                                     ccl_private Spectrum *r_sigma_s,
@@ -2873,16 +2871,12 @@ ccl_device Spectrum photon_volume_transmittance(KernelGlobals kg,
   if (emit != nullptr && emit->num_volume_slots != 0 &&
       !kernel_data.integrator.volume_ray_marching && volume_is_homogeneous<true>(kg, shadow_state))
   {
-    Ray piece = *ray;
-    piece.tmax = tmax;
     Spectrum sigma_t;
     Spectrum sigma_s;
     uint flags;
     if (photon_volume_stack_coeffs(kg,
                                    shadow_state,
-                                   &piece,
                                    emit,
-                                   step,
                                    PATH_RAY_VISIBILITY_SHADOW,
                                    &sigma_t,
                                    &sigma_s,
@@ -3031,16 +3025,12 @@ ccl_device_inline bool photon_volume_stack_phases(KernelGlobals kg,
 
 ccl_device_noinline bool photon_volume_stack_coeffs(KernelGlobals kg,
                                                     IntegratorShadowState volume_state,
-                                                    const ccl_private Ray *ray,
                                                     const ccl_private KernelPhotonEmit *emit,
-                                                    const int step,
                                                     const PathRayVisibility visibility,
                                                     ccl_private Spectrum *r_sigma_t,
                                                     ccl_private Spectrum *r_sigma_s,
                                                     ccl_private uint *r_flags)
 {
-  (void)ray;
-  (void)step;
   Spectrum sigma_t = zero_spectrum();
   Spectrum sigma_s = zero_spectrum();
   uint flags = 0;
@@ -3403,9 +3393,7 @@ photon_volume_sample(KernelGlobals kg,
   if (emit->num_volume_slots == 0 ||
       !photon_volume_stack_coeffs(kg,
                                   volume_state,
-                                  &segment,
                                   emit,
-                                  step,
                                   PHOTON_VOLUME_VISIBILITY,
                                   &sigma_t,
                                   &sigma_s,

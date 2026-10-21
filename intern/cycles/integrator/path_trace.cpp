@@ -879,9 +879,13 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
     return;
   }
   const KernelPhotonMap *map = photon_caustics_pass_.kernel_map();
+  /* The records and both grids' slot tables (table_mask + 2 starts each). */
   const size_t map_bytes = (size_t(map->num_photons) + size_t(map->num_volume_photons)) *
                                sizeof(KernelPhoton) +
-                           (size_t(map->table_mask) + 2) * sizeof(uint);
+                           (size_t(map->table_mask) + 2) * sizeof(uint) +
+                           ((map->num_volume_photons > 0) ?
+                                (size_t(map->volume_table_mask) + 2) * sizeof(uint) :
+                                0);
   if (photon_cpu_cache_max_ == 0) {
     /* As many maps as an eighth of the free host memory holds (the GPU's map share), at least
      * PHOTON_CACHE_MIN_PASSES where half of it holds them, with room for passes that store a

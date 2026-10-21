@@ -343,9 +343,15 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
   }
 
   for (int s = 0; s < num_slots; s++) {
+#ifdef __KERNEL_GPU__
     /* Without the GPU grid's occupancy bits (PHOTON_GRID_OCCUPIED). */
     const uint begin = map->cell_start[slots[s]] & PHOTON_GRID_START_MASK;
     const uint end = map->cell_start[slots[s] + 1] & PHOTON_GRID_START_MASK;
+#else
+    /* The CPU's grid has no occupancy bits: its starts use all 32 bits. */
+    const uint begin = map->cell_start[slots[s]];
+    const uint end = map->cell_start[slots[s] + 1];
+#endif
     for (uint k = begin; k < end; k++) {
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
       const float3 d = photon_record_P(photon) - P;

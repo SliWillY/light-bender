@@ -295,6 +295,11 @@ class PhotonCausticsGPU {
    * coefficients filled before each pass's trace. */
   device_vector<int2> volume_keys_;
   device_only_memory<KernelPhotonVolumeCoeff> volume_coeffs_;
+  /* The keys on the device are those of this cache generation (trace_pass()); no memory for the
+   * table was logged. */
+  bool volume_keys_uploaded_ = false;
+  uint64_t volume_keys_generation_ = 0;
+  bool logged_no_volume_table_ = false;
   device_vector<KernelPhotonMeshEmitter> mesh_emitters_;
   device_vector<int> mesh_prims_;
   device_vector<float> mesh_cdf_;
