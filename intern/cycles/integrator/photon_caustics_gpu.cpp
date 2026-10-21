@@ -154,6 +154,11 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
     LOG_INFO << "Caustic photons (GPU): photon memory budget "
              << string_human_readable_size(memory_budget_) << " (CYCLES_PHOTON_GPU_MEMORY)";
   }
+  /* Debug: the beam's compaction ratio before the first build, as an earlier scene of the session
+   * would leave it (a test of a build that outgrows its room, build_map()). */
+  if (const char *ratio = getenv("CYCLES_PHOTON_BEAM_COMPACT_RATIO")) {
+    beam_compact_ratio_ = std::clamp(atof(ratio), 0.01, 1.0);
+  }
 }
 
 PhotonCausticsGPU::~PhotonCausticsGPU()
@@ -1681,6 +1686,11 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
               stats,
               [&](const size_t needed) { return grow_call_accel(needed, num_volume); }))
       {
+        if (!grid_serves) {
+          /* The pass is traced instead: the grid built again above leaves the call's memory. */
+          map_photons_used_ -= num_surface;
+          map_cells_used_ -= table_size + 1;
+        }
         return -1;
       }
     }
@@ -1959,6 +1969,8 @@ bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
       /* The first build: its GASes' compacted sizes first (built once more below), so that the
        * memory for them is claimed at their compacted size. */
       size_t needed = 0;
+      size_t measured_full = 0;
+      size_t measured_compacted = 0;
       for (size_t i = 0; i < chunks; i++) {
         size_t gas_output = 0;
         uint64_t handle = 0;
@@ -1972,9 +1984,14 @@ bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
           return false;
         }
         needed += photon_accel_align(compacted);
+        measured_full += gas_output;
+        measured_compacted += compacted;
       }
       needed += ias_bytes;
       if (out_used + needed > out.data_size && !grow(needed)) {
+        /* No room for them (other maps of the call hold the memory): the ratio measured, so that
+         * the pass's next build is sized by it (build_map()). */
+        beam_compact_ratio_ = double(measured_compacted) / double(max(measured_full, size_t(1)));
         return false;
       }
     }
@@ -1996,9 +2013,22 @@ bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
         return false;
       }
       const size_t compacted = read_compacted_size();
-      if (compacted == 0 || d_out + compacted > d_end ||
-          !device_->photon_accel_compact(queue_, handle, d_out, compacted, handle))
-      {
+      if (compacted == 0) {
+        return false;
+      }
+      if (d_out + compacted > d_end) {
+        /* The GASes compact less than the ratio the room was sized by (the last build's, maybe an
+         * earlier scene's in the same session): the ratio measured so far, this chunk included, and
+         * at least a tenth more than the old one, sizes the pass's next build (build_map()). */
+        const double measured = double(gas_compacted + compacted) /
+                                double(max(gas_full + gas_output, size_t(1)));
+        LOG_DEBUG << "Caustic photons (GPU): the beam's compacted acceleration structures of pass "
+                  << pending_emit_.pass << " outgrew their room (compaction ratio "
+                  << beam_compact_ratio_ << ", measured " << measured << ")";
+        beam_compact_ratio_ = std::min(std::max(measured, beam_compact_ratio_ * 1.1), 1.0);
+        return false;
+      }
+      if (!device_->photon_accel_compact(queue_, handle, d_out, compacted, handle)) {
         return false;
       }
       gas_full += gas_output;
@@ -2007,6 +2037,9 @@ bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
     }
     else if (!build_chunk(i, d_out, size_t(d_end - d_out), gas_output, handle)) {
       return false;
+    }
+    else {
+      gas_full += gas_output;
     }
     KernelPhotonAccelInstance &instance = instances[i];
     instance = KernelPhotonAccelInstance();
@@ -2045,6 +2078,9 @@ bool PhotonCausticsGPU::build_volume_accel(const device_ptr records,
   const size_t used = size_t(d_out - out.device_pointer);
   stats.accel_bytes += used - out_used;
   out_used = used;
+  LOG_TRACE << "Caustic photons (GPU): the beam over the " << num_volume << " volume photons of pass "
+            << pending_emit_.pass << ": " << chunks << " GASes of " << gas_full << " bytes, "
+            << gas_compacted << " compacted, instance AS " << ias_output << " bytes";
   if (compact && gas_full > 0) {
     const bool first = beam_compact_ratio_ < 0.0;
     beam_compact_ratio_ = double(gas_compacted) / double(gas_full);
@@ -2406,10 +2442,23 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
         if (device_->have_error()) {
           return false;
         }
-        /* Not expected: the loop above checked the build's scratch and output memory for this
-         * chunk (map_fits(), cache_fits()). The map then has no volume photons, and the pass's beam
-         * is missing (logged; not counted as dropped photons, which path_trace.cpp reports as a
-         * pass that keeps its first paths' photons). */
+        if (!beam_retry_) {
+          /* The structures outgrew the room the loop above sized for them (map_fits(),
+           * cache_fits()): with compaction by the ratio of an earlier build, maybe of another scene
+           * in the same session, which build_volume_accel() has now corrected. The pass is built
+           * once more from the start, sized by that ratio, into the call's map memory (a pass to
+           * keep isn't kept then): the memory grown for it, or it is the next call's first map.
+           * Nothing of this attempt is claimed (the used counts advance below). */
+          beam_retry_ = true;
+          pending_cache_ = false;
+          const bool built = build_map(stats);
+          beam_retry_ = false;
+          return built;
+        }
+        /* Not expected: built once more by the corrected ratio, the beam still didn't fit. The map
+         * then has no volume photons, and the pass's beam is missing (logged; not counted as
+         * dropped photons, which path_trace.cpp reports as a pass that keeps its first paths'
+         * photons). */
         if (!logged_no_accel_) {
           LOG_WARNING << "Caustic photons (GPU): the acceleration structure over the " << num_volume
                       << " volume photons of pass " << pending_emit_.pass
@@ -2426,14 +2475,9 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.table_mask = (num_surface > 0) ? uint(table_size - 1) : 0u;
   map.num_volume_photons = uint(num_beam);
   map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)d_volume_out : nullptr;
-  if (to_cache && num_volume > 0 && num_beam == 0) {
-    /* The beam couldn't be built (logged): the memory is used by this call's map, which isn't
-     * kept. */
-    cache_photons_used_ += num_surface;
-    cache_cells_used_ += num_cells;
-    cache_volume_used_ += num_volume;
-  }
-  else if (to_cache) {
+  /* A pass to keep whose beam failed was built again into the call's map memory (above), so a map
+   * in the cache's memory is always kept: no cache memory is used by a map that isn't. */
+  if (to_cache) {
     cache_photons_used_ += num_surface;
     cache_cells_used_ += num_cells;
     cache_volume_used_ += num_volume;

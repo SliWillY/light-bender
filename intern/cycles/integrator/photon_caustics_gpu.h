@@ -376,10 +376,13 @@ class PhotonCausticsGPU {
   device_only_memory<float> volume_aabbs_;
   device_only_memory<uchar> volume_accel_temp_;
   /* With GAS compaction: a chunk's GAS before it is compacted, its compacted size, and the
-   * compacted share of the last build's GASes (-1 before the first). */
+   * compacted share of the last build's GASes (-1 before the first; CYCLES_PHOTON_BEAM_COMPACT_RATIO
+   * sets it, a debug setting), corrected by a build that outgrew the room it sized. */
   device_only_memory<uchar> volume_accel_chunk_;
   device_vector<uint64_t> volume_compacted_size_;
   double beam_compact_ratio_ = -1.0;
+  /* build_map() builds a pass once more after its beam's structures didn't fit (at most once). */
+  bool beam_retry_ = false;
   /* A pass's volume photons were left out for want of the beam's memory (logged once). */
   bool logged_volume_dropped_ = false;
   device_vector<KernelPhotonAccelInstance> volume_instances_;
