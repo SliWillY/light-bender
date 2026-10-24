@@ -302,8 +302,14 @@ class PathTrace {
    * the same for any split of an interval into works, which never span a filter sample. Without
    * Noise Threshold every pass traces N. The radius follows the photon paths traced
    * since the first pass (photon_cumulative_paths()). A tiled render runs each tile from pass 1
-   * (its own caustic pixels, N_j and radii: at most F^(-1/6) apart in radius between tiles). */
+   * with the frame's schedule: the N_j of an interval, and with them the radii, as the first tile
+   * to reach that interval decided them from its own counts (without the floor for no caustic
+   * pixel, which one tile can't tell for the frame), so the tiles' caustics join without a step
+   * (M3.T6F). photon_budget_tiled(): a tiled render with that schedule;
+   * photon_budget_later_tile(): rendering one of its tiles after the first. */
   bool photon_budget_active() const;
+  bool photon_budget_tiled() const;
+  bool photon_budget_later_tile() const;
   int photon_pass_paths(int pass);
   /* The last pass (1-based) of interval 0, in which caustic pixels are marked. */
   int photon_budget_mark_last_pass() const;
@@ -311,7 +317,9 @@ class PathTrace {
   void photon_budget_count(int first_pass, int num_passes, uint64_t marked);
   /* The adaptive filter after the last photon work left num_active_pixels pixels active. */
   void photon_budget_filtered(uint num_active_pixels);
-  int64_t photon_cumulative_paths(int pass) const;
+  /* C_k: the photon paths of passes 1 to `pass`, by this render's N_j, or with `frame` by the
+   * frame's schedule (photon_budget_frame_paths_). */
+  int64_t photon_cumulative_paths(int pass, bool frame = false) const;
 
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();
@@ -426,6 +434,9 @@ class PathTrace {
   int photon_budget_last_pass_ = 0;
   vector<int> photon_budget_paths_;
   mutable vector<int64_t> photon_budget_paths_before_;
+  /* A tiled render's schedule for the frame's tiles (photon_pass_paths()), and its sums. */
+  vector<int> photon_budget_frame_paths_;
+  mutable vector<int64_t> photon_budget_frame_paths_before_;
   /* Logged once when the device had no memory for the marks of caustic pixels. */
   bool photon_budget_no_memory_logged_ = false;
 

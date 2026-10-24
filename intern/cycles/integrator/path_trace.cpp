@@ -605,6 +605,28 @@ void PathTrace::photon_caustics_set_first_radius(const vector<float3> &positions
   }
 }
 
+/* How the tiles of a tiled render share the photon budget's schedule (photon_pass_paths()).
+ * CYCLES_PHOTON_TILE_SCHEDULE overrides it (a debug setting for measurements). */
+enum PhotonTileSchedule {
+  /* Each tile its own photon paths per pass and radii, from its own counts (before M3.T6F). */
+  PHOTON_TILE_SCHEDULE_PER_TILE = 0,
+  /* One schedule for the frame: the photon paths per pass of each interval, and with them the
+   * radii, as the first tile to reach the interval decided them. */
+  PHOTON_TILE_SCHEDULE_FRAME = 1,
+  /* Each tile its own photon paths per pass, but the radii of the frame's schedule. */
+  PHOTON_TILE_SCHEDULE_FRAME_RADIUS = 2,
+};
+
+static PhotonTileSchedule photon_tile_schedule()
+{
+  static const PhotonTileSchedule schedule = []() {
+    const char *value = getenv("CYCLES_PHOTON_TILE_SCHEDULE");
+    const int mode = value ? atoi(value) : int(PHOTON_TILE_SCHEDULE_FRAME);
+    return (mode >= 0 && mode <= 2) ? PhotonTileSchedule(mode) : PHOTON_TILE_SCHEDULE_FRAME;
+  }();
+  return schedule;
+}
+
 float PathTrace::photon_caustics_pass_radius(const int pass) const
 {
   const float first_radius = photon_caustics_params_.radius_auto ?
@@ -615,7 +637,10 @@ float PathTrace::photon_caustics_pass_radius(const int pass) const
    * renders without Noise Threshold are unchanged). A pass of N/10 paths moves the schedule on by a
    * tenth of a pass. */
   const int64_t num_photons = max(photon_caustics_params_.num_photons, 1);
-  const int64_t cumulative = photon_cumulative_paths(pass);
+  /* A tiled render's tiles share the frame's schedule (photon_pass_paths()); with the debug
+   * setting CYCLES_PHOTON_TILE_SCHEDULE=2 only its radii. */
+  const int64_t cumulative = photon_cumulative_paths(
+      pass, photon_budget_tiled() && photon_tile_schedule() == PHOTON_TILE_SCHEDULE_FRAME_RADIUS);
   if (cumulative == int64_t(max(pass, 1)) * num_photons) {
     return PhotonCausticsPass::pass_radius(first_radius, photon_caustics_params_.alpha, pass);
   }
@@ -664,14 +689,37 @@ bool PathTrace::photon_budget_active() const
          photon_budget_floor() < 1.0f;
 }
 
+bool PathTrace::photon_budget_tiled() const
+{
+  return tile_manager_.has_multiple_tiles() &&
+         photon_tile_schedule() != PHOTON_TILE_SCHEDULE_PER_TILE;
+}
+
+bool PathTrace::photon_budget_later_tile() const
+{
+  /* The tiles of a frame are rendered in order, the first at the buffer's origin
+   * (TileManager::get_tile_for_index()); every frame starts with it again. */
+  const Tile &tile = tile_manager_.get_current_tile();
+  return photon_budget_tiled() && (tile.x != 0 || tile.y != 0);
+}
+
 int PathTrace::photon_pass_paths(const int pass)
 {
   const int num_paths = photon_caustics_params_.num_photons;
   if (pass <= 1) {
     photon_budget_marked_ = -1;
     photon_budget_active_pixels_.clear();
+    /* A tiled render's later tiles keep the frame's schedule (photon_budget_frame_paths_), which
+     * the first tile starts. */
+    if (!photon_budget_later_tile()) {
+      photon_budget_frame_paths_.clear();
+      photon_budget_frame_paths_before_.clear();
+    }
     photon_budget_paths_.clear();
     photon_budget_paths_before_.clear();
+    if (photon_budget_later_tile() && photon_tile_schedule() == PHOTON_TILE_SCHEDULE_FRAME) {
+      photon_budget_paths_ = photon_budget_frame_paths_;
+    }
   }
   if (!photon_budget_active()) {
     return num_paths;
@@ -694,11 +742,15 @@ int PathTrace::photon_pass_paths(const int pass)
   const int64_t active = (interval - 1 < int(photon_budget_active_pixels_.size())) ?
                              photon_budget_active_pixels_[interval - 1] :
                              -1;
+  /* A tiled render's schedule serves every tile of the frame, so the tile that decides an interval
+   * can't tell from its own pixels that photons add nothing: the floor for no caustic pixel in
+   * interval 0 applies to renders of one tile. */
+  const bool tiled = photon_budget_tiled();
   double share = 1.0;
-  if (marked >= 0 && active >= 0 && pixels > 0) {
+  if ((marked >= 0 || tiled) && active >= 0 && pixels > 0) {
     /* The pixels still sampling, as the camera's work: no caustic pixel in interval 0 means
      * photons add nothing to the image, so the floor. */
-    share = (marked > 0) ? std::min(double(active) / double(pixels), 1.0) : 0.0;
+    share = (marked > 0 || tiled) ? std::min(double(active) / double(pixels), 1.0) : 0.0;
     const int floor_paths = max(int(std::round(double(num_paths) * double(floor))), 1);
     paths = std::clamp(int(std::round(double(num_paths) * share)), floor_paths, num_paths);
   }
@@ -710,10 +762,24 @@ int PathTrace::photon_pass_paths(const int pass)
   if (int(photon_budget_paths_before_.size()) > interval + 1) {
     photon_budget_paths_before_.resize(interval + 1);
   }
+  if (tiled) {
+    /* The frame's schedule: the first tile to reach an interval decides it for every later tile.
+     */
+    if (int(photon_budget_frame_paths_.size()) <= interval) {
+      photon_budget_frame_paths_.resize(interval + 1, 0);
+    }
+    if (photon_budget_frame_paths_[interval] <= 0) {
+      photon_budget_frame_paths_[interval] = paths;
+      if (int(photon_budget_frame_paths_before_.size()) > interval + 1) {
+        photon_budget_frame_paths_before_.resize(interval + 1);
+      }
+    }
+  }
   LOG_INFO << "Caustic photons: Noise Threshold interval " << interval << " from pass " << pass
            << ": " << active << " of " << pixels << " pixels active after the filter of interval "
            << interval - 1 << " (" << marked << " caustic pixels in interval 0), share " << share
-           << ", floor " << floor << ": " << paths << " photon paths per pass";
+           << ", floor " << floor << ": " << paths << " photon paths per pass"
+           << (tiled ? " (decided for the frame's tiles)" : "");
   return paths;
 }
 
@@ -768,23 +834,23 @@ void PathTrace::photon_budget_filtered(const uint num_active_pixels)
             << ")";
 }
 
-int64_t PathTrace::photon_cumulative_paths(const int pass) const
+int64_t PathTrace::photon_cumulative_paths(const int pass, const bool frame) const
 {
   const int64_t num_paths = photon_caustics_params_.num_photons;
-  if (!photon_budget_active() || photon_budget_paths_.empty()) {
+  const vector<int> &schedule = frame ? photon_budget_frame_paths_ : photon_budget_paths_;
+  if (!photon_budget_active() || schedule.empty()) {
     return int64_t(max(pass, 1)) * num_paths;
   }
   const AdaptiveSampling &adaptive = photon_budget_adaptive_;
   const int k = max(pass, 1);
   const int interval = photon_budget_interval(adaptive, k - 1);
   const auto interval_paths = [&](const int j) -> int64_t {
-    return (j < int(photon_budget_paths_.size()) && photon_budget_paths_[j] > 0) ?
-               int64_t(photon_budget_paths_[j]) :
-               num_paths;
+    return (j < int(schedule.size()) && schedule[j] > 0) ? int64_t(schedule[j]) : num_paths;
   };
   /* The paths of the intervals before this one, as running sums kept from earlier calls (deciding
    * an interval drops those after it, photon_pass_paths()): each interval is summed once. */
-  vector<int64_t> &before = photon_budget_paths_before_;
+  vector<int64_t> &before = frame ? photon_budget_frame_paths_before_ :
+                                    photon_budget_paths_before_;
   if (before.empty()) {
     before.push_back(0);
   }
