@@ -51,7 +51,7 @@ struct PhotonCausticsSceneData {
   /* Bounding spheres of the caster objects, which photons aim at. */
   int num_casters = 0;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
-  /* Cast Photon Caustics per light of the device scene's light array (Casters: Selected). */
+  /* Cast Photon Caustics per light of the device scene's light array (both Casters modes). */
   vector<bool> light_cast;
   /* Per light of the device scene's light array: whether it can reach a caster's bounding sphere
    * directly, so that its photons can aim. */
@@ -64,7 +64,7 @@ struct PhotonCausticsSceneData {
   vector<float> mesh_cdf;
   vector<float> mesh_flux;
   /* The world as an emitter: an estimate of its average radiance, zero if its shader emits
-   * nothing, and its Cast Photon Caustics (Casters: Selected). */
+   * nothing, and its Cast Photon Caustics (Casters: All and Selected). */
   float world_radiance = 0.0f;
   bool world_cast = true;
   /* The caustics cut can keep a closure that camera paths sample as glossy: SVM's hair closures,

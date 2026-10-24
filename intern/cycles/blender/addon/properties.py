@@ -225,6 +225,7 @@ enum_view3d_shading_render_pass = (
 
     ('VOLUME_DIRECT', "Volume Direct", "Show the Volume Direct render pass"),
     ('VOLUME_INDIRECT', "Volume Indirect", "Show the Volume Indirect render pass"),
+    ('CAUSTICS', "Caustics", "Show the Caustics render pass"),
 
     ('', "Data", ""),
 
@@ -409,10 +410,19 @@ def update_render_engine(self, context):
 
 
 def update_photon_caustics(self, context):
-    # A scene's photon caustics setting changed: its Radius Mode is stored now (version_update.py),
-    # so that a file written without save_pre (autosave, quit.blend) keeps it.
+    # A scene's photon caustics setting changed: its Radius Mode and Radius are stored now
+    # (version_update.py), so that a file written without save_pre (autosave, quit.blend) keeps them.
     from . import version_update
     version_update.photon_caustics_radius_mode_stamp(self)
+
+
+def get_photon_caustics_photons_millions(self):
+    return self.photon_caustics_photons / 1e6
+
+
+def set_photon_caustics_photons_millions(self, value):
+    # The stored count, at least one photon path and at most 2^30 (photon_caustics_photons).
+    self.photon_caustics_photons = min(max(round(value * 1e6), 1), 1 << 30)
 
 
 def update_world(self, context):
@@ -710,58 +720,49 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     use_photon_caustics: BoolProperty(
         name="Photon Caustics",
-        description="Render caustics from glass, water and metal with a photon pass traced from the lights. "
-        "Camera paths then skip caustic light, as with Reflective and Refractive Caustics off, "
-        "and the photons supply it. CPU and OptiX (with OptiX not yet with Open Shading Language, "
-        "which renders without photons). Area, point, spot and sun lights, emissive mesh "
-        "surfaces and the world emit photons; emissive volumes, curves and point clouds don't yet, "
-        "so they get no caustics while photons "
-        "render (Shadow Caustics are off for all lights too). World photons don't start at "
-        "portals: in a room lit through windows, tick the casters. Smooth thin-walled glass stays "
-        "see-through for bounced light. Light Path node tricks (such as "
-        "windows that are Transparent for diffuse rays) and OSL raytype() give approximate "
-        "caustics. Caustics seen via hair (except OSL hair closures) and those through OSL's "
-        "singular reflection() and refraction() are counted twice. Object ray visibility "
-        "(except Volume Scatter), a light's Cast Shadow and light and shadow linking act on "
-        "photon caustics as on path-traced ones: a shadow-only light blocker blocks only light "
-        "sampling, so it doesn't block caustics through smooth glass. Light Paths limits cut photon caustics "
-        "as they cut path-traced light. A light's Max Bounces cuts the whole caustic of a rough "
-        "or diffuse surface it lights, where path tracing keeps the part it finds by BSDF "
-        "sampling. On coarse smooth-shaded glass "
-        "or metal, the material's Bump Map Correction can make caustics there slightly darker than "
-        "path tracing: use a finer mesh or turn it off on that material",
+        description="Render caustics from glass, water and metal with photons traced from the lights, "
+        "with far less noise than path tracing (CPU and single OptiX GPU)",
         update=update_photon_caustics,
         default=False,
     )
 
     photon_caustics_photons: IntProperty(
         name="Photons",
-        description="Number of photon paths traced from the lights for every sample. Photon noise "
-        "is per pixel: with Radius Mode Auto, a larger image needs more photons for the same noise",
+        description="Number of photon paths traced from the lights per sample. Higher values reduce "
+        "caustic noise at the cost of render time",
         min=1, max=1 << 30, soft_max=1 << 24,
         update=update_photon_caustics,
         default=1000000,
     )
 
+    # Photons in millions: the stored count (photon_caustics_photons) shown and edited as a float.
+    photon_caustics_photons_millions: FloatProperty(
+        name="Photons (M)",
+        description="Number of photon paths traced from the lights per sample, in millions. Higher "
+        "values reduce caustic noise at the cost of render time",
+        min=0.001, max=1073.741824, soft_min=0.1, soft_max=10.0,
+        step=10, precision=3,
+        get=get_photon_caustics_photons_millions,
+        set=set_photon_caustics_photons_millions,
+    )
+
     photon_caustics_radius_mode: EnumProperty(
         name="Radius Mode",
-        description="How the radius within which photons are gathered is set",
+        description="How the photon gather radius is set",
         items=(
-            ('AUTO', "Auto",
-             "Set the radius in pixels (Detail), from where the first sample's photons land as seen "
-             "from the camera, so the same settings work at any scene scale"),
-            ('FIXED', "Fixed",
-             "Set the radius in scene units (Radius); files saved before Radius Mode keep this"),
+            ('AUTO', "Auto", "Set the radius in pixels, the same sharpness at any scene scale"),
+            ('FIXED', "Fixed", "Set the radius in scene units"),
         ),
+        update=update_photon_caustics,
         default='AUTO',
     )
 
     photon_caustics_detail: FloatProperty(
-        name="Detail",
-        description="Sharpness of photon caustics, as the radius in pixels within which photons are "
-        "gathered at the first sample: smaller is sharper and noisier, larger smoother and blurrier. "
-        "The radius shrinks with every sample, so the result converges",
+        name="Radius",
+        description="Photon gather radius in pixels at the first sample. Lower values give sharper "
+        "caustics with more noise, higher values smoother caustics with more blur",
         min=0.01, soft_min=0.5, soft_max=16.0,
+        step=100,
         update=update_photon_caustics,
         default=2.0,
         subtype='PIXEL',
@@ -769,33 +770,22 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     photon_caustics_radius: FloatProperty(
         name="Radius",
-        description="Radius within which photons are gathered at the first sample (Radius Mode "
-        "Fixed). It shrinks with every sample, so the result converges",
+        description="Photon gather radius in scene units at the first sample. Lower values give "
+        "sharper caustics with more noise, higher values smoother caustics with more blur",
         min=1e-6, soft_min=1e-4, soft_max=1.0,
         update=update_photon_caustics,
-        default=0.02,
+        default=0.01,
         subtype='DISTANCE',
         unit='LENGTH',
     )
 
     photon_caustics_casters: EnumProperty(
         name="Casters",
-        description="Which surfaces make photon caustics. Casters are ticked with Cast Photon Caustics "
-        "in a material's settings or Cast in an object's Visibility",
+        description="Surfaces that cast photon caustics",
         items=(
             ('ALL', "All",
-             "Every glass, water and metal surface makes caustics. If any caster is ticked, most "
-             "photons aim at the ticked casters; the others leave the lights as usual, so the caustics "
-             "of unticked surfaces stay correct, only noisier"),
-            ('SELECTED', "Selected",
-             "Only ticked casters make caustics, by what they reflect glossily, refract or let through "
-             "(not by what they scatter diffusely), only from lights with Cast Photon Caustics and "
-             "emissive materials with Emit Photons, and only "
-             "on objects with Receive; the caustics of other surfaces drop out, as with Reflective and "
-             "Refractive Caustics off. Letting through includes plain transparency: behind a ticked "
-             "alpha cut-out, the caustics of unticked glass or metal stay. All photons aim at the "
-             "casters' bounds from the ticked lights and emissive surfaces, so a caster lit only indirectly (via a wall or an "
-             "unticked mirror) gets no caustic"),
+             "Every glossy and refractive surface casts caustics, with photons aimed at ticked casters"),
+            ('SELECTED', "Selected", "Only objects and materials with Cast enabled cast caustics"),
         ),
         update=update_photon_caustics,
         default='ALL',
@@ -803,8 +793,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     photon_caustics_intensity: FloatProperty(
         name="Intensity",
-        description="Multiplier for the light of photon caustics, in Combined and the Caustics pass. "
-        "1.0 is physically correct; other values are an artistic choice",
+        description="Brightness multiplier for photon caustics. 1.0 is physically correct",
         min=0.0, soft_max=10.0,
         update=update_photon_caustics,
         default=1.0,
@@ -812,12 +801,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     photon_caustics_volume: BoolProperty(
         name="Volume Caustics",
-        description="Photons also scatter in volumes (fog, water, smoke) and are gathered along camera "
-        "rays, so light that glass or metal focuses and a volume then scatters toward the camera "
-        "(the beam after a lens, light shafts, caustics seen in fog) comes from photons, and "
-        "caustics under fog get the light that the fog scatters toward the glass. Without it that "
-        "light is path traced or missing. It acts only in a scene with a volume that can scatter: "
-        "volumes that only absorb dim photons either way. With Volumes > Biased it has no effect",
+        description="Scatter photons in volumes, for light beams in fog, water and smoke after glass or "
+        "metal (slower rendering)",
         update=update_photon_caustics,
         default=False,
     )
@@ -1375,18 +1360,16 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
     )
 
     photon_caustics_cast: BoolProperty(
-        name="Cast Photon Caustics",
-        description="Surfaces with this material are photon caustic casters, on every object that uses "
-        "it. With Casters All, most photons aim at the casters; with Selected, only casters make "
-        "caustics, and only from light that reaches the caster's bounds directly from a ticked light: "
-        "a caster lit only indirectly (via a wall or an unticked mirror) gets no caustic",
+        name="Cast",
+        description="Cast photon caustics from surfaces with this material. With Casters set to All, "
+        "photons are aimed at them",
         default=False,
     )
 
     photon_caustics_emit: BoolProperty(
-        name="Emit Photons",
-        description="With photon caustics Casters set to Selected, emissive surfaces with this material "
-        "emit photons. No effect with Casters All",
+        name="Emit",
+        description="Emit photons from emissive surfaces with this material. When disabled, their "
+        "light casts no caustics",
         default=True,
     )
 
@@ -1431,10 +1414,9 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         default=False,
     )
     photon_caustics_cast: BoolProperty(
-        name="Cast Photon Caustics",
-        description="With photon caustics Casters set to Selected, this light emits photons. Only its "
-        "light that reaches a caster's bounds directly is aimed at, so a caster it lights only "
-        "indirectly (via a wall or an unticked mirror) gets no caustic. No effect with Casters All",
+        name="Cast",
+        description="Cast photon caustics from this light. When disabled, this light casts no caustics "
+        "at all",
         default=True,
     )
 
@@ -1461,10 +1443,9 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
         default=False,
     )
     photon_caustics_cast: BoolProperty(
-        name="Cast Photon Caustics",
-        description="With photon caustics Casters set to Selected, the world emits photons. Only its "
-        "light that reaches a caster's bounds directly is aimed at, so a caster it lights only "
-        "indirectly (via a wall or an unticked mirror) gets no caustic. No effect with Casters All",
+        name="Cast",
+        description="Cast photon caustics from the world's light. When disabled, the world casts no "
+        "caustics at all",
         default=True,
     )
     sampling_method: EnumProperty(
@@ -1679,21 +1660,15 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
     )
 
     photon_caustics_cast: BoolProperty(
-        name="Cast Photon Caustics",
-        description="This object is a photon caustic caster, whatever its materials; on an object that "
-        "instances a collection, every object of the instance is one (with nested instances, only "
-        "the outermost instancer's setting counts). With Casters All, "
-        "most photons aim at the casters; with Selected, only casters make caustics, and only from "
-        "light that reaches the caster's bounds directly from a ticked light: a caster lit only "
-        "indirectly (via a wall or an unticked mirror) gets no caustic",
+        name="Cast",
+        description="Cast photon caustics from this object, or from all objects of an instanced "
+        "collection. With Casters set to All, photons are aimed at it",
         default=False,
     )
 
     photon_caustics_receive: BoolProperty(
-        name="Receive Photon Caustics",
-        description="With photon caustics Casters set to Selected, caustics land on this object; off on "
-        "an object that instances a collection, they land on no object of the instance (with nested "
-        "instances, only the outermost instancer's setting counts). No effect with Casters All",
+        name="Receive",
+        description="Receive photon caustics on this object",
         default=True,
     )
 
@@ -1780,7 +1755,7 @@ class CyclesRenderLayerSettings(bpy.types.PropertyGroup):
     )
     use_pass_caustics: BoolProperty(
         name="Caustics",
-        description="Light from the photon caustics pass",
+        description="Deliver photon caustics pass",
         default=False,
         update=update_render_passes,
     )

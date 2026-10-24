@@ -26,13 +26,15 @@
  *
  * If the scene has casters (surfaces whose material or object is ticked), most photons aim at
  * their bounding spheres (photon_emit_direction_aimed(), photon_sun_start_aimed()), weighted by
- * the density of the mixture: the expected result is unchanged, only where the photons go. With
- * Casters: Selected, photons come only from the ticked lights and from emissive triangles whose
- * material has Emit Photons on, all of them aim at the casters, and only light that has left a
- * caster surface by a glossy, transmission or transparent bounce is stored, on objects that
- * receive: what a caster scatters diffusely makes no caustics in that mode. So a
- * caster that a ticked light reaches only indirectly (via a wall or an unticked mirror) gets no
- * caustic in that mode.
+ * the density of the mixture: the expected result is unchanged, only where the photons go.
+ * Photons come only from the ticked lights (Cast Photon Caustics), the world if ticked, and
+ * emissive triangles whose material has Emit Photons on, and are stored only on objects that
+ * receive, with Casters: All and Selected (decision D62): the light of an unticked emitter, and
+ * the caustics on an object with Receive off, drop out, as with the caustics cut alone. With
+ * Casters: Selected all photons aim at the casters, and only light that has left a caster
+ * surface by a glossy, transmission or transparent bounce is stored: what a caster scatters
+ * diffusely makes no caustics in that mode. So a caster that a ticked light reaches only
+ * indirectly (via a wall or an unticked mirror) gets no caustic in that mode.
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -3754,8 +3756,7 @@ ccl_device_inline bool photon_volume_stack_has_light_path(KernelGlobals kg,
   }
 }
 
-/* Casters: Selected: whether the volumes on the photon's stack receive caustics (none has Receive
- * off). */
+/* Whether the volumes on the photon's stack receive caustics (none has Receive off). */
 ccl_device_inline bool photon_volume_stack_receives(KernelGlobals kg,
                                                     IntegratorShadowState volume_state)
 {
@@ -4604,8 +4605,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         }
         /* A volume photon: the light that the cut takes from camera paths, as at a surface,
          * without the scattering coefficient, which the gather takes from the camera's segment
-         * (photon_volume_gather()). With Casters: Selected only light that has left a caster.
-         * Not stored if no camera path that scatters here could use it (Volume Bounces 0). */
+         * (photon_volume_gather()). With Casters: Selected only light that has left a caster;
+         * only in volumes that receive (photon_volume_stack_receives()). Not stored if no camera
+         * path that scatters here could use it (Volume Bounces 0). */
         const float3 P = ray.P + ray.D * scatter.t;
         /* Where no cut made the kept throughput another the two still differ by rounding (the
          * CPU's contracted multiply-adds), by about 1e-7 of the throughput: such a photon carries
@@ -4625,9 +4627,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                         zero_spectrum();
         }
         const float3 caustic_rgb = spectrum_to_rgb(caustic);
-        if ((!emit->casters_selected ||
-             (via_caster && photon_volume_stack_receives(kg, volume_state))) &&
-            !is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(P) &&
+        if ((!emit->casters_selected || via_caster) && !is_zero(caustic) &&
+            isfinite_safe(caustic_rgb) && isfinite_safe(P) &&
+            photon_volume_stack_receives(kg, volume_state) &&
             photon_path_bounces_allow(kg,
                                       1 + record_diffuse + record_glossy + record_transmission +
                                           record_volume,
@@ -4828,15 +4830,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * outside the RGB gamut), and those must average out exactly as they do on camera paths.
      * Non-finite photons are not stored: one would make every gather that finds it non-finite.
      * With Casters: Selected, only light that has left a caster surface by a glossy, transmission
-     * or transparent bounce is stored, and only on objects that receive: the caustics of other
-     * surfaces drop out, as with the caustics cut alone.
+     * or transparent bounce is stored: the caustics of other surfaces drop out, as with the
+     * caustics cut alone. In both modes only on objects that receive (decision D62).
      * Stored on surfaces with a diffuse closure and on subsurface surfaces: a camera path gathers
      * at the exit point of its walk, with the diffuse closure stock sets up there
      * (integrate_surface()). Burley subsurface is a diffuse closure here already, as for a camera
      * path after a diffuse bounce (bssrdf_setup()), and Random Walk becomes one
      * (photon_bssrdf_to_diffuse()). */
-    const bool store = (!emit->casters_selected ||
-                        (via_caster && !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))) &&
+    const bool store = (!emit->casters_selected || via_caster) &&
+                       !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE) &&
                        (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);

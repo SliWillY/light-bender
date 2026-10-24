@@ -64,12 +64,17 @@ def custom_bake_remap(scene):
 
 
 def photon_caustics_radius_mode_stamp(cscene):
-    # Store the scene's Radius Mode (as it is), so that do_versions() tells the scene from one saved
-    # before the setting existed. Called when a photon setting of the scene changes (properties.py):
-    # every scene from a file is versioned before (photon_caustics_radius_mode_version_and_store()),
-    # so the mode as it is is the scene's own.
-    if cscene.id_data.library is None and not cscene.is_property_set("photon_caustics_radius_mode"):
+    # Store the scene's Radius Mode and Radius (as they are), so that do_versions() tells the scene
+    # from one saved before the setting existed, or before the Radius's default changed (M3.T6F).
+    # Called when a photon setting of the scene changes (properties.py): every scene from a file is
+    # versioned before (photon_caustics_radius_mode_version_and_store()), so the values as they are
+    # are the scene's own.
+    if cscene.id_data.library is not None:
+        return
+    if not cscene.is_property_set("photon_caustics_radius_mode"):
         cscene.photon_caustics_radius_mode = cscene.photon_caustics_radius_mode
+    if not cscene.is_property_set("photon_caustics_radius"):
+        cscene.photon_caustics_radius = cscene.photon_caustics_radius
 
 
 def photon_caustics_radius_mode_version_and_store():
@@ -103,31 +108,49 @@ def photon_caustics_radius_mode_import(*_args):
 
 
 def photon_caustics_settings_stored(cscene):
-    # Whether the scene stored any of its photon caustics settings.
+    # Whether the scene stored any of its photon caustics settings. Photons (M) stores nothing of its
+    # own (a view of photon_caustics_photons), and is_property_set() is true for it in every scene.
     for prop in cscene.bl_rna.properties:
         identifier = prop.identifier
+        if identifier == "photon_caustics_photons_millions":
+            continue
         if ((identifier == "use_photon_caustics" or identifier.startswith("photon_caustics_")) and
                 cscene.is_property_set(identifier)):
             return True
     return False
 
 
+# The Radius's default before M3.T6F, kept by scenes saved with photon settings before then.
+PHOTON_CAUSTICS_RADIUS_BEFORE_T6F = 0.02
+
+
 def photon_caustics_radius_mode_versions():
     # A scene without a stored Radius Mode was saved before photon caustics had it. If it stored any
     # photon caustics setting, it has a look to keep: Radius Mode Fixed with its radius, and Photons
     # the default of then, 100k paths, where unset. A scene that stored none (every file from stock
-    # Blender) has none: it keeps today's defaults (Radius Mode Auto, Photons 1M).
+    # Blender) has none: it keeps today's defaults (Radius Mode Auto, Photons 1M, Radius 0.01 m).
+    # Likewise a scene with a photon setting stored but not its Radius was saved before the Radius's
+    # default became 0.01 m (every scene saved since then has it stored,
+    # photon_caustics_radius_mode_stamp()): it keeps 0.02 m.
     for scene in bpy.data.scenes:
         cscene = scene.cycles
-        if (not cscene.is_property_set("photon_caustics_radius_mode") and
-                photon_caustics_settings_stored(cscene)):
-            try:
+        if not photon_caustics_settings_stored(cscene):
+            continue
+        # Read before anything is set: setting a photon setting stamps the others as they are
+        # (properties.py, update_photon_caustics()).
+        mode_stored = cscene.is_property_set("photon_caustics_radius_mode")
+        photons_stored = cscene.is_property_set("photon_caustics_photons")
+        radius_stored = cscene.is_property_set("photon_caustics_radius")
+        try:
+            if not radius_stored:
+                cscene.photon_caustics_radius = PHOTON_CAUSTICS_RADIUS_BEFORE_T6F
+            if not mode_stored:
                 cscene.photon_caustics_radius_mode = 'FIXED'
-                if not cscene.is_property_set("photon_caustics_photons"):
+                if not photons_stored:
                     cscene.photon_caustics_photons = 100000
-            except (AttributeError, RuntimeError):
-                # Linked scenes that can't be edited keep the defaults.
-                pass
+        except (AttributeError, RuntimeError):
+            # Linked scenes that can't be edited keep the defaults.
+            pass
 
 
 @persistent

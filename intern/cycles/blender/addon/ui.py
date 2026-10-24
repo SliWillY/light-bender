@@ -720,11 +720,11 @@ def photon_caustics_world_emits(world):
 
 def photon_caustics_selected_ticked(context):
     """For photon caustics with Casters Selected: whether a caster (material or object) and a light
-    are ticked, the world counting as a light, and an emissive material with Emit Photons on if an
-    object of the view layer uses it (objects inside collection instances aren't looked at). A ticked caster
-    material counts even if no object uses it. A ticked object counts if it has
-    geometry or instances a collection (the tick then applies to the instance's objects). None if the
-    file is too large to check on every redraw."""
+    are ticked, the world counting as a light, and an emissive material with Emit if an object of the
+    view layer uses it (objects inside collection instances aren't looked at). A ticked caster
+    material counts even if no object uses it. A ticked object counts if it has geometry or instances
+    a collection (the tick then applies to the instance's objects). None if the file is too large to
+    check on every redraw."""
     objects = context.view_layer.objects
     materials = bpy.data.materials
     if len(objects) + len(materials) > 1000:
@@ -748,6 +748,28 @@ def photon_caustics_selected_ticked(context):
     return False
 
 
+def photon_caustics_shadow_caustics_on(context):
+    """Whether an object of the view layer has Cast Shadow Caustics on (Shadow Caustics, MNEE), which
+    photon caustics turn off while they render. False if the file is too large to check on every
+    redraw (photon_caustics_selected_ticked()'s cap)."""
+    objects = context.view_layer.objects
+    if len(objects) + len(bpy.data.materials) > 1000:
+        return False
+    return any(ob.cycles.is_caustics_caster for ob in objects if ob.type != 'LIGHT')
+
+
+def photon_caustics_render_state(context):
+    """(device supported, off on the GPU with Open Shading Language, photons render): photon caustics
+    render on the CPU and on one OptiX GPU alone (Integrator::get_photon_caustics_params(): several
+    GPUs, or CPU and GPU together, make a multi device, which renders without them), and with OptiX
+    not yet with Open Shading Language."""
+    cscene = context.scene.cycles
+    photons_device = use_cpu(context) or photon_caustics_single_optix(context)
+    photons_off_gpu = cscene.use_photon_caustics and use_optix(context) and cscene.shading_system
+    photons_render = cscene.use_photon_caustics and photons_device and not photons_off_gpu
+    return photons_device, photons_off_gpu, photons_render
+
+
 class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
     bl_label = "Caustics"
     bl_parent_id = "CYCLES_RENDER_PT_light_paths"
@@ -763,66 +785,63 @@ class CYCLES_RENDER_PT_light_paths_caustics(CyclesButtonsPanel, Panel):
         col = layout.column()
         col.prop(cscene, "blur_glossy")
         # While photons render, camera paths run with both switches off and photons supply that light.
-        # They render on the CPU and on one OptiX GPU alone (Integrator::get_photon_caustics_params():
-        # several GPUs, or CPU + GPU, make a multi device, which renders without photons), and with
-        # OptiX not yet with Open Shading Language.
-        photons_device = use_cpu(context) or photon_caustics_single_optix(context)
-        photons_off_gpu = cscene.use_photon_caustics and use_optix(context) and cscene.shading_system
-        photons_render = cscene.use_photon_caustics and photons_device and not photons_off_gpu
+        _, _, photons_render = photon_caustics_render_state(context)
         col = layout.column(heading="Caustics", align=True)
         col.active = not photons_render
         col.prop(cscene, "caustics_reflective", text="Reflective")
         col.prop(cscene, "caustics_refractive", text="Refractive")
+        if photons_render:
+            layout.label_multiline(text="Rendered by Photon Caustics (Light Bender)", icon='STATUS_INFO')
 
-        col = layout.column(heading="Photons", align=True)
-        col.prop(cscene, "use_photon_caustics", text="Photon Caustics")
-        sub = col.column(align=True)
-        sub.active = cscene.use_photon_caustics
-        sub.prop(cscene, "photon_caustics_photons")
-        sub.prop(cscene, "photon_caustics_radius_mode", text="Radius Mode")
+
+class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
+    """Light Bender's photon caustics (decision D62): a panel of its own after Light Paths, which is
+    closed by default."""
+    bl_label = "Photon Caustics (Light Bender)"
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.cycles, "use_photon_caustics", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        cscene = context.scene.cycles
+        layout.active = cscene.use_photon_caustics
+
+        col = layout.column()
+        col.prop(cscene, "photon_caustics_photons_millions", text="Photons (M)")
+        col.prop(cscene, "photon_caustics_radius_mode", text="Radius Mode")
         if cscene.photon_caustics_radius_mode == 'AUTO':
-            sub.prop(cscene, "photon_caustics_detail", text="Detail")
+            col.prop(cscene, "photon_caustics_detail", text="Radius")
         else:
-            sub.prop(cscene, "photon_caustics_radius", text="Radius")
-        sub.prop(cscene, "photon_caustics_casters", text="Casters")
-        sub.prop(cscene, "photon_caustics_intensity", text="Intensity")
-        sub.prop(cscene, "photon_caustics_volume", text="Volume Caustics")
+            col.prop(cscene, "photon_caustics_radius", text="Radius")
+        col.prop(cscene, "photon_caustics_casters", text="Casters")
+        col.prop(cscene, "photon_caustics_intensity", text="Intensity")
+        col.prop(cscene, "photon_caustics_volume", text="Volume Caustics")
         if not cscene.use_photon_caustics:
             return
 
+        photons_device, photons_off_gpu, _ = photon_caustics_render_state(context)
         col = layout.column()
         if not photons_device:
-            col.label_multiline(
-                text="Photon caustics render on the CPU and on one OptiX GPU alone. On other GPUs, with "
-                "several devices or CPU and GPU together they are off: Reflective and Refractive apply "
-                "and the Caustics pass stays black",
-                icon='STATUS_INFO')
+            col.label_multiline(text="Photon caustics render on the CPU or a single OptiX GPU only",
+                                icon='STATUS_INFO')
             return
         if photons_off_gpu:
             col.label_multiline(
-                text="With OptiX, Open Shading Language renders without photons for now: Reflective and "
-                "Refractive apply",
+                text="Photon caustics are not yet supported with Open Shading Language on OptiX",
                 icon='STATUS_INFO')
             return
-        if cscene.photon_caustics_casters == 'SELECTED':
-            ticked = photon_caustics_selected_ticked(context)
-            if ticked is None:
-                col.label_multiline(
-                    text="Only ticked casters (material or object), lights, emissive materials, the "
-                    "world and receivers make caustics",
-                    icon='STATUS_INFO')
-            elif not ticked:
-                col.label_multiline(
-                    text="No caster (material or object) seems to have Cast Photon Caustics ticked, "
-                    "or no light has it, no emissive material has Emit Photons and the world is "
-                    "black or has Cast Photon Caustics off: caustics may not render",
-                    icon='STATUS_WARNING')
-        # Photons and MNEE render the same refractive caustics, so MNEE is off with photons, for all
-        # lights. Area, point, spot and sun lights, emissive meshes and the world emit photons so far.
-        col.label_multiline(
-            text="Shadow Caustics are off for all lights. Emissive volumes, curves and point clouds "
-            "make no caustics yet",
-            icon='STATUS_INFO')
+        if cscene.photon_caustics_casters == 'SELECTED' and photon_caustics_selected_ticked(context) is False:
+            col.label_multiline(text="No caster or light has Cast enabled, so no caustics will render",
+                                icon='STATUS_WARNING')
+        # Photons and Shadow Caustics (MNEE) render the same refractive caustics, so MNEE is off with
+        # photons, for all lights.
+        if photon_caustics_shadow_caustics_on(context):
+            col.label_multiline(text="Shadow Caustics are disabled while Photon Caustics render",
+                                icon='STATUS_INFO')
 
 
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
@@ -1296,10 +1315,23 @@ class CYCLES_RENDER_PT_passes_light(CyclesButtonsPanel, Panel):
 
         col = layout.column(heading="Other", align=True)
         col.prop(view_layer, "use_pass_emit", text="Emission")
-        col.prop(cycles_view_layer, "use_pass_caustics", text="Caustics")
         col.prop(view_layer, "use_pass_environment")
         col.prop(view_layer, "use_pass_ambient_occlusion", text="Ambient Occlusion")
         col.prop(cycles_view_layer, "use_pass_shadow_catcher")
+
+
+class CYCLES_RENDER_PT_passes_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics (Light Bender)"
+    bl_context = "view_layer"
+    bl_parent_id = "CYCLES_RENDER_PT_passes"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.active = context.scene.cycles.use_photon_caustics
+        layout.prop(context.view_layer.cycles, "use_pass_caustics", text="Caustics")
 
 
 class CYCLES_RENDER_PT_passes_crypto(CyclesButtonsPanel, ViewLayerCryptomattePanelHelper, Panel):
@@ -1580,6 +1612,28 @@ class CYCLES_OBJECT_PT_shading_caustics(CyclesButtonsPanel, Panel):
         col.prop(cob, "is_caustics_receiver")
 
 
+class CYCLES_OBJECT_PT_shading_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics (Light Bender)"
+    bl_parent_id = "OBJECT_PT_shading"
+    bl_context = "object"
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return CyclesButtonsPanel.poll(context) and has_geometry_visibility(ob) and ob.type != 'LIGHT'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        cob = context.object.cycles
+        col = layout.column()
+        col.active = context.scene.cycles.use_photon_caustics
+        col.prop(cob, "photon_caustics_cast", text="Cast")
+        col.prop(cob, "photon_caustics_receive", text="Receive")
+
+
 class CYCLES_OBJECT_PT_lightgroup(CyclesButtonsPanel, Panel):
     bl_label = "Light Group"
     bl_parent_id = "OBJECT_PT_shading"
@@ -1662,32 +1716,6 @@ class CYCLES_OBJECT_PT_visibility_ray_visibility(CyclesButtonsPanel, Panel):
             sub = col.column()
             sub.prop(ob, "visible_shadow", text="Shadow")
             sub.prop(ob, "visible_raycast", text="Raycast")
-
-
-class CYCLES_OBJECT_PT_visibility_photon_caustics(CyclesButtonsPanel, Panel):
-    bl_label = "Photon Caustics"
-    bl_parent_id = "CYCLES_OBJECT_PT_visibility"
-    bl_context = "object"
-
-    @classmethod
-    def poll(cls, context):
-        ob = context.object
-        return CyclesButtonsPanel.poll(context) and has_geometry_visibility(ob) and ob.type != 'LIGHT'
-
-    def draw(self, context):
-        layout = self.layout
-        layout.use_property_split = True
-        layout.use_property_decorate = False
-
-        cscene = context.scene.cycles
-        cob = context.object.cycles
-
-        col = layout.column()
-        col.active = cscene.use_photon_caustics
-        col.prop(cob, "photon_caustics_cast", text="Cast")
-        sub = col.column()
-        sub.active = cscene.photon_caustics_casters == 'SELECTED'
-        sub.prop(cob, "photon_caustics_receive", text="Receive")
 
 
 class CYCLES_OBJECT_PT_visibility_culling(CyclesButtonsPanel, Panel):
@@ -1858,14 +1886,30 @@ class CYCLES_LIGHT_PT_settings(CyclesButtonsPanel, Panel):
         sub.prop(light, "use_shadow", text="Cast Shadow")
         sub.prop(clamp, "use_multiple_importance_sampling", text="Multiple Importance")
         sub.prop(clamp, "is_caustics_light", text="Shadow Caustics")
-        sub = col.column()
-        cscene = context.scene.cycles
-        sub.active = (not (light.type == 'AREA' and clamp.is_portal) and cscene.use_photon_caustics and
-                      cscene.photon_caustics_casters == 'SELECTED')
-        sub.prop(clamp, "photon_caustics_cast")
 
         if light.type == 'AREA':
             col.prop(clamp, "is_portal", text="Portal")
+
+
+class CYCLES_LIGHT_PT_settings_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics (Light Bender)"
+    bl_parent_id = "CYCLES_LIGHT_PT_settings"
+    bl_context = "data"
+
+    @classmethod
+    def poll(cls, context):
+        return context.light and CyclesButtonsPanel.poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        light = context.light
+        col = layout.column()
+        # Portals emit no photons.
+        col.active = context.scene.cycles.use_photon_caustics and not (light.type == 'AREA' and light.cycles.is_portal)
+        col.prop(light.cycles, "photon_caustics_cast", text="Cast")
 
 
 class CYCLES_LIGHT_PT_nodes(CyclesButtonsPanel, Panel):
@@ -2063,11 +2107,25 @@ class CYCLES_WORLD_PT_settings_surface(CyclesButtonsPanel, Panel):
         sub.prop(cworld, "is_caustics_light", text="Shadow Caustics")
         sub.prop(cworld, "use_shadows", text="Cast Shadow")
 
+
+class CYCLES_WORLD_PT_settings_surface_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics (Light Bender)"
+    bl_parent_id = "CYCLES_WORLD_PT_settings_surface"
+    bl_context = "world"
+
+    @classmethod
+    def poll(cls, context):
+        return context.world and CyclesButtonsPanel.poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
         # The world emits photons with or without sampling.
-        cscene = context.scene.cycles
-        sub = col.column()
-        sub.active = cscene.use_photon_caustics and cscene.photon_caustics_casters == 'SELECTED'
-        sub.prop(cworld, "photon_caustics_cast")
+        col = layout.column()
+        col.active = context.scene.cycles.use_photon_caustics
+        col.prop(context.world.cycles, "photon_caustics_cast", text="Cast")
 
 
 class CYCLES_WORLD_PT_settings_volume(CyclesButtonsPanel, Panel):
@@ -2221,11 +2279,34 @@ class CYCLES_MATERIAL_PT_settings(CyclesButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         layout.prop(mat, "pass_index")
-        layout.prop(mat.cycles, "photon_caustics_cast")
-        layout.prop(mat.cycles, "photon_caustics_emit")
 
     def draw(self, context):
         self.draw_shared(self, context.material)
+
+
+class CYCLES_MATERIAL_PT_settings_photon_caustics(CyclesButtonsPanel, Panel):
+    bl_label = "Photon Caustics (Light Bender)"
+    bl_parent_id = "CYCLES_MATERIAL_PT_settings"
+    bl_context = "material"
+
+    @classmethod
+    def poll(cls, context):
+        mat = context.material
+        return mat and (not mat.grease_pencil) and CyclesButtonsPanel.poll(context)
+
+    @staticmethod
+    def draw_shared(self, context, mat):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        col = layout.column()
+        col.active = context.scene.cycles.use_photon_caustics
+        col.prop(mat.cycles, "photon_caustics_cast", text="Cast")
+        col.prop(mat.cycles, "photon_caustics_emit", text="Emit")
+
+    def draw(self, context):
+        self.draw_shared(self, context, context.material)
 
 
 class CYCLES_MATERIAL_PT_settings_surface(CyclesButtonsPanel, Panel):
@@ -2777,6 +2858,7 @@ classes = (
     CYCLES_RENDER_PT_light_paths_clamping,
     CYCLES_RENDER_PT_light_paths_caustics,
     CYCLES_RENDER_PT_light_paths_fast_gi,
+    CYCLES_RENDER_PT_photon_caustics,
     CYCLES_RENDER_PT_volumes,
     CYCLES_RENDER_PT_subdivision,
     CYCLES_RENDER_PT_curves,
@@ -2806,6 +2888,7 @@ classes = (
     CYCLES_RENDER_PT_passes,
     CYCLES_RENDER_PT_passes_data,
     CYCLES_RENDER_PT_passes_light,
+    CYCLES_RENDER_PT_passes_photon_caustics,
     CYCLES_RENDER_PT_passes_crypto,
     CYCLES_RENDER_PT_passes_aov,
     CYCLES_RENDER_PT_passes_lightgroups,
@@ -2818,14 +2901,15 @@ classes = (
     CYCLES_OBJECT_PT_motion_blur,
     CYCLES_OBJECT_PT_shading_gi_approximation,
     CYCLES_OBJECT_PT_shading_caustics,
+    CYCLES_OBJECT_PT_shading_photon_caustics,
     CYCLES_OBJECT_PT_lightgroup,
     CYCLES_OBJECT_PT_visibility,
     CYCLES_OBJECT_PT_visibility_ray_visibility,
-    CYCLES_OBJECT_PT_visibility_photon_caustics,
     CYCLES_OBJECT_PT_visibility_culling,
     CYCLES_LIGHT_PT_preview,
     CYCLES_LIGHT_PT_light,
     CYCLES_LIGHT_PT_settings,
+    CYCLES_LIGHT_PT_settings_photon_caustics,
     CYCLES_LIGHT_PT_nodes,
     CYCLES_LIGHT_PT_beam_shape,
     CYCLES_WORLD_PT_preview,
@@ -2835,6 +2919,7 @@ classes = (
     CYCLES_WORLD_PT_ray_visibility,
     CYCLES_WORLD_PT_settings,
     CYCLES_WORLD_PT_settings_surface,
+    CYCLES_WORLD_PT_settings_surface_photon_caustics,
     CYCLES_WORLD_PT_settings_volume,
     CYCLES_WORLD_PT_settings_light_group,
     CYCLES_MATERIAL_PT_preview,
@@ -2842,6 +2927,7 @@ classes = (
     CYCLES_MATERIAL_PT_volume,
     CYCLES_MATERIAL_PT_displacement,
     CYCLES_MATERIAL_PT_settings,
+    CYCLES_MATERIAL_PT_settings_photon_caustics,
     CYCLES_MATERIAL_PT_settings_surface,
     CYCLES_MATERIAL_PT_settings_volume,
     CYCLES_RENDER_PT_bake,
@@ -2851,14 +2937,17 @@ classes = (
     CYCLES_RENDER_PT_bake_output_margin,
     CYCLES_RENDER_PT_debug,
     node_panel(CYCLES_MATERIAL_PT_settings),
+    node_panel(CYCLES_MATERIAL_PT_settings_photon_caustics),
     node_panel(CYCLES_MATERIAL_PT_settings_surface),
     node_panel(CYCLES_MATERIAL_PT_settings_volume),
     node_panel(CYCLES_WORLD_PT_ray_visibility),
     node_panel(CYCLES_WORLD_PT_settings),
     node_panel(CYCLES_WORLD_PT_settings_surface),
+    node_panel(CYCLES_WORLD_PT_settings_surface_photon_caustics),
     node_panel(CYCLES_WORLD_PT_settings_volume),
     node_panel(CYCLES_LIGHT_PT_light),
     node_panel(CYCLES_LIGHT_PT_settings),
+    node_panel(CYCLES_LIGHT_PT_settings_photon_caustics),
     node_panel(CYCLES_LIGHT_PT_beam_shape)
 )
 

@@ -304,16 +304,15 @@ static bool photon_caustics_lights(const Scene *scene,
 
 /* Mesh emitters: the mesh objects (not volumes) that camera paths can hit by a bounce and that
  * have emissive triangles, whatever their materials' Emission Sampling: camera paths get the light
- * of a triangle that isn't sampled as a light by hitting it. With Casters: Selected only the
- * triangles of materials with Emit Photons on.
+ * of a triangle that isn't sampled as a light by hitting it. Only the triangles of materials with
+ * Emit Photons on, with Casters: All and Selected (decision D62: the light of the others makes no
+ * caustics, as with the caustics cut alone).
  *
  * Each emitter gets its emissive triangles and a CDF over them by world area times the shader's
  * emission estimate. The kernel reads a triangle's probability back from the same float CDF and
  * mixes a uniform pick into it, so the estimate only spends the photons, it can't bias them.
  * Textures, and whether a side emits at all, are accounted for per photon. */
-static void photon_caustics_mesh_emitters(const Scene *scene,
-                                          const bool casters_selected,
-                                          PhotonCausticsSceneData &data)
+static void photon_caustics_mesh_emitters(const Scene *scene, PhotonCausticsSceneData &data)
 {
   data.mesh_emitters.clear();
   data.mesh_prims.clear();
@@ -336,7 +335,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
     bool any_emission = false;
     for (size_t i = 0; i < used_shaders.size(); i++) {
       const Shader *shader = static_cast<const Shader *>(used_shaders[i]);
-      if (casters_selected && !shader->get_photon_caustics_emit()) {
+      if (!shader->get_photon_caustics_emit()) {
         continue;
       }
       shader_emission[i] = average(fabs(shader->emission_estimate));
@@ -551,7 +550,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   photon_caustics_casters(scene, data);
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
-  photon_caustics_mesh_emitters(scene, params.casters_selected, data);
+  photon_caustics_mesh_emitters(scene, data);
   photon_caustics_volumes(scene, data);
   photon_caustics_shading(scene, data);
 
@@ -744,8 +743,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * area. The shader, spread and blend are accounted for per photon.
    *
    * Only the real lights: portals are packed after them in the light array and most of their
-   * kernel data is never written. With Casters: Selected only the ticked lights, and none if
-   * there is no caster to aim at.
+   * kernel data is never written. Only the lights with Cast Photon Caustics on, with Casters: All
+   * and Selected (decision D62: an unticked light makes no caustics at all, as with the caustics
+   * cut alone), and with Selected none if there is no caster to aim at.
    *
    * A light that can't reach any caster (photon_caustics_light_reaches()) doesn't aim: every
    * aimed photon would leave it in a direction it doesn't emit in. With Casters: All its photons
@@ -770,8 +770,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                   << " lights emit photons";
       break;
     }
-    if (casters_selected_ &&
-        (scene_.num_casters == 0 || i >= scene_.light_cast.size() || !scene_.light_cast[i]))
+    if (i >= scene_.light_cast.size() || !scene_.light_cast[i] ||
+        (casters_selected_ && scene_.num_casters == 0))
     {
       continue;
     }
@@ -817,9 +817,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
 
   /* Mesh emitters (photon_caustics_mesh_emitters()), after the lights as ~index, with the flux
    * of one side of their emissive triangles: an emissive quad gets about the photons of the area
-   * light it stands for. They aim as a light that reaches every caster; with Casters: Selected
-   * they hold only the triangles of materials with Emit Photons on, and none emit if there is no
-   * caster. A light's Max Bounces doesn't apply to them. */
+   * light it stands for. They aim as a light that reaches every caster; they hold only the
+   * triangles of materials with Emit Photons on, and with Casters: Selected none emit if there is
+   * no caster. A light's Max Bounces doesn't apply to them. */
   if (!(casters_selected_ && scene_.num_casters == 0)) {
     for (size_t i = 0; i < scene_.mesh_emitters.size(); i++) {
       const float flux = scene_.mesh_flux[i];
@@ -833,13 +833,14 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   }
 
   /* The world (photon_caustics_world()), last, on the sun's scale: its radiance summed over all
-   * directions times the area its photons cover. It aims as a sun does; with Casters: Selected it
-   * emits if its Cast Photon Caustics is on and there is a caster. Its background light, if light
+   * directions times the area its photons cover. It aims as a sun does; it emits if its Cast
+   * Photon Caustics is on (Casters: All and Selected, decision D62), with Selected only if there
+   * is a caster. Its background light, if light
    * sampling serves the world, gives the kernel the light's flags and Max Bounces. */
   world_emitter_ = -1;
   world_light_ = LAMP_NONE;
-  if (scene_.world_radiance > 0.0f && scene_area > 0.0f &&
-      !(casters_selected_ && (scene_.num_casters == 0 || !scene_.world_cast)))
+  if (scene_.world_radiance > 0.0f && scene_area > 0.0f && scene_.world_cast &&
+      !(casters_selected_ && scene_.num_casters == 0))
   {
     const float world_aim_probability = (scene_.num_casters > 0) ? aim_probability : 0.0f;
     const float flux = scene_.world_radiance * M_4PI_F *
