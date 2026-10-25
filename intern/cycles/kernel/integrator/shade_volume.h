@@ -83,6 +83,11 @@ struct VolumeShaderCoefficients {
 struct EquiangularCoefficients {
   float3 P;
   Interval<float> t_range;
+#ifdef __PHOTON_CAUSTICS__
+  /* Light Bender (D63): photon caustics render, so equiangular samples keep their angle below pi/2
+   * (volume_equiangular_sample_below_half_pi()). Set where the coefficients are made. */
+  bool below_half_pi;
+#endif
 };
 
 /* Evaluate extinction coefficient at `sd->P`. */
@@ -804,6 +809,51 @@ ccl_device float volume_equiangular_pdf(const ccl_private Ray *ccl_restrict ray,
 
   return pdf;
 }
+
+#  ifdef __PHOTON_CAUSTICS__
+/* Light Bender (D63): the largest float below pi/2. For a ray that leaves the scene (tmax =
+ * FLT_MAX) atan2f() rounds theta_b to float(pi/2), which lies above pi/2; the largest samples'
+ * angle then rounds to it, the CPU's accurate tanf() returns about -2.3e7 there and the sample's
+ * pdf collapses to about 1e-15, so the sample is weighted 1e11 to 1e13 too high: fireflies in
+ * world fog with Volume Sampling Equiangular (decision D61; GPU fast math has no negative
+ * extreme there). Below pi/2 tanf() stays positive: the point lies far away, where it adds
+ * nothing. */
+#    define VOLUME_EQUIANGULAR_MAX_ANGLE 1.57079625f
+
+/* Light Bender (D63): volume_equiangular_sample() with the sampled angle kept below pi/2
+ * (VOLUME_EQUIANGULAR_MAX_ANGLE), called instead of it while photon caustics render. The stock
+ * function stays as it is, so that renders without photons are unchanged bit for bit. theta_b
+ * isn't clamped, so the pdf is volume_equiangular_pdf()'s for every sample it can return. */
+ccl_device_noinline float volume_equiangular_sample_below_half_pi(
+    const ccl_private Ray *ccl_restrict ray,
+    const ccl_private EquiangularCoefficients &coeffs,
+    const float xi,
+    ccl_private float *pdf)
+{
+  const float delta = dot((coeffs.P - ray->P), ray->D);
+  const float D = len(coeffs.P - ray->P - ray->D * delta);
+  if (UNLIKELY(D == 0.0f)) {
+    *pdf = 0.0f;
+    return 0.0f;
+  }
+  const float tmin = coeffs.t_range.min;
+  const float tmax = coeffs.t_range.max;
+
+  const float theta_a = atan2f(tmin - delta, D);
+  const float theta_b = atan2f(tmax - delta, D);
+  const float theta_d = theta_b - theta_a;
+  if (UNLIKELY(theta_d < 1e-6f)) {
+    *pdf = safe_divide(1.0f, tmax - tmin);
+    return mix(tmin, tmax, xi);
+  }
+
+  const float angle = fminf((xi * theta_b) + (1 - xi) * theta_a, VOLUME_EQUIANGULAR_MAX_ANGLE);
+  const float t_ = D * tanf(angle);
+  *pdf = D / (theta_d * (D * D + t_ * t_));
+
+  return clamp(delta + t_, tmin, tmax);
+}
+#  endif
 
 /* Compute ray segment directly visible to the sampled light. */
 ccl_device_inline bool volume_valid_direct_ray_segment(KernelGlobals kg,
@@ -1672,8 +1722,18 @@ ccl_device_inline void volume_integrate_result_init(
 
   /* Equiangular sampling: compute distance and PDF in advance. */
   if (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) {
-    result.direct_t = volume_equiangular_sample(
-        ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+#  ifdef __PHOTON_CAUSTICS__
+    /* Light Bender (D63): while photon caustics render. */
+    if (UNLIKELY(equiangular_coeffs.below_half_pi)) {
+      result.direct_t = volume_equiangular_sample_below_half_pi(
+          ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+    }
+    else
+#  endif
+    {
+      result.direct_t = volume_equiangular_sample(
+          ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+    }
   }
 
 #  if defined(__PATH_GUIDING__)
@@ -1990,6 +2050,10 @@ ccl_device void volume_integrate_null_scattering(KernelGlobals kg,
   PROFILING_INIT(kg, PROFILING_SHADE_VOLUME_INTEGRATE);
 
   EquiangularCoefficients equiangular_coeffs = {zero_float3(), {ray->tmin, ray->tmax}};
+#  ifdef __PHOTON_CAUSTICS__
+  /* Light Bender (D63): photons render (volume_equiangular_sample_below_half_pi()). */
+  equiangular_coeffs.below_half_pi = (kernel_data.integrator.use_photon_caustics != 0);
+#  endif
   const VolumeSampleMethod direct_sample_method = volume_direct_sample_method(
       kg, state, ray, sd, rng_state, &equiangular_coeffs, ls);
 
@@ -2367,6 +2431,10 @@ ccl_device_forceinline void volume_integrate_ray_marching(
   PROFILING_INIT(kg, PROFILING_SHADE_VOLUME_INTEGRATE);
 
   EquiangularCoefficients equiangular_coeffs = {zero_float3(), {ray->tmin, ray->tmax}};
+#  ifdef __PHOTON_CAUSTICS__
+  /* Light Bender (D63): photons render (volume_equiangular_sample_below_half_pi()). */
+  equiangular_coeffs.below_half_pi = (kernel_data.integrator.use_photon_caustics != 0);
+#  endif
   const VolumeSampleMethod direct_sample_method = volume_direct_sample_method(
       kg, state, ray, sd, rng_state, &equiangular_coeffs, ls);
 
@@ -2387,8 +2455,18 @@ ccl_device_forceinline void volume_integrate_ray_marching(
 
   /* Equiangular sampling: compute distance and PDF in advance. */
   if (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) {
-    result.direct_t = volume_equiangular_sample(
-        ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+#  ifdef __PHOTON_CAUSTICS__
+    /* Light Bender (D63): while photon caustics render. */
+    if (UNLIKELY(equiangular_coeffs.below_half_pi)) {
+      result.direct_t = volume_equiangular_sample_below_half_pi(
+          ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+    }
+    else
+#  endif
+    {
+      result.direct_t = volume_equiangular_sample(
+          ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+    }
   }
 #  if defined(__PATH_GUIDING__)
   result.direct_sample_method = vstate.direct_sample_method;
