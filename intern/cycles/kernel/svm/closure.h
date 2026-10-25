@@ -26,6 +26,38 @@ CCL_NAMESPACE_BEGIN
 
 /* Closure Nodes */
 
+/* Light Bender (D63), M3.T8: whether a Glossy, Glass (aniso_metallic false) or Metallic node's
+ * reflection lobe is rough for the photon pass (photon_lobe_is_rough()), from its alphas as the
+ * node sets them up. Out of line, so that the nodes' own arithmetic compiles as before; the cut
+ * sites call it only under the cut, and it is false unless photons render. */
+ccl_device_noinline bool svm_photon_lobe_is_rough(KernelGlobals kg,
+                                                  const ccl_private float *ccl_restrict stack,
+                                                  const SVMInputFloat roughness,
+                                                  const SVMInputFloat anisotropy,
+                                                  const SVMStackOffset tangent_offset,
+                                                  const bool aniso_metallic)
+{
+  const float r2 = sqr(saturatef(stack_load(stack, roughness)));
+  float ax = r2;
+  float ay = r2;
+  if (aniso_metallic) {
+    const float an = saturatef(stack_load(stack, anisotropy));
+    if (an > 0.0f && stack_valid(tangent_offset)) {
+      const float aspect = sqrtf(1.0f - an * 0.9f);
+      ax /= aspect;
+      ay *= aspect;
+    }
+  }
+  else {
+    const float an = clamp(stack_load(stack, anisotropy), -0.99f, 0.99f);
+    if (stack_valid(tangent_offset) && fabsf(an) > 1e-4f) {
+      ax = (an < 0.0f) ? r2 / (1.0f + an) : r2 * (1.0f - an);
+      ay = (an < 0.0f) ? r2 * (1.0f + an) : r2 / (1.0f - an);
+    }
+  }
+  return photon_lobe_is_rough(kg, ax, ay);
+}
+
 ccl_device_inline int svm_node_closure_bsdf_skip(int offset, const uint type)
 {
   switch (type) {
@@ -248,8 +280,13 @@ ccl_device
       }
 
 #ifdef __CAUSTICS_TRICKS__
+      /* Light Bender (D63), M3.T8: while photons render, rough reflection lobes stay under the
+       * cut (photon_lobe_is_rough(); the metallic, specular and transmission lobes share these
+       * alphas, and the thin wall's reflection has the same product). Transmission is cut at any
+       * roughness. A no-op otherwise. */
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
-                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
+                                        photon_lobe_is_rough(kg, alpha_x, alpha_y));
       const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 #else
@@ -571,7 +608,13 @@ ccl_device
       if (!kernel_data.integrator.caustics_reflective &&
           (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
       {
-        break;
+        /* Light Bender (D63), M3.T8: while photons render, a rough lobe stays (its alphas as set
+         * up below; svm_photon_lobe_is_rough(), false otherwise). */
+        if (!svm_photon_lobe_is_rough(
+                kg, stack, cdata.roughness, cdata.anisotropy, cdata.tangent_offset, true))
+        {
+          break;
+        }
       }
 #endif
       ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
@@ -675,7 +718,17 @@ ccl_device
       if (!kernel_data.integrator.caustics_reflective &&
           (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
       {
-        break;
+        /* Light Bender (D63), M3.T8: while photons render, a rough lobe stays (its alphas as set
+         * up below; svm_photon_lobe_is_rough(), false otherwise). */
+        if (!svm_photon_lobe_is_rough(kg,
+                                      stack,
+                                      bsdf_data.roughness,
+                                      bsdf_data.anisotropy,
+                                      bsdf_data.tangent_offset,
+                                      false))
+        {
+          break;
+        }
       }
 #endif
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -787,10 +840,17 @@ ccl_device
           kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
-      const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
-                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+      /* Light Bender (D63), M3.T8: while photons render, a rough reflection lobe stays under the
+       * cut (its alphas as set up below; photon_lobe_is_rough(), false otherwise); the
+       * refraction is cut at any roughness, through the Fresnel tint below. */
+      bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+                                  (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
       const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+      if (!reflective_caustics) {
+        reflective_caustics = svm_photon_lobe_is_rough(
+            kg, stack, bsdf_data.roughness, bsdf_data.anisotropy, bsdf_data.tangent_offset, false);
+      }
       if (!(reflective_caustics || refractive_caustics)) {
         break;
       }

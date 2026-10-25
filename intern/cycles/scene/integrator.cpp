@@ -28,6 +28,39 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* The caustic photon pass's roughness threshold as KernelIntegrator::photon_rough_threshold:
+ * T^4, times 0.9999 so that a lobe of roughness exactly T counts as rough despite float rounding
+ * (M3.T8, D67; photon_lobe_is_rough()). T is PHOTON_ROUGH_T_DEFAULT unless the test variable
+ * CYCLES_PHOTON_ROUGH_T sets it: 0 is the rule without the threshold; a T whose T^4 lies below the
+ * sharp-lobe bound PHOTON_SHARP_ALPHA_SQUARED is refused (logged), since such a lobe would be kept
+ * by the cut and weighted as a delta at once. */
+static float photon_rough_threshold()
+{
+  static const float threshold = []() {
+    float t = PHOTON_ROUGH_T_DEFAULT;
+    const char *value = getenv("CYCLES_PHOTON_ROUGH_T");
+    if (value && *value) {
+      const float requested = float(atof(value));
+      if (requested <= 0.0f) {
+        LOG_INFO << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value
+                 << ", no roughness threshold";
+        return 0.0f;
+      }
+      if (sqr(sqr(requested)) * 0.9999f < PHOTON_SHARP_ALPHA_SQUARED) {
+        LOG_WARNING << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value
+                    << " refused: below the sharp-lobe bound (roughness "
+                    << sqrtf(sqrtf(PHOTON_SHARP_ALPHA_SQUARED)) << "), using " << t;
+      }
+      else {
+        t = requested;
+        LOG_INFO << "Caustic photons: roughness threshold " << t << " (CYCLES_PHOTON_ROUGH_T)";
+      }
+    }
+    return sqr(sqr(t)) * 0.9999f;
+  }();
+  return threshold;
+}
+
 /* Halton sequence generator using only integer numbers.
  * See https://doi.org/10.1016/0010-4655(91)90064-R for details. */
 static float halton(int &a, int &b, int base)
@@ -303,6 +336,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       use_photons ? (PHOTON_CAUSTICS_KERNEL_USE |
                      (photon_params.use_volume ? PHOTON_CAUSTICS_KERNEL_USE_VOLUME : 0)) :
                     0;
+  /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8). */
+  kintegrator->photon_rough_threshold = use_photons ? photon_rough_threshold() : 0.0f;
+  kintegrator->photon_rough_pad = 0;
   kintegrator->caustics_reflective = caustics_reflective && !use_photons;
   kintegrator->caustics_refractive = caustics_refractive && !use_photons;
   kintegrator->filter_glossy = (filter_glossy == 0.0f) ? FLT_MAX : 1.0f / filter_glossy;

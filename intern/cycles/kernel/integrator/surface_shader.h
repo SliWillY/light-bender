@@ -1305,6 +1305,12 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
     }
 #endif
   }
+
+#ifdef __PHOTON_CAUSTICS__
+  /* Light Bender (D63), M3.T8: the class of each rough reflection lobe, frozen before Filter
+   * Glossy can raise its alphas (no-op without the roughness threshold). */
+  photon_closures_freeze_rough(kg, sd);
+#endif
 }
 
 CCL_NAMESPACE_END

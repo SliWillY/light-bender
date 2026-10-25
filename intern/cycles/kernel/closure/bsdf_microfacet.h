@@ -17,6 +17,29 @@
 
 CCL_NAMESPACE_BEGIN
 
+/* Caustic photon pass (M3.T8, D67): whether a reflection lobe with alphas ax, ay (as its setup
+ * leaves them) is rough, i.e. of roughness T or more: sat(ax) * sat(ay) >= T^4, ties counting as
+ * rough (KernelIntegrator::photon_rough_threshold). A rough lobe acts as a diffuse closure for the
+ * photon pass: the caustics cut keeps it, a camera path that bounces off it is cut at its next
+ * surface and gathers no more, and photons are stored on it. Transmission lobes are always sharp
+ * (variant B), so callers ask for reflection lobes only. False while photons don't render (the
+ * threshold is 0 then), without the threshold, and in kernels without the photon pass. The three
+ * readers (the cut at closure setup, the camera's bounce, the gather and the store) must classify
+ * each lobe identically: the cut reads the alphas it sets up, the others the class frozen at the
+ * end of shader evaluation (MicrofacetBsdf::photon_rough), before Filter Glossy raises alphas. */
+ccl_device_inline bool photon_lobe_is_rough(KernelGlobals kg, const float ax, const float ay)
+{
+#ifdef __PHOTON_CAUSTICS__
+  const float threshold = kernel_data.integrator.photon_rough_threshold;
+  return threshold > 0.0f && saturatef(ax) * saturatef(ay) >= threshold;
+#else
+  (void)kg;
+  (void)ax;
+  (void)ay;
+  return false;
+#endif
+}
+
 enum MicrofacetType {
   BECKMANN,
   GGX,
@@ -117,6 +140,12 @@ struct MicrofacetBsdf {
   /* Fresnel model to apply, as well as the extra data for it.
    * For NONE and DIELECTRIC, no extra storage is needed, so the pointer is nullptr for them. */
   int fresnel_type;
+  /* Light Bender (D63), M3.T8: 1 if the reflection lobe is rough for the photon pass
+   * (photon_lobe_is_rough()), frozen when the shader's evaluation ends
+   * (photon_closures_freeze_rough()), so that Filter Glossy's later blur doesn't change it. Only
+   * written and read while photons render with the threshold; it takes padding that the struct
+   * has anyway, before the pointer. */
+  int photon_rough;
   ccl_private void *fresnel;
 
   float3 T;
@@ -1568,8 +1597,12 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
 
 {
 #ifdef __CAUSTICS_TRICKS__
+  /* Light Bender (D63), M3.T8: while photons render, a rough coat stays under the cut
+   * (photon_lobe_is_rough(); no-op otherwise). */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
-                                    (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+                                    (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
+                                    photon_lobe_is_rough(
+                                        kg, sqr(coat.roughness), sqr(coat.roughness)));
 #else
   const bool reflective_caustics = true;
 #endif
@@ -1610,6 +1643,63 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
 
   /* Attenuate lower layers. */
   return (1.0f - coat.tint * (1.0f - albedo)) * coat.weight;
+}
+
+/* Caustic photon pass (M3.T8): whether a microfacet closure's reflection lobe can be kept apart
+ * from its transmission by the cut. Reflection-only closures can; a glass closure only with the
+ * generalized Schlick Fresnel, whose tint the cut sets to keep the reflection only (SVM's Glass
+ * node and Principled's transmission, OSL's generalized_schlick_bsdf). OSL's other glass closures
+ * (microfacet() glass, microfacet_multi_ggx_glass(), dielectric_bsdf() with transmission) are cut
+ * whole, as in stock, so their reflection stays sharp for the photon pass. Refraction-only
+ * closures have no reflection lobe. */
+ccl_device_inline bool photon_closure_reflection_splits(const ccl_private MicrofacetBsdf *bsdf)
+{
+  if (CLOSURE_IS_GLASS(bsdf->type)) {
+    return bsdf->fresnel_type == MicrofacetFresnel::GENERALIZED_SCHLICK;
+  }
+  return bsdf->type >= CLOSURE_BSDF_MICROFACET_GGX_ID &&
+         bsdf->type <= CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID;
+}
+
+/* Caustic photon pass (M3.T8): freeze each microfacet closure's class for the photon pass
+ * (MicrofacetBsdf::photon_rough) from the alphas its setup left, at the end of the shader's
+ * evaluation and so before Filter Glossy's blur (bsdf_blur()) raises them. With the threshold
+ * only, i.e. only while photons render. */
+ccl_device_inline void photon_closures_freeze_rough(KernelGlobals kg, ccl_private ShaderData *sd)
+{
+#ifdef __PHOTON_CAUSTICS__
+  if (!(kernel_data.integrator.photon_rough_threshold > 0.0f)) {
+    return;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+      ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)sc;
+      bsdf->photon_rough = int(photon_closure_reflection_splits(bsdf) &&
+                               photon_lobe_is_rough(kg, bsdf->alpha_x, bsdf->alpha_y));
+    }
+  }
+#else
+  (void)kg;
+  (void)sd;
+#endif
+}
+
+/* Caustic photon pass (M3.T8): the frozen class of sc's reflection lobe: true for a microfacet
+ * closure whose reflection is rough (photon_closures_freeze_rough()). Always false without the
+ * threshold. */
+ccl_device_inline bool photon_closure_is_rough(KernelGlobals kg,
+                                               const ccl_private ShaderClosure *sc)
+{
+#ifdef __PHOTON_CAUSTICS__
+  return kernel_data.integrator.photon_rough_threshold > 0.0f &&
+         CLOSURE_IS_BSDF_MICROFACET(sc->type) &&
+         ((const ccl_private MicrofacetBsdf *)sc)->photon_rough != 0;
+#else
+  (void)kg;
+  (void)sc;
+  return false;
+#endif
 }
 
 CCL_NAMESPACE_END

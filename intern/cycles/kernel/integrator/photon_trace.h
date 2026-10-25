@@ -46,6 +46,18 @@
  * under it Principled no longer attenuates its base by the specular layer and the coat, and smooth
  * thin glass disappears instead of becoming transparent, so the difference can be negative.
  *
+ * Rough reflection lobes act as diffuse closures (M3.T8, D67): a reflection lobe of roughness T
+ * or more (photon_lobe_is_rough(), T = 0.2, KernelIntegrator::photon_rough_threshold) is kept by
+ * the cut, a camera path that bounces off it is cut at its next surface and gathers no more
+ * (PATH_RAY_PHOTON_CUT, PATH_RAY_PHOTON_ROUGH_ANCESTOR), and photons are stored on it and gathered
+ * with it (photon_shader_gathers(), photon_gather()). Transmission lobes stay sharp at any
+ * roughness, so caustics through frosted glass stay photons. On the light side nothing else
+ * changes: the kept throughput already keeps a rough lobe (the cut does), so light that bounces
+ * off one first is no caustic, and a camera path that leaves a vertex by a rough lobe goes on cut,
+ * as after a diffuse one (photon_camera_side_glossy_share(), photon_cut_keeps_rough()). The class
+ * is frozen when a shader's evaluation ends (MicrofacetBsdf::photon_rough), before Filter Glossy
+ * raises alphas, so the cut, the camera's bounce and the gather classify each lobe alike.
+ *
  * A photon samples its next direction from the full closures shaded from its own side. Cycles'
  * BSDFs are not reciprocal (Principled's layering albedos and coat tint, the multi-GGX energy
  * scale, Fresnel and Layer Weight nodes, backfacing), so the weights come from the camera's side:
@@ -2212,8 +2224,8 @@ ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
  * at refraction, where the two sides' half vectors round differently (+26% at roughness 0.02,
  * 0.02% at 0.05 in a float model of it); the delta weight leaves out what the camera side's
  * shading scales by its own angle (below 0.05% for glass at this roughness, Principled's coat
- * albedo more). */
-#define PHOTON_SHARP_ALPHA_SQUARED 4e-4f
+ * albedo more). PHOTON_SHARP_ALPHA_SQUARED is defined in photon_caustics_types.h, where the
+ * roughness threshold's lower bound (scene/integrator.cpp) reads it too. */
 
 /* Whether sc is a GGX or Beckmann closure (reflection, refraction, glass, thin-glass
  * transmission), whose evaluation computes the distribution term D from the half vector of its
@@ -2429,11 +2441,57 @@ ccl_device_inline Spectrum photon_camera_side_eval(KernelGlobals kg,
  * or transmission ray: the pdf of the closures that aren't sampled as diffuse over the pdf of all.
  * After such a bounce the path's next surface is shaded without the caustics cut. Transparent
  * closures and ray portals keep the ray's type and don't count; a singular closure can't sample
- * wi. */
+ * wi. With the roughness threshold (M3.T8) a rough reflection lobe counts as diffuse: a camera
+ * path that bounces off it toward wi is cut at its next surface (PATH_RAY_PHOTON_CUT); out of line
+ * (ccl_photon_outline), photon_camera_side_glossy_share() calls it. */
+ccl_photon_outline float photon_camera_side_glossy_share_rough(KernelGlobals kg,
+                                                               ccl_private ShaderData *sd,
+                                                               const float3 wi)
+{
+  /* Most closure sets are all diffuse, or have nothing diffuse: no evaluation. */
+  bool any_diffuse = false;
+  bool any_glossy = false;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ClosureType type = sd->closure[i].type;
+    if (CLOSURE_IS_BSDF(type) && !CLOSURE_IS_BSDF_SINGULAR(type)) {
+      if (photon_closure_is_diffuse(type) || photon_rough_toward(kg, sd, &sd->closure[i], wi)) {
+        any_diffuse = true;
+      }
+      else {
+        any_glossy = true;
+      }
+    }
+  }
+  if (!any_glossy) {
+    return 0.0f;
+  }
+  if (!any_diffuse) {
+    return 1.0f;
+  }
+  float pdf_all = 0.0f;
+  float pdf_glossy = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_BSDF_SINGULAR(sc->type)) {
+      continue;
+    }
+    float pdf = 0.0f;
+    bsdf_eval(kg, sd, sc, wi, &pdf);
+    pdf_all += pdf * sc->sample_weight;
+    if (!photon_closure_is_diffuse(sc->type) && !photon_rough_toward(kg, sd, sc, wi)) {
+      pdf_glossy += pdf * sc->sample_weight;
+    }
+  }
+  return (pdf_all > 0.0f) ? pdf_glossy / pdf_all : 0.0f;
+}
+
 ccl_device float photon_camera_side_glossy_share(KernelGlobals kg,
                                                  ccl_private ShaderData *sd,
                                                  const float3 wi)
 {
+  if (kernel_data.integrator.photon_rough_threshold > 0.0f) {
+    return photon_camera_side_glossy_share_rough(kg, sd, wi);
+  }
   /* Most closure sets are all diffuse, or have nothing diffuse: no evaluation. */
   bool any_diffuse = false;
   bool any_glossy = false;
@@ -2555,6 +2613,27 @@ ccl_device_inline bool photon_cut_can_change(const ccl_private ShaderData *sd)
     }
   }
   return false;
+}
+
+/* With the roughness threshold (M3.T8): whether the cut keeps sd's closures as they are although
+ * photon_cut_can_change() says it could change them: no Light Path node, and every closure that
+ * isn't diffuse is a rough reflection-only lobe, which the cut keeps (a rough glass closure loses
+ * its refraction). Out of line (ccl_photon_outline), so the photon trace compiles as before
+ * without the threshold. */
+ccl_photon_outline bool photon_cut_keeps_rough(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  if (sd->shader_flag & SD_HAS_LIGHT_PATH_NODE) {
+    return false;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF(sc->type) && !photon_closure_is_diffuse(sc->type) &&
+        !(photon_closure_is_rough(kg, sc) && !CLOSURE_IS_GLASS(sc->type)))
+    {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* A Light Path node can weight a closure type more for a camera's diffuse ray (the kept shading)
@@ -4055,8 +4134,9 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   /* A path that can't scatter here (PATH_RAY_TERMINATE) gets no light scattered in from path
    * tracing either, as a homogeneous segment's attenuation-only case. */
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  if (path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS |
-                   PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE))
+  if (path_flag &
+      (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS | PATH_RAY_SHADOW_CATCHER_PASS |
+       PATH_RAY_TERMINATE | PATH_RAY_PHOTON_ROUGH_ANCESTOR))
   {
     return;
   }
@@ -4660,6 +4740,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.transmission_bounce = photon_count_saturate(record_transmission);
           photon.transparent_bounce = photon_count_saturate(record_transparent);
           photon.volume_bounce = photon_count_saturate(record_volume);
+          photon.no_glossy_receiver = 0;
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
@@ -4836,13 +4917,18 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * at the exit point of its walk, with the diffuse closure stock sets up there
      * (integrate_surface()). Burley subsurface is a diffuse closure here already, as for a camera
      * path after a diffuse bounce (bssrdf_setup()), and Random Walk becomes one
-     * (photon_bssrdf_to_diffuse()). */
+     * (photon_bssrdf_to_diffuse()). Stored on rough reflection lobes too (M3.T8), which a camera
+     * path leaves by a glossy ray (PHOTON_KIND_GLOSSY, the record's no_glossy_receiver). */
+    const bool has_rough = kernel_data.integrator.photon_rough_threshold > 0.0f &&
+                           photon_shader_has_rough(kg, &sd);
+    const uint receiver_kinds = PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT |
+                                (has_rough ? uint(PHOTON_KIND_GLOSSY) : 0u);
     const bool store = (!emit->casters_selected || via_caster) &&
                        !(sd.object_flag & SD_OBJECT_PHOTON_NO_RECEIVE) &&
-                       (kinds & (PHOTON_KIND_DIFFUSE | PHOTON_KIND_TRANSMIT)) &&
+                       (kinds & receiver_kinds) &&
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);
-    if (store && photon_shader_has_diffuse(&sd)) {
+    if (store && (has_rough || photon_shader_has_diffuse(&sd))) {
       const Spectrum caustic = (throughput - throughput_kept) * power;
       const float3 caustic_rgb = spectrum_to_rgb(caustic);
       if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
@@ -4872,6 +4958,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.transmission_bounce = photon_count_saturate(record_transmission);
         photon.transparent_bounce = photon_count_saturate(record_transparent);
         photon.volume_bounce = photon_count_saturate(record_volume);
+        photon.no_glossy_receiver = uint8_t(has_rough && !(kinds & PHOTON_KIND_GLOSSY));
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
@@ -5238,7 +5325,10 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * former's. */
         weight_kept = weight;
       }
-      else if (!photon_cut_can_change(&sd)) {
+      else if (!photon_cut_can_change(&sd) ||
+               (kernel_data.integrator.photon_rough_threshold > 0.0f &&
+                photon_cut_keeps_rough(kg, &sd)))
+      {
         weight_kept = weight;
       }
       else {

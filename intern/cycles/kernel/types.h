@@ -306,15 +306,25 @@ enum PathRayFlag : uint32_t {
    * so the caustics cut applies to the ray that leaves it (CAUSTICS_CUT_VISIBILITY()) and the path
    * gathers no more photons. */
   PATH_RAY_VOLUME_CAUSTICS = (1U << 28U),
+
+  /* Caustic photon pass (M3.T8): the ray left a rough reflection lobe (photon_lobe_is_rough()),
+   * which acts as a diffuse closure for the photon pass, so the caustics cut applies at its next
+   * surface (CAUSTICS_CUT_VISIBILITY()). Cleared at every bounce (path_state_next()). */
+  PATH_RAY_PHOTON_CUT = (1U << 29U),
+  /* Caustic photon pass (M3.T8): the path has bounced off a rough reflection lobe, so it gathers
+   * no more photons, on surfaces or in volumes. Kept for the rest of the path. */
+  PATH_RAY_PHOTON_ROUGH_ANCESTOR = (1U << 30U),
 };
 
 /* The visibility that closures read for the caustics cut: a ray that leaves any volume scatter
- * with Volume Caustics on is cut as a diffuse ray is. Never set otherwise, and the raw visibility
- * in kernels without the photon pass. */
+ * with Volume Caustics on is cut as a diffuse ray is, and so is a ray that leaves a rough
+ * reflection lobe (PATH_RAY_PHOTON_CUT). Never set otherwise, and the raw visibility in kernels
+ * without the photon pass. */
 #ifdef __PHOTON_CAUSTICS__
 #  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) \
-    ((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
-      ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) ? \
+    (((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
+       ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) || \
+      ((path_flag) & PATH_RAY_PHOTON_CUT)) ? \
          PathRayVisibility((visibility) | PATH_RAY_VISIBILITY_DIFFUSE) : \
          (visibility))
 #else

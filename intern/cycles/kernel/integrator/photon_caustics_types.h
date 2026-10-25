@@ -60,6 +60,27 @@ enum PhotonFlag {
   PHOTON_FLAG_VOLUME_CAMERA_SIGMA = (1 << 7),
 };
 
+/* Microfacet closures narrower than this (alpha_x * alpha_y, roughness below about 0.1414) are
+ * sharp lobes for the photon trace (photon_trace.h). The roughness threshold
+ * (KernelIntegrator::photon_rough_threshold, M3.T8) must not lie below it: a lobe kept by the cut
+ * as rough must not be weighted as a delta, whose kept weight the photon trace takes as 0. */
+#define PHOTON_SHARP_ALPHA_SQUARED 4e-4f
+
+/* A function kept out of line on every device (M3.T8): ccl_device_noinline is a plain inline on
+ * the CPU, where the photon trace's inlining (and with /fp:fast its float rounding) follows its
+ * size; the threshold's helpers stay out of it, so without the threshold the trace renders exactly
+ * as before. */
+#ifdef __KERNEL_GPU__
+#  define ccl_photon_outline ccl_device_noinline
+#else
+#  define ccl_photon_outline static ccl_never_inline
+#endif
+
+/* The roughness threshold T for reflection lobes (M3.T8, D67): lobes of roughness T or more act
+ * as diffuse closures for the photon pass. A quality crossover, not a setting (M3-T7-design.md
+ * section 5); the test variable CYCLES_PHOTON_ROUGH_T overrides it (0: without the threshold). */
+#define PHOTON_ROUGH_T_DEFAULT 0.2f
+
 /* A stored photon, 60 bytes. */
 struct KernelPhoton {
   /* Position on the surface, or in the volume. */
@@ -86,7 +107,14 @@ struct KernelPhoton {
   uint light_flags;
   /* Volume scatters, counted as the others (Volume Caustics). */
   uint8_t volume_bounce;
+  /* 1 if a camera path that bounces at the photon's surface off a rough reflection lobe (a
+   * glossy ray, M3.T8) can't carry its light: that ray doesn't see the object the photon came
+   * from (object ray visibility), as PHOTON_FLAG_NO_REFLECT_RECEIVER for a diffuse one. In what
+   * was padding, so the record stays 60 bytes. */
+  uint8_t no_glossy_receiver;
 };
+
+static_assert(sizeof(KernelPhoton) == 60, "CPU photon records are 60 bytes");
 
 ccl_device_inline uint8_t photon_count_saturate(const int count)
 {
@@ -114,11 +142,15 @@ struct ccl_align(16) KernelPhotonGPU {
    * (photon_power_encode()). */
   uint power;
   uint light_flags;
-  /* Diffuse, glossy, transmission, transparent and volume counts, 6 bits each from the bottom. */
+  /* Diffuse, glossy, transmission, transparent and volume counts, 6 bits each from the bottom,
+   * and KernelPhoton::no_glossy_receiver in bit 30 (PHOTON_RECORD_NO_GLOSSY_RECEIVER). */
   uint bounces;
 };
 
 static_assert(sizeof(KernelPhotonGPU) == 32, "GPU photon records are 32 bytes");
+
+/* KernelPhotonGPU::bounces: KernelPhoton::no_glossy_receiver (M3.T8). */
+#define PHOTON_RECORD_NO_GLOSSY_RECEIVER (1u << 30)
 
 #define PHOTON_RECORD_BOUNCE_BITS 6
 #define PHOTON_RECORD_BOUNCE_MAX ((1 << PHOTON_RECORD_BOUNCE_BITS) - 1)
@@ -196,7 +228,8 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
                     << (2 * bits)) |
                    (uint(min(int(photon.transparent_bounce), PHOTON_RECORD_BOUNCE_MAX))
                     << (3 * bits)) |
-                   (uint(min(int(photon.volume_bounce), PHOTON_RECORD_BOUNCE_MAX)) << (4 * bits));
+                   (uint(min(int(photon.volume_bounce), PHOTON_RECORD_BOUNCE_MAX)) << (4 * bits)) |
+                   (photon.no_glossy_receiver ? PHOTON_RECORD_NO_GLOSSY_RECEIVER : 0u);
   return record;
 }
 
@@ -245,6 +278,8 @@ struct PhotonRecordMeta {
   int transparent_bounce;
   int volume_bounce;
   uint light_flags;
+  /* KernelPhoton::no_glossy_receiver (M3.T8). */
+  bool no_glossy_receiver;
 };
 
 ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPhoton &photon)
@@ -256,6 +291,7 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.transparent_bounce = int(photon.transparent_bounce);
   meta.volume_bounce = int(photon.volume_bounce);
   meta.light_flags = photon.light_flags;
+  meta.no_glossy_receiver = photon.no_glossy_receiver != 0;
   return meta;
 }
 
@@ -270,6 +306,7 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.transparent_bounce = int((record.bounces >> (3 * bits)) & mask);
   meta.volume_bounce = int((record.bounces >> (4 * bits)) & mask);
   meta.light_flags = record.light_flags;
+  meta.no_glossy_receiver = (record.bounces & PHOTON_RECORD_NO_GLOSSY_RECEIVER) != 0;
   return meta;
 }
 

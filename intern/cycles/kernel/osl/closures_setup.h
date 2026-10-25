@@ -46,15 +46,24 @@ ccl_device_forceinline void osl_zero_albedo(float3 *layer_albedo)
   }
 }
 
+/* Light Bender (D63), M3.T8: alpha_x, alpha_y are the alphas of the closure's reflection lobe
+ * where the closure can keep it apart from its transmission (photon_closure_reflection_splits());
+ * while photons render a rough one stays under the cut (photon_lobe_is_rough()), and a closure
+ * with transmission too then keeps its reflection only, which its caller sets up. Zero (sharp)
+ * for every other closure, and without photons the test is false: a no-op. */
 ccl_device_forceinline bool osl_closure_skip(KernelGlobals kg,
                                              const PathRayVisibility path_visibility,
-                                             const int scattering)
+                                             const int scattering,
+                                             const float alpha_x = 0.0f,
+                                             const float alpha_y = 0.0f)
 {
   /* Caustic options */
   if ((scattering & LABEL_GLOSSY) && (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
     const bool has_reflect = (scattering & LABEL_REFLECT);
     const bool has_transmit = (scattering & LABEL_TRANSMIT);
-    const bool reflect_caustics_disabled = !kernel_data.integrator.caustics_reflective;
+    const bool reflect_caustics_disabled = !kernel_data.integrator.caustics_reflective &&
+                                           !(has_reflect &&
+                                             photon_lobe_is_rough(kg, alpha_x, alpha_y));
     const bool refract_caustics_disabled = !kernel_data.integrator.caustics_refractive;
 
     /* Reflective Caustics */
@@ -281,7 +290,12 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+  if (osl_closure_skip(kg,
+                       path_visibility,
+                       LABEL_GLOSSY | LABEL_REFLECT,
+                       sqr(closure->roughness),
+                       sqr(closure->roughness)))
+  {
     return;
   }
 
@@ -309,7 +323,12 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+  if (osl_closure_skip(kg,
+                       path_visibility,
+                       LABEL_GLOSSY | LABEL_REFLECT,
+                       is_zero(closure->transmission_tint) ? closure->alpha_x : 0.0f,
+                       is_zero(closure->transmission_tint) ? closure->alpha_y : 0.0f))
+  {
     return;
   }
 
@@ -363,7 +382,9 @@ ccl_device void osl_closure_conductor_bsdf_setup(KernelGlobals kg,
                                                  const ccl_private ConductorBSDFClosure *closure,
                                                  float3 * /*layer_albedo*/)
 {
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+  if (osl_closure_skip(
+          kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
+  {
     return;
   }
 
@@ -423,7 +444,12 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     label |= LABEL_TRANSMIT;
   }
 
-  if (osl_closure_skip(kg, path_visibility, label)) {
+  if (osl_closure_skip(kg,
+                       path_visibility,
+                       label,
+                       has_reflection ? closure->alpha_x : 0.0f,
+                       has_reflection ? closure->alpha_y : 0.0f))
+  {
     return;
   }
 
@@ -488,8 +514,11 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     preserve_energy = (closure->distribution == make_string("multi_ggx", 16842698693386468366ull));
   }
 
+  /* Light Bender (D63), M3.T8: while photons render, a rough reflection stays under the cut
+   * (photon_lobe_is_rough(), false otherwise); the transmission is cut at any roughness. */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
-                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
+                                    photon_lobe_is_rough(kg, closure->alpha_x, closure->alpha_y));
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 
@@ -570,12 +599,21 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
     }
   }
 
-  if (osl_closure_skip(kg, path_visibility, label)) {
+  if (osl_closure_skip(kg,
+                       path_visibility,
+                       label,
+                       has_reflection ? closure->roughness : 0.0f,
+                       has_reflection ? closure->roughness : 0.0f))
+  {
     return;
   }
 
+  /* Light Bender (D63), M3.T8: while photons render, a rough reflection stays under the cut
+   * (photon_lobe_is_rough(), false otherwise); the transmission is cut at any roughness. */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
-                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
+                                    photon_lobe_is_rough(
+                                        kg, closure->roughness, closure->roughness));
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 
@@ -635,7 +673,12 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   osl_zero_albedo(layer_albedo);
 
   const int label = (closure->refract) ? LABEL_TRANSMIT : LABEL_REFLECT;
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | label)) {
+  if (osl_closure_skip(kg,
+                       path_visibility,
+                       LABEL_GLOSSY | label,
+                       (closure->refract == 0) ? closure->alpha_x : 0.0f,
+                       (closure->refract == 0) ? closure->alpha_y : 0.0f))
+  {
     return;
   }
 
@@ -708,7 +751,9 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
     const ccl_private MicrofacetF82TintClosure *closure,
     float3 * /*layer_albedo*/)
 {
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+  if (osl_closure_skip(
+          kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
+  {
     return;
   }
 
@@ -796,7 +841,9 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
 {
   osl_zero_albedo(layer_albedo);
 
-  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+  if (osl_closure_skip(
+          kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
+  {
     return;
   }
 

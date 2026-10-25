@@ -61,6 +61,50 @@ ccl_device_inline bool photon_shader_has_diffuse(const ccl_private ShaderData *s
   return false;
 }
 
+/* Whether the shader has a rough reflection lobe (M3.T8, photon_closure_is_rough()). */
+ccl_photon_outline bool photon_shader_has_rough(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  if (!(kernel_data.integrator.photon_rough_threshold > 0.0f)) {
+    return false;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    if (photon_closure_is_rough(kg, &sd->closure[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Whether photons are stored on and gathered at this surface: it has a diffuse closure or a rough
+ * reflection lobe (M3.T8), which act alike for the photon pass. */
+ccl_device_inline bool photon_shader_gathers(KernelGlobals kg, const ccl_private ShaderData *sd)
+{
+  return photon_shader_has_diffuse(sd) || photon_shader_has_rough(kg, sd);
+}
+
+/* Whether a rough reflection lobe's sampler can return direction wo: bsdf_microfacet_sample()
+ * rejects a reflected direction below the geometric normal (the closure's normal for curves, as
+ * bsdf_sample() passes it) or below the closure's own normal. */
+ccl_device_inline bool photon_rough_can_sample(const ccl_private ShaderData *sd,
+                                               const ccl_private ShaderClosure *sc,
+                                               const float3 wo)
+{
+  const float3 Ng = (sd->type & PRIMITIVE_CURVE) ? sc->N : sd->Ng;
+  return !(dot(Ng, wo) < 0.0f) && !(dot(sc->N, wo) < 0.0f);
+}
+
+/* Whether a camera path at sd (arriving along sd->wi) that leaves toward wo by closure sc bounces
+ * off a rough reflection lobe (M3.T8): sc is rough and wo lies on the camera's side; toward the
+ * other side a glass closure refracts, which is sharp. */
+ccl_device_inline bool photon_rough_toward(KernelGlobals kg,
+                                           const ccl_private ShaderData *sd,
+                                           const ccl_private ShaderClosure *sc,
+                                           const float3 wo)
+{
+  return photon_closure_is_rough(kg, sc) &&
+         ((dot(sd->Ng, wo) > 0.0f) == (dot(sd->Ng, sd->wi) > 0.0f));
+}
+
 /* Bounce limits for photon light: the rule is in photon_trace.h's header. */
 
 /* The bounce counts of a camera path on arrival at x1, as path_state_next() leaves them. */
@@ -123,6 +167,8 @@ enum PhotonReceiverBounce {
   PHOTON_RECEIVER_TRANSMIT,
   /* A scatter in a volume, at a volume photon. */
   PHOTON_RECEIVER_VOLUME,
+  /* A glossy reflection off a rough reflection lobe (M3.T8): a glossy bounce and a glossy ray. */
+  PHOTON_RECEIVER_GLOSSY,
 };
 
 /* Whether the camera path at the receiver, bouncing there by a reflection, a transmission or a
@@ -137,7 +183,8 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
   const uint flags = photon.light_flags >> PHOTON_LIGHT_BITS;
   /* Object ray visibility: the receiver's bounce must see the photon's previous vertex. */
   if ((receiver == PHOTON_RECEIVER_REFLECT && (flags & PHOTON_FLAG_NO_REFLECT_RECEIVER)) ||
-      (receiver == PHOTON_RECEIVER_TRANSMIT && (flags & PHOTON_FLAG_NO_TRANSMIT_RECEIVER)))
+      (receiver == PHOTON_RECEIVER_TRANSMIT && (flags & PHOTON_FLAG_NO_TRANSMIT_RECEIVER)) ||
+      (receiver == PHOTON_RECEIVER_GLOSSY && photon.no_glossy_receiver))
   {
     return false;
   }
@@ -147,7 +194,7 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
           kg,
           bounce,
           camera->diffuse + photon.diffuse_bounce + (receiver == PHOTON_RECEIVER_REFLECT),
-          camera->glossy + photon.glossy_bounce,
+          camera->glossy + photon.glossy_bounce + (receiver == PHOTON_RECEIVER_GLOSSY),
           camera->transmission + photon.transmission_bounce +
               (receiver == PHOTON_RECEIVER_TRANSMIT),
           camera->volume + photon.volume_bounce + (receiver == PHOTON_RECEIVER_VOLUME)) ||
@@ -335,6 +382,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
    * sphere. A few float steps of |P| are added to the half thickness, so that far from the origin
    * the kernel gets thicker instead of losing photons on the receiver itself. */
   const float half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(P));
+  /* Rough reflection lobes gather as diffuse closures do (M3.T8); without one the gather is the
+   * rule without the threshold. */
+  const bool has_rough = photon_shader_has_rough(kg, sd);
 
   /* The cell size is twice the radius, so exactly 2x2x2 cells. Different cells can share a slot;
    * visit each slot once so no photon is counted twice. */
@@ -419,13 +469,19 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       /* Bounce limits and object ray visibility. The receiver's bounce is a transmission if the
        * photon arrived on the other side from the camera path. */
       const bool receiver_transmits = (cos_NgO > 0.0f) != (dot(sd->Ng, sd->wi) > 0.0f);
-      if (!photon_gather_bounces_allow(kg,
-                                       map,
-                                       camera,
-                                       photon_record_meta(photon),
-                                       receiver_transmits ? PHOTON_RECEIVER_TRANSMIT :
-                                                            PHOTON_RECEIVER_REFLECT))
-      {
+      const PhotonRecordMeta meta = photon_record_meta(photon);
+      const bool allow_diffuse = photon_gather_bounces_allow(
+          kg,
+          map,
+          camera,
+          meta,
+          receiver_transmits ? PHOTON_RECEIVER_TRANSMIT : PHOTON_RECEIVER_REFLECT);
+      /* A rough reflection lobe's bounce is a glossy reflection, on the camera's side only (M3.T8:
+       * transmission lobes are sharp). */
+      const bool allow_rough = has_rough && !receiver_transmits &&
+                               photon_gather_bounces_allow(
+                                   kg, map, camera, meta, PHOTON_RECEIVER_GLOSSY);
+      if (!allow_diffuse && !allow_rough) {
         continue;
       }
 
@@ -433,7 +489,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
        * from a diffuse closure with probability pdf_diffuse / pdf_all, and weighted it by the sum
        * of all closures. A closure whose sampler rejects the direction contributes nothing to
        * pdf_diffuse, but still to eval_all and pdf_all, as in surface_shader_bsdf_sample_closure()
-       * where a rejected sample ends the path and the MIS sums include every closure. */
+       * where a rejected sample ends the path and the MIS sums include every closure. Rough
+       * reflection lobes count as diffuse closures (M3.T8), each closure under its own bounce's
+       * limits and ray visibility. */
       Spectrum eval_all = zero_spectrum();
       float pdf_all = 0.0f;
       float pdf_diffuse = 0.0f;
@@ -456,7 +514,11 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           bsdf_eval_accum(&split_eval, sc, wo, eval * sc->weight);
         }
         pdf_all += pdf * sc->sample_weight;
-        if (photon_closure_is_diffuse(sc->type) && photon_closure_can_sample(sd, sc, wo)) {
+        if (photon_closure_is_diffuse(sc->type) ?
+                (allow_diffuse && photon_closure_can_sample(sd, sc, wo)) :
+                (allow_rough && photon_closure_is_rough(kg, sc) &&
+                 photon_rough_can_sample(sd, sc, wo)))
+        {
           pdf_diffuse += pdf * sc->sample_weight;
         }
       }
@@ -667,7 +729,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
                                                              render_buffer)
 {
   const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
-  if (map == nullptr || map->num_photons == 0 || !photon_shader_has_diffuse(sd)) {
+  if (map == nullptr || map->num_photons == 0 || !photon_shader_gathers(kg, sd)) {
     return;
   }
 
@@ -1175,8 +1237,8 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
     return;
   }
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  if (path_flag &
-      (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS | PATH_RAY_SHADOW_CATCHER_PASS))
+  if (path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS |
+                   PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_PHOTON_ROUGH_ANCESTOR))
   {
     return;
   }

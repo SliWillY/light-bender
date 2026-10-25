@@ -632,6 +632,21 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   path_state_next(kg, state, label, sd->runtime_flag);
 
+#ifdef __PHOTON_CAUSTICS__
+  /* Caustic photon pass (M3.T8): a bounce off a rough reflection lobe (photon_closure_is_rough(),
+   * the class frozen at shader evaluation) is a diffuse bounce for the photon pass: the cut
+   * applies at the next surface and the path gathers no more photons. Classified by the picked
+   * closure, whose sample gives the label (with path guiding's default RIS too; its Product MIS
+   * modes take the label of a closure chosen by the guided direction, so there the class can
+   * differ from the label's closure). */
+  if ((label & LABEL_GLOSSY) && (label & LABEL_REFLECT) &&
+      !(label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) && photon_closure_is_rough(kg, sc))
+  {
+    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT |
+                                                 PATH_RAY_PHOTON_ROUGH_ANCESTOR;
+  }
+#endif
+
   guiding_record_surface_bounce(kg,
                                 state,
                                 bsdf_weight,
@@ -829,7 +844,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
        * vertex if no diffuse bounce came before the entry point. Gather with its diffuse closure;
        * the ray sampled from it is a diffuse ray, so the cut applies from here on. */
       photon_gather = kernel_data.integrator.use_photon_caustics &&
-                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
+                      !(path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_PHOTON_ROUGH_ANCESTOR));
 #  endif
     }
     else
@@ -868,9 +883,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
 
 #ifdef __PHOTON_CAUSTICS__
-      /* Caustic photon pass: gather at camera vertices with no diffuse bounce before them. */
+      /* Caustic photon pass: gather at camera vertices with no diffuse bounce, nor a bounce off a
+       * rough reflection lobe (M3.T8), before them. */
       photon_gather = kernel_data.integrator.use_photon_caustics &&
-                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
+                      !(path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_PHOTON_ROUGH_ANCESTOR));
 #endif
     }
 

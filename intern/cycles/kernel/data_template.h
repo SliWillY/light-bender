@@ -238,6 +238,10 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
 /* Photon caustics, PhotonCausticsKernelFlag bits (takes the place of a padding member). */
 KERNEL_STRUCT_MEMBER(integrator, int, use_photon_caustics)
+/* Photon caustics (M3.T8, D67): the roughness threshold T as T^4 times 0.9999 (so that ties count
+ * as rough), 0 for the rule without it; set only while photons render (photon_lobe_is_rough()). */
+KERNEL_STRUCT_MEMBER(integrator, float, photon_rough_threshold)
+KERNEL_STRUCT_MEMBER(integrator, int, photon_rough_pad)
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)
