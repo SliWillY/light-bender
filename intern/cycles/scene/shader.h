@@ -133,6 +133,16 @@ class Shader : public Node {
   /* Caustic photon pass: the closures reaching the Volume output can scatter
    * (shader_graph_volume_can_scatter()). */
   bool has_volume_scatter;
+  /* Caustic photon pass (M3.T8-B), set at compile (shader_graph_photon_roughness()): the lowest
+   * roughness of the surface's lobes that make an object a likely caster (Glass, Refraction,
+   * Glossy and Metallic nodes, Principled with Metallic or Transmission, Toon's glossy, OSL
+   * scripts; for automatic aiming), and of every lobe the caustics cut can drop (also Principled's
+   * dielectric specular and coat; for the photon-pass skip). 0 for lobes that are sharp at any
+   * roughness or whose roughness or weight is linked, FLT_MAX without such a lobe. A lobe is sharp
+   * below the roughness threshold T (photon_caustics_roughness_sharp()). Until the first compile
+   * both are 0, as for a shader that can make caustics. */
+  float photon_cast_roughness;
+  float photon_sharp_roughness;
 
   float3 emission_estimate;
   EmissionSampling emission_sampling;

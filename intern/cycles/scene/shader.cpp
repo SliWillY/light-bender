@@ -110,6 +110,8 @@ Shader::Shader() : Node(get_node_type())
   has_time_dependency = false;
   has_dispersion = false;
   has_volume_scatter = false;
+  photon_cast_roughness = 0.0f;
+  photon_sharp_roughness = 0.0f;
 
   emission_estimate = zero_float3();
   emission_sampling = EMISSION_SAMPLING_NONE;
@@ -554,6 +556,116 @@ static bool shader_graph_volume_can_scatter(ShaderGraph *graph)
   return false;
 }
 
+/* Caustic photon pass (M3.T8-B): a microfacet reflection lobe's roughness as the photon pass
+ * classifies it, (sat(alpha_x) sat(alpha_y))^(1/4) from the alphas the node sets up
+ * (svm_photon_lobe_is_rough(): `aniso_metallic` for the Metallic and Principled nodes' anisotropy,
+ * else the Glossy node's), so that it is sharp exactly when it lies below the threshold T. 0 if the
+ * roughness or the anisotropy is linked: it can't be told before rendering and counts as sharp. */
+static float shader_node_photon_lobe_roughness(ShaderNode *node,
+                                               const char *roughness_name,
+                                               const char *anisotropy_name,
+                                               const bool aniso_metallic)
+{
+  const ShaderInput *roughness = node->input(roughness_name);
+  const ShaderInput *anisotropy = anisotropy_name ? node->input(anisotropy_name) : nullptr;
+  if (roughness == nullptr || roughness->link || (anisotropy && anisotropy->link)) {
+    return 0.0f;
+  }
+  const float r2 = sqr(saturatef(node->get_float(roughness->socket_type)));
+  float ax = r2;
+  float ay = r2;
+  if (anisotropy) {
+    if (aniso_metallic) {
+      const float an = saturatef(node->get_float(anisotropy->socket_type));
+      if (an > 0.0f) {
+        const float aspect = sqrtf(1.0f - an * 0.9f);
+        ax /= aspect;
+        ay *= aspect;
+      }
+    }
+    else {
+      const float an = clamp(node->get_float(anisotropy->socket_type), -0.99f, 0.99f);
+      if (fabsf(an) > 1e-4f) {
+        ax = (an < 0.0f) ? r2 / (1.0f + an) : r2 * (1.0f - an);
+        ay = (an < 0.0f) ? r2 * (1.0f + an) : r2 / (1.0f - an);
+      }
+    }
+  }
+  return sqrtf(sqrtf(saturatef(ax) * saturatef(ay)));
+}
+
+/* Whether a Principled BSDF input that weighs a lobe can be non-zero (linked: it can). */
+static bool shader_node_photon_weight(ShaderNode *node, const char *name)
+{
+  const ShaderInput *input = node->input(name);
+  return input && (input->link || node->get_float(input->socket_type) > 0.0f);
+}
+
+/* Caustic photon pass (M3.T8-B): the lowest roughness of the surface's lobes that the caustics cut
+ * can drop, over the closures reaching the graph's Surface output (Shader::photon_cast_roughness,
+ * photon_sharp_roughness). Call after finalize(). By node type, since a node's closure type is set
+ * only when it compiles. Transmission (Glass, Refraction, Principled Transmission) is sharp at any
+ * roughness under the threshold (variant B), and so are Toon's glossy and OSL scripts: 0. */
+static void shader_graph_photon_roughness(ShaderGraph *graph,
+                                          float &r_cast_roughness,
+                                          float &r_sharp_roughness)
+{
+  r_cast_roughness = FLT_MAX;
+  r_sharp_roughness = FLT_MAX;
+  vector<ShaderNode *> todo;
+  ShaderNodeSet done;
+  const ShaderInput *surface = graph->output()->input("Surface");
+  if (surface->link) {
+    todo.push_back(surface->link->parent);
+  }
+  while (!todo.empty()) {
+    ShaderNode *node = todo.back();
+    todo.pop_back();
+    if (!done.insert(node).second) {
+      continue;
+    }
+    const NodeType *type = node->type;
+    if (node->special_type == SHADER_SPECIAL_TYPE_OSL || type == GlassBsdfNode::get_node_type() ||
+        type == RefractionBsdfNode::get_node_type() ||
+        (type == ToonBsdfNode::get_node_type() &&
+         static_cast<ToonBsdfNode *>(node)->get_component() == CLOSURE_BSDF_GLOSSY_TOON_ID))
+    {
+      r_cast_roughness = 0.0f;
+      r_sharp_roughness = 0.0f;
+      return;
+    }
+    if (type == GlossyBsdfNode::get_node_type() || type == MetallicBsdfNode::get_node_type()) {
+      const float r = shader_node_photon_lobe_roughness(
+          node, "Roughness", "Anisotropy", type == MetallicBsdfNode::get_node_type());
+      r_cast_roughness = min(r_cast_roughness, r);
+      r_sharp_roughness = min(r_sharp_roughness, r);
+    }
+    else if (type == PrincipledBsdfNode::get_node_type()) {
+      if (shader_node_photon_weight(node, "Transmission Weight")) {
+        r_cast_roughness = 0.0f;
+        r_sharp_roughness = 0.0f;
+        return;
+      }
+      /* Metallic, the dielectric specular layer and the thin wall's reflection share these. */
+      const float r = shader_node_photon_lobe_roughness(node, "Roughness", "Anisotropic", true);
+      if (shader_node_photon_weight(node, "Metallic")) {
+        r_cast_roughness = min(r_cast_roughness, r);
+      }
+      r_sharp_roughness = min(r_sharp_roughness, r);
+      if (shader_node_photon_weight(node, "Coat Weight")) {
+        r_sharp_roughness = min(r_sharp_roughness,
+                                shader_node_photon_lobe_roughness(
+                                    node, "Coat Roughness", nullptr, false));
+      }
+    }
+    for (const ShaderInput *input : node->inputs) {
+      if (input->link && input->type() == SocketType::CLOSURE) {
+        todo.push_back(input->link->parent);
+      }
+    }
+  }
+}
+
 void ShaderManager::device_update_pre(Device * /*device*/,
                                       DeviceScene *dscene,
                                       Scene *scene,
@@ -623,6 +735,8 @@ void ShaderManager::device_update_pre(Device * /*device*/,
         }
       }
       shader->has_volume_scatter = shader_graph_volume_can_scatter(shader->graph.get());
+      shader_graph_photon_roughness(
+          shader->graph.get(), shader->photon_cast_roughness, shader->photon_sharp_roughness);
     }
 
     if (shader->reference_count()) {

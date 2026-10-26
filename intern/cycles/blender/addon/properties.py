@@ -784,7 +784,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Surfaces that cast photon caustics",
         items=(
             ('ALL', "All",
-             "Every glossy and refractive surface casts caustics, with photons aimed at ticked casters"),
+             "Every smooth glossy and every refractive surface casts caustics. Photons are aimed at "
+             "ticked casters, or at the likely casters when nothing is ticked"),
             ('SELECTED', "Selected", "Only objects and materials with Cast enabled cast caustics"),
         ),
         update=update_photon_caustics,

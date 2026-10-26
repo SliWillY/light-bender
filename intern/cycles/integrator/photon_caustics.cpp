@@ -138,24 +138,93 @@ static uint photon_caustics_morton_spread(uint v)
   return v;
 }
 
+/* Whether a lobe of this roughness (Shader::photon_cast_roughness, photon_sharp_roughness; FLT_MAX:
+ * none) is sharp under the roughness threshold `rough_threshold` (T^4, as the kernel has it: a lobe
+ * is rough when its alphas' product reaches it, photon_lobe_is_rough()); every lobe is without the
+ * threshold (0). */
+static bool photon_caustics_roughness_sharp(const float roughness, const float rough_threshold)
+{
+  return roughness < FLT_MAX &&
+         (!(rough_threshold > 0.0f) || sqr(sqr(roughness)) < rough_threshold);
+}
+
+/* Whether an object is ticked as a caster, or uses a ticked material in any slot (decision D25). */
+static bool photon_caustics_object_ticked(const Object *object)
+{
+  if (object->get_photon_caustics_cast()) {
+    return true;
+  }
+  for (const Node *node : object->get_geometry()->get_used_shaders()) {
+    if (static_cast<const Shader *>(node)->get_photon_caustics_cast()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Automatic aiming (M3.T8-B, design M3.T7 §8): on unless the test variable CYCLES_PHOTON_AUTO_AIM
+ * is 0. */
+static bool photon_caustics_auto_aim_enabled()
+{
+  static const bool enabled = []() {
+    const char *value = getenv("CYCLES_PHOTON_AUTO_AIM");
+    const bool on = !(value && *value && atoi(value) == 0);
+    if (!on) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_AUTO_AIM=0, no automatic aiming";
+    }
+    return on;
+  }();
+  return enabled;
+}
+
 /* Bounding spheres of the casters: one per object that photons can hit and that is ticked or uses
  * a ticked material in any slot (decision D25), from the object's world bounds, motion included.
- * Instances are separate objects with a sphere each. Above PHOTON_MAX_CASTERS, the spheres are
- * sorted by the Morton code of their centres and contiguous runs are merged, so nearby casters
- * share a sphere. Deterministic: the order of the scene's objects and a stable sort. */
-static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData &data)
+ * With Casters: All and nothing ticked, automatic aiming (M3.T8-B) takes the objects a user would
+ * tick: those with a material whose surface can make caustics under the roughness threshold
+ * (Shader::photon_cast_roughness: Glass and Refraction nodes, Glossy and Metallic nodes and
+ * Principled with Metallic or Transmission below T, Toon's glossy, OSL scripts, any linked
+ * roughness or weight); Principled's dielectric specular and coat alone don't make a caster. Any
+ * tick turns it off. Instances are separate objects with a sphere each. Above PHOTON_MAX_CASTERS,
+ * the spheres are sorted by the Morton code of their centres and contiguous runs are merged, so
+ * nearby casters share a sphere. Deterministic: the order of the scene's objects and a stable
+ * sort. */
+static void photon_caustics_casters(const Scene *scene,
+                                    const PhotonCausticsParams &params,
+                                    PhotonCausticsSceneData &data)
 {
+  data.any_ticked = false;
+  for (const Object *object : scene->objects) {
+    if (photon_caustics_object_traced(object) && photon_caustics_object_ticked(object)) {
+      data.any_ticked = true;
+      break;
+    }
+  }
+  const bool auto_aim = !params.casters_selected && !data.any_ticked &&
+                        photon_caustics_auto_aim_enabled();
+  string auto_names;
+  int num_auto = 0;
+
   vector<KernelPhotonCaster> spheres;
   for (const Object *object : scene->objects) {
     if (!photon_caustics_object_traced(object)) {
       continue;
     }
-    bool cast = object->get_photon_caustics_cast();
-    for (const Node *node : object->get_geometry()->get_used_shaders()) {
-      if (cast) {
-        break;
+    bool cast = photon_caustics_object_ticked(object);
+    if (!cast && auto_aim) {
+      for (const Node *node : object->get_geometry()->get_used_shaders()) {
+        if (photon_caustics_roughness_sharp(
+                static_cast<const Shader *>(node)->photon_cast_roughness, params.rough_threshold))
+        {
+          cast = true;
+          break;
+        }
       }
-      cast = static_cast<const Shader *>(node)->get_photon_caustics_cast();
+      if (cast) {
+        num_auto++;
+        if (num_auto <= 16) {
+          auto_names += string((num_auto > 1) ? ", " : "") + object->name.c_str();
+        }
+      }
     }
     if (!cast) {
       continue;
@@ -167,6 +236,17 @@ static void photon_caustics_casters(const Scene *scene, PhotonCausticsSceneData 
     caster.center = center;
     caster.radius = radius;
     spheres.push_back(caster);
+  }
+  if (auto_aim) {
+    if (num_auto > 0) {
+      LOG_INFO << "Caustic photons: automatic aiming (Casters All, nothing ticked) at " << num_auto
+               << " objects with a material that can make caustics: " << auto_names
+               << ((num_auto > 16) ? ", ..." : "");
+    }
+    else {
+      LOG_INFO << "Caustic photons: automatic aiming (Casters All, nothing ticked) found no object "
+                  "with a material that can make caustics";
+    }
   }
 
   const size_t num = spheres.size();
@@ -547,7 +627,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   PhotonCausticsSceneData &data = params.scene;
   photon_caustics_world(scene, data);
   photon_caustics_scene_bounds(scene, data);
-  photon_caustics_casters(scene, data);
+  photon_caustics_casters(scene, params, data);
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
   photon_caustics_mesh_emitters(scene, data);

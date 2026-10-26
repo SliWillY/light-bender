@@ -48,8 +48,11 @@ struct PhotonCausticsSceneData {
   /* Centre of the bounds of the geometry photons can hit, if there is any (with any emitter). */
   float3 geometry_center = zero_float3();
   bool has_geometry = false;
-  /* Bounding spheres of the caster objects, which photons aim at. */
+  /* Bounding spheres of the caster objects, which photons aim at: the ticked ones, or with Casters:
+   * All and nothing ticked those that automatic aiming picks (photon_caustics_casters()). */
   int num_casters = 0;
+  /* Whether an object photons can hit is ticked as a caster or uses a ticked material. */
+  bool any_ticked = false;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
   /* Cast Photon Caustics per light of the device scene's light array (both Casters modes). */
   vector<bool> light_cast;
