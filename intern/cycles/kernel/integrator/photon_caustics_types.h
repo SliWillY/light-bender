@@ -77,8 +77,9 @@ enum PhotonFlag {
 #endif
 
 /* The roughness threshold T for reflection lobes (M3.T8, D67): lobes of roughness T or more act
- * as diffuse closures for the photon pass. A quality crossover, not a setting (M3-T7-design.md
- * section 5); the test variable CYCLES_PHOTON_ROUGH_T overrides it (0: without the threshold). */
+ * as diffuse closures for the photon pass. The default of the scene's Glossy Threshold (M3.T8-C,
+ * D68 A, from 0.14, the sharp-lobe bound, to 1), T7's quality crossover (M3-T7-design.md section
+ * 5); the test variable CYCLES_PHOTON_ROUGH_T overrides the setting (0: without the threshold). */
 #define PHOTON_ROUGH_T_DEFAULT 0.2f
 
 /* A stored photon, 60 bytes. */

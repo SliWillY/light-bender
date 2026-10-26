@@ -399,6 +399,8 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
                                       PHOTON_CAUSTICS_CASTERS_ALL));
   integrator->set_photon_caustics_intensity(get_float(cscene, "photon_caustics_intensity"));
   integrator->set_photon_caustics_volume(get_boolean(cscene, "photon_caustics_volume"));
+  integrator->set_photon_caustics_glossy_threshold(
+      get_float(cscene, "photon_caustics_glossy_threshold"));
   integrator->set_filter_glossy(get_float(cscene, "blur_glossy"));
 
   integrator->set_use_pixel_jitter(get_boolean(cscene, "use_pixel_jitter"));

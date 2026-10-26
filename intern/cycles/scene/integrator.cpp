@@ -30,34 +30,44 @@ CCL_NAMESPACE_BEGIN
 
 /* The caustic photon pass's roughness threshold as KernelIntegrator::photon_rough_threshold:
  * T^4, times 0.9999 so that a lobe of roughness exactly T counts as rough despite float rounding
- * (M3.T8, D67; photon_lobe_is_rough()). T is PHOTON_ROUGH_T_DEFAULT unless the test variable
- * CYCLES_PHOTON_ROUGH_T sets it: 0 is the rule without the threshold; a T whose T^4 lies below the
- * sharp-lobe bound PHOTON_SHARP_ALPHA_SQUARED is refused (logged), since such a lobe would be kept
- * by the cut and weighted as a delta at once. */
-static float photon_rough_threshold()
+ * (M3.T8, D67; photon_lobe_is_rough()). T is the scene's Glossy Threshold `setting` (M3.T8-C, D68
+ * A; 0.2 by default) unless the test variable CYCLES_PHOTON_ROUGH_T sets it: 0 is the rule without
+ * the threshold; a T whose T^4 lies below the sharp-lobe bound PHOTON_SHARP_ALPHA_SQUARED is
+ * refused (logged), since such a lobe would be kept by the cut and weighted as a delta at once.
+ * The setting's floor, 0.14, is that bound to two decimals: a T from 0.14 up to the bound
+ * (roughness 0.1414) gives the bound itself, where the rough class (alpha_x * alpha_y at least the
+ * bound) and the sharp lobes (below it) meet exactly. */
+static float photon_rough_threshold(const float setting)
 {
-  static const float threshold = []() {
-    float t = PHOTON_ROUGH_T_DEFAULT;
+  /* The test variable, read once per process: -1 unset or refused, 0 off, else T. */
+  static const float requested_t = []() {
     const char *value = getenv("CYCLES_PHOTON_ROUGH_T");
-    if (value && *value) {
-      const float requested = float(atof(value));
-      if (requested <= 0.0f) {
-        LOG_INFO << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value
-                 << ", no roughness threshold";
-        return 0.0f;
-      }
-      if (sqr(sqr(requested)) * 0.9999f < PHOTON_SHARP_ALPHA_SQUARED) {
-        LOG_WARNING << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value
-                    << " refused: below the sharp-lobe bound (roughness "
-                    << sqrtf(sqrtf(PHOTON_SHARP_ALPHA_SQUARED)) << "), using " << t;
-      }
-      else {
-        t = requested;
-        LOG_INFO << "Caustic photons: roughness threshold " << t << " (CYCLES_PHOTON_ROUGH_T)";
-      }
+    if (!(value && *value)) {
+      return -1.0f;
     }
-    return sqr(sqr(t)) * 0.9999f;
+    const float requested = float(atof(value));
+    if (requested <= 0.0f) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value << ", no roughness threshold";
+      return 0.0f;
+    }
+    if (sqr(sqr(requested)) * 0.9999f < PHOTON_SHARP_ALPHA_SQUARED) {
+      LOG_WARNING << "Caustic photons: CYCLES_PHOTON_ROUGH_T=" << value
+                  << " refused: below the sharp-lobe bound (roughness "
+                  << sqrtf(sqrtf(PHOTON_SHARP_ALPHA_SQUARED))
+                  << "), using the Glossy Threshold setting";
+      return -1.0f;
+    }
+    LOG_INFO << "Caustic photons: roughness threshold " << requested
+             << " (CYCLES_PHOTON_ROUGH_T, over the Glossy Threshold setting)";
+    return requested;
   }();
+  if (requested_t == 0.0f) {
+    return 0.0f;
+  }
+  const float t = (requested_t > 0.0f) ? requested_t : setting;
+  const float threshold = max(sqr(sqr(t)) * 0.9999f, PHOTON_SHARP_ALPHA_SQUARED);
+  /* Never below the sharp-lobe bound (photon_caustics_types.h). */
+  assert(threshold >= PHOTON_SHARP_ALPHA_SQUARED);
   return threshold;
 }
 
@@ -176,6 +186,9 @@ NODE_DEFINE(Integrator)
               PHOTON_CAUSTICS_CASTERS_ALL);
   SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
   SOCKET_BOOLEAN(photon_caustics_volume, "Photon Caustics Volume", false);
+  /* Glossy Threshold (M3.T8-C, D68 A): the roughness T of the photon pass's threshold. */
+  SOCKET_FLOAT(
+      photon_caustics_glossy_threshold, "Photon Caustics Glossy Threshold", PHOTON_ROUGH_T_DEFAULT);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
@@ -340,7 +353,9 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
    * Guiding is on (get_photon_caustics_params()). */
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
-  if (use_photons && photon_params.rough_threshold == 0.0f && photon_rough_threshold() > 0.0f) {
+  if (use_photons && photon_params.rough_threshold == 0.0f &&
+      photon_rough_threshold(photon_caustics_glossy_threshold) > 0.0f)
+  {
     LOG_INFO << "Caustic photons: Path Guiding is on, so the roughness threshold is off: rough "
                 "reflection lobes are cut as sharp ones and lit by photons (the rule before M3.T8)";
   }
@@ -672,7 +687,7 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
    * (get_guiding_params()), so the kernel, aiming and the photon-pass skip read the same value. */
   params.rough_threshold = get_guiding_params(device).use_surface_guiding ?
                                0.0f :
-                               photon_rough_threshold();
+                               photon_rough_threshold(photon_caustics_glossy_threshold);
   /* Volume Caustics need Cycles' unbiased volume sampling: with Volumes > Biased, volumes only dim
    * photons, as without the setting. So they do in a scene where no volume can scatter: there is
    * then no volume light to add, and photons and camera paths stay as without the setting. */

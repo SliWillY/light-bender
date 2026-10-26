@@ -816,6 +816,21 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=False,
     )
 
+    # M3.T8-C (D68 A): the roughness threshold T of the photon pass. Its floor, 0.14, is the sharp-lobe
+    # bound (the render takes 0.1414 from anything below it, scene/integrator.cpp).
+    photon_caustics_glossy_threshold: FloatProperty(
+        name="Glossy Threshold",
+        description="Roughness from which glossy reflections get their caustics from photons instead of "
+        "path tracing. Lower values give a smoother caustic sheen on glossy surfaces, higher values "
+        "sharper reflections of glass and metal",
+        min=0.14, max=1.0,
+        step=1,
+        precision=2,
+        update=update_photon_caustics,
+        default=0.2,
+        subtype='FACTOR',
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "

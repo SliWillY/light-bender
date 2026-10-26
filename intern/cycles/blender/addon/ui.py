@@ -845,6 +845,24 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
                                 icon='STATUS_INFO')
 
 
+class CYCLES_RENDER_PT_photon_caustics_advanced(CyclesButtonsPanel, Panel):
+    """Light Bender's settings that most scenes leave as they are (M3.T8-C, D68 A)."""
+    bl_label = "Advanced"
+    bl_parent_id = "CYCLES_RENDER_PT_photon_caustics"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        cscene = context.scene.cycles
+        layout.active = cscene.use_photon_caustics
+
+        col = layout.column()
+        col.prop(cscene, "photon_caustics_glossy_threshold", text="Glossy Threshold")
+
+
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
     bl_label = "Fast GI Approximation"
     bl_options = {'DEFAULT_CLOSED'}
@@ -2860,6 +2878,7 @@ classes = (
     CYCLES_RENDER_PT_light_paths_caustics,
     CYCLES_RENDER_PT_light_paths_fast_gi,
     CYCLES_RENDER_PT_photon_caustics,
+    CYCLES_RENDER_PT_photon_caustics_advanced,
     CYCLES_RENDER_PT_volumes,
     CYCLES_RENDER_PT_subdivision,
     CYCLES_RENDER_PT_curves,

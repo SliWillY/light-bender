@@ -91,6 +91,7 @@ class Integrator : public Node {
   NODE_SOCKET_API(PhotonCausticsCasters, photon_caustics_casters)
   NODE_SOCKET_API(float, photon_caustics_intensity)
   NODE_SOCKET_API(bool, photon_caustics_volume)
+  NODE_SOCKET_API(float, photon_caustics_glossy_threshold)
 
   NODE_SOCKET_API(bool, use_direct_light);
   NODE_SOCKET_API(bool, use_indirect_light);
