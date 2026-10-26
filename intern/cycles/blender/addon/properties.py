@@ -431,9 +431,9 @@ def update_world(self, context):
     context.scene.world.update_tag()
 
 
-def update_light_photon_caustics(self, context):
-    # A light's photon caustics settings (M3.T8-C): force a depsgraph update, as update_world() does, or the viewport
-    # and a re-render with Persistent Data keep the light as it was (#138071).
+def update_photon_caustics_tick(self, context):
+    # Light Bender's ticks on lights, objects, materials and the world (M3.T8-C): force a depsgraph update of their ID,
+    # as update_world() does, or the viewport and a re-render with Persistent Data keep it as it was (#138071).
     self.id_data.update_tag()
 
 
@@ -1393,6 +1393,7 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         name="Cast",
         description="Cast photon caustics from surfaces with this material. With Casters set to All, "
         "photons are aimed at them",
+        update=update_photon_caustics_tick,
         default=False,
     )
 
@@ -1400,6 +1401,7 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         name="Emit",
         description="Emit photons from emissive surfaces with this material. When disabled, their "
         "light casts no caustics",
+        update=update_photon_caustics_tick,
         default=True,
     )
 
@@ -1447,7 +1449,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         name="Cast",
         description="Cast photon caustics from this light. When disabled, this light casts no caustics "
         "at all",
-        update=update_light_photon_caustics,
+        update=update_photon_caustics_tick,
         default=True,
     )
     # M3.T8-C (D68 B): only with Cast on and while photons render (lamps: point, spot, area, sun).
@@ -1455,7 +1457,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         name="Caustics Only",
         description="Use this light only for photon caustics. It adds no direct or bounce light, and the "
         "camera and reflections don't see it",
-        update=update_light_photon_caustics,
+        update=update_photon_caustics_tick,
         default=False,
     )
 
@@ -1485,6 +1487,7 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
         name="Cast",
         description="Cast photon caustics from the world's light. When disabled, the world casts no "
         "caustics at all",
+        update=update_photon_caustics_tick,
         default=True,
     )
     sampling_method: EnumProperty(
@@ -1702,12 +1705,14 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
         name="Cast",
         description="Cast photon caustics from this object, or from all objects of an instanced "
         "collection. With Casters set to All, photons are aimed at it",
+        update=update_photon_caustics_tick,
         default=False,
     )
 
     photon_caustics_receive: BoolProperty(
         name="Receive",
         description="Receive photon caustics on this object",
+        update=update_photon_caustics_tick,
         default=True,
     )
 
