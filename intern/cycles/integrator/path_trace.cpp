@@ -112,6 +112,9 @@ void PathTrace::alloc_work_memory()
       path_trace_work->photon_reserve(photon_caustics_params_.num_photons);
     }
     else {
+      /* Camera paths may still gather (the photon-pass skip keeps the kernel's photon settings),
+       * without a map: on the GPU the launch parameter is cleared with the photon memory, on the
+       * CPU each render's kernel thread globals start without one. */
       path_trace_work->photon_release();
     }
     path_trace_work->alloc_work_memory();
@@ -882,9 +885,12 @@ static void photon_caustics_first_surface_positions(const vector<KernelPhoton> &
 
 bool PathTrace::photon_caustics_active() const
 {
-  /* A single device: the CPU, or OptiX (Integrator::get_photon_caustics_params()). */
-  return photon_caustics_params_.use && device_scene_->data.integrator.use_photon_caustics &&
-         path_trace_works_.size() == 1 && path_trace_works_[0]->supports_photon_caustics();
+  /* A single device: the CPU, or OptiX (Integrator::get_photon_caustics_params()). Not where no
+   * material can make caustics and nothing is ticked (M3.T8-B, the photon-pass skip): camera paths
+   * then render as with the pass, which could store no photon, without its time and memory. */
+  return photon_caustics_params_.use && !photon_caustics_params_.scene.skip_pass &&
+         device_scene_->data.integrator.use_photon_caustics && path_trace_works_.size() == 1 &&
+         path_trace_works_[0]->supports_photon_caustics();
 }
 
 void PathTrace::photon_cache_begin(const uint64_t generation)

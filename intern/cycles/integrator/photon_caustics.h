@@ -53,6 +53,10 @@ struct PhotonCausticsSceneData {
   int num_casters = 0;
   /* Whether an object photons can hit is ticked as a caster or uses a ticked material. */
   bool any_ticked = false;
+  /* The photon-pass skip (M3.T8-B): nothing is ticked and no material of an object photons can hit
+   * has a lobe the caustics cut can drop (Shader::photon_sharp_roughness under the threshold), so
+   * no photon could be stored: no photon pass is traced (PathTrace::photon_caustics_active()). */
+  bool skip_pass = false;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
   /* Cast Photon Caustics per light of the device scene's light array (both Casters modes). */
   vector<bool> light_cast;

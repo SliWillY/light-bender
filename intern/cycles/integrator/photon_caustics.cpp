@@ -177,6 +177,51 @@ static bool photon_caustics_auto_aim_enabled()
   return enabled;
 }
 
+/* The photon-pass skip (M3.T8-B): on unless the test variable CYCLES_PHOTON_PASS_SKIP is 0. */
+static bool photon_caustics_skip_enabled()
+{
+  static const bool enabled = []() {
+    const char *value = getenv("CYCLES_PHOTON_PASS_SKIP");
+    const bool on = !(value && *value && atoi(value) == 0);
+    if (!on) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_PASS_SKIP=0, the photon pass is never skipped";
+    }
+    return on;
+  }();
+  return enabled;
+}
+
+/* The photon-pass skip (M3.T8-B): with nothing ticked, whether no material of an object photons
+ * can hit has a lobe that the caustics cut can drop under the roughness threshold
+ * (Shader::photon_sharp_roughness: also Principled's dielectric specular and coat, and linked
+ * roughness or weights, a wider set than automatic aiming's). Then no photon path can take a cut
+ * bounce, so no photon could be stored, and camera paths cut nothing: no photon pass is traced, and
+ * the image is the one the pass would give. */
+static void photon_caustics_skip(const Scene *scene,
+                                 const PhotonCausticsParams &params,
+                                 PhotonCausticsSceneData &data)
+{
+  data.skip_pass = false;
+  if (data.any_ticked || !photon_caustics_skip_enabled()) {
+    return;
+  }
+  for (const Object *object : scene->objects) {
+    if (!photon_caustics_object_traced(object)) {
+      continue;
+    }
+    for (const Node *node : object->get_geometry()->get_used_shaders()) {
+      if (photon_caustics_roughness_sharp(static_cast<const Shader *>(node)->photon_sharp_roughness,
+                                          params.rough_threshold))
+      {
+        return;
+      }
+    }
+  }
+  data.skip_pass = true;
+  LOG_INFO << "Caustic photons: nothing is ticked and no material can make caustics under the "
+              "roughness threshold: no photon pass is traced";
+}
+
 /* Bounding spheres of the casters: one per object that photons can hit and that is ticked or uses
  * a ticked material in any slot (decision D25), from the object's world bounds, motion included.
  * With Casters: All and nothing ticked, automatic aiming (M3.T8-B) takes the objects a user would
@@ -628,6 +673,7 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
   photon_caustics_world(scene, data);
   photon_caustics_scene_bounds(scene, data);
   photon_caustics_casters(scene, params, data);
+  photon_caustics_skip(scene, params, data);
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
   photon_caustics_mesh_emitters(scene, data);
