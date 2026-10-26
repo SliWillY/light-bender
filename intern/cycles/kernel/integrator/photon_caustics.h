@@ -288,9 +288,40 @@ struct PhotonGatherPasses {
   ccl_global float *buffer;
   Spectrum throughput;
   float intensity;
+  /* The gather's 1 / (pi r^2): the map's, or the surface gather's own with Radius per Pixel
+   * (photon_gather_kernel()). */
+  float inv_kernel_area;
   /* Whether the light passes are written. */
   bool light_passes;
 };
+
+/* The radius terms of one surface gather (M3.T8-B): the map's, or with Radius per Pixel
+ * (KernelPhotonMap::footprint_radius_scale) those of footprint_radius_scale x sd->dP where that is
+ * smaller than the map's radius. The cells are the map's, sized for its radius, so the smaller disk
+ * lies within the cells a gather visits. */
+struct PhotonGatherKernel {
+  float radius_sq;
+  float inv_kernel_area;
+  float half_thickness;
+};
+
+ccl_device_inline PhotonGatherKernel photon_gather_kernel(const ccl_global KernelPhotonMap *map,
+                                                          const ccl_private ShaderData *sd)
+{
+  PhotonGatherKernel kern;
+  kern.radius_sq = map->radius_sq;
+  kern.inv_kernel_area = map->inv_kernel_area;
+  kern.half_thickness = map->half_thickness;
+  if (map->footprint_radius_scale > 0.0f) {
+    const float r = map->footprint_radius_scale * sd->dP;
+    if (r > 0.0f && r < map->radius) {
+      kern.radius_sq = r * r;
+      kern.inv_kernel_area = 1.0f / (M_PI_F * r * r);
+      kern.half_thickness = PHOTON_GATHER_HALF_THICKNESS * r;
+    }
+  }
+  return kern;
+}
 
 /* Contribution to the pixel of light summed over photons: the path's throughput, the disk
  * kernel's normalization and Intensity. */
@@ -342,7 +373,7 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
   film_write_pass_spectrum(
       passes->buffer + kernel_data.film.pass_lightgroup + 3 * group,
       photon_gather_contribution(
-          passes->throughput, light, map->inv_kernel_area, passes->intensity));
+          passes->throughput, light, passes->inv_kernel_area, passes->intensity));
 }
 
 /* The random number of a camera vertex's gather subset (photon_gather_subset()): from the camera
@@ -355,15 +386,16 @@ ccl_device_inline float photon_gather_subset_rand(KernelGlobals kg, ConstIntegra
   return path_state_rng_1D(kg, &rng_state, PRNG_SURFACE_BSDF);
 }
 
-/* Reflected radiance from the photons around sd->P, for the camera path arriving at sd. With
- * use_passes, also the light passes' split and the light groups (PhotonGatherPasses). With more
- * records in the query's cells than the map's gather_cap, a subset of them
- * (photon_gather_subset()). */
+/* Reflected radiance from the photons around sd->P, for the camera path arriving at sd, within the
+ * radius of `kern` (photon_gather_kernel()). With use_passes, also the light passes' split and the
+ * light groups (PhotonGatherPasses). With more records in the query's cells than the map's
+ * gather_cap, a subset of them (photon_gather_subset()). */
 template<bool use_passes>
 ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   ConstIntegratorState state,
                                   ccl_private ShaderData *sd,
                                   const ccl_global KernelPhotonMap *map,
+                                  const ccl_private PhotonGatherKernel *kern,
                                   const ccl_private PhotonGatherBounces *camera,
                                   ccl_private PhotonGatherPasses *passes)
 {
@@ -381,7 +413,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
    * r^2 / 2R. The ball's 1 / (pi r^2) normalization stays: a ball cuts exactly that area from a
    * sphere. A few float steps of |P| are added to the half thickness, so that far from the origin
    * the kernel gets thicker instead of losing photons on the receiver itself. */
-  const float half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(P));
+  const float half_thickness = kern->half_thickness + 1e-6f * reduce_max(fabs(P));
   /* Rough reflection lobes gather as diffuse closures do (M3.T8); without one the gather is the
    * rule without the threshold. */
   const bool has_rough = photon_shader_has_rough(kg, sd);
@@ -441,7 +473,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
       const float3 d = photon_record_P(photon) - P;
       const float dist_sq = dot(d, d);
-      if (dist_sq > map->radius_sq) {
+      if (dist_sq > kern->radius_sq) {
         continue;
       }
       /* Same surface. Photons that arrived from either side are kept: the receiver's BSDF decides
@@ -546,7 +578,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
   }
 
   /* The subset's weight on the sum (exactly the sum without a subset). */
-  return photon_gather_sum_get(&L) * (map->inv_kernel_area * subset_weight);
+  return photon_gather_sum_get(&L) * (kern->inv_kernel_area * subset_weight);
 }
 
 /* Write gathered light to the light passes, always the Indirect ones (the camera path connects to
@@ -613,6 +645,7 @@ ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
   passes->buffer = buffer;
   passes->throughput = throughput;
   passes->intensity = map->intensity;
+  passes->inv_kernel_area = map->inv_kernel_area;
   return passes->light_passes || passes->lightgroups;
 }
 
@@ -683,11 +716,11 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     if (passes->split) {
       diffuse = photon_gather_contribution(throughput,
                                            photon_gather_sum_get(&passes->diffuse),
-                                           map->inv_kernel_area,
+                                           passes->inv_kernel_area,
                                            map->intensity);
       glossy = photon_gather_contribution(throughput,
                                           photon_gather_sum_get(&passes->glossy),
-                                          map->inv_kernel_area,
+                                          passes->inv_kernel_area,
                                           map->intensity);
     }
     photon_gather_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
@@ -698,7 +731,7 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
           buffer + kernel_data.film.pass_lightgroup + 3 * passes->lightgroup[i],
           photon_gather_contribution(throughput,
                                      photon_gather_sum_get(&passes->lightgroup_light[i]),
-                                     map->inv_kernel_area,
+                                     passes->inv_kernel_area,
                                      map->intensity));
     }
   }
@@ -761,8 +794,12 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     return;
   }
 #endif
-  const Spectrum L = use_passes ? photon_gather<true>(kg, state, sd, map, &camera, &passes) :
-                                  photon_gather<false>(kg, state, sd, map, &camera, nullptr);
+  /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
+  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
+  passes.inv_kernel_area = kern.inv_kernel_area;
+  const Spectrum L = use_passes ?
+                         photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes) :
+                         photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr);
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
 }
 

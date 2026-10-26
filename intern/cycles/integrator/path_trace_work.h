@@ -251,8 +251,9 @@ class PathTraceWork {
   {
     return 1;
   }
-  /* The call's maps for its samples: map k for sample first_sample + k. */
-  virtual void photon_use_device_maps(int /*first_sample*/) {}
+  /* The call's maps for its samples: map k for sample first_sample + k. `footprint_per_radius`:
+   * Radius per Pixel's term (PathTrace::photon_footprint_per_radius()). */
+  virtual void photon_use_device_maps(int /*first_sample*/, float /*footprint_per_radius*/) {}
   /* No photon map for the next samples. */
   virtual void photon_clear_device_map() {}
   /* Passes traced without host round trips (PhotonCausticsGPU::trace_pass()) are checked once per

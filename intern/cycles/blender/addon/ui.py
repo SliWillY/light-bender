@@ -815,6 +815,7 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         col.prop(cscene, "photon_caustics_radius_mode", text="Radius Mode")
         if cscene.photon_caustics_radius_mode == 'AUTO':
             col.prop(cscene, "photon_caustics_detail", text="Radius")
+            col.prop(cscene, "photon_caustics_radius_per_pixel", text="Radius per Pixel")
         else:
             col.prop(cscene, "photon_caustics_radius", text="Radius")
         col.prop(cscene, "photon_caustics_casters", text="Casters")

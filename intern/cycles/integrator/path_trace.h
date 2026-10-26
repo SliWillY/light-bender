@@ -248,6 +248,9 @@ class PathTrace {
   /* Caustic photon pass: whether it runs for this render, and the path tracing loop that traces
    * a photon pass and builds its grid before every sample. */
   bool photon_caustics_active() const;
+  /* Radius per Pixel (M3.T8-B): Detail / the first pass's radius, which times a map's gather radius
+   * is its KernelPhotonMap::footprint_radius_scale; 0 when off. */
+  float photon_footprint_per_radius() const;
   void path_trace_photon_caustics(RenderWork &render_work);
   /* The render's first radius: the Radius setting (Radius Mode Fixed), or with Auto the radius
    * set from pass 1's surface photons `positions` (photon_caustics_auto_radius()), logged. Then

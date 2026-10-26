@@ -389,6 +389,8 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
                                          PHOTON_CAUSTICS_RADIUS_NUM,
                                          PHOTON_CAUSTICS_RADIUS_AUTO));
   integrator->set_photon_caustics_detail(get_float(cscene, "photon_caustics_detail"));
+  integrator->set_photon_caustics_radius_per_pixel(
+      get_boolean(cscene, "photon_caustics_radius_per_pixel"));
   integrator->set_photon_caustics_radius(get_float(cscene, "photon_caustics_radius"));
   integrator->set_photon_caustics_casters(
       (PhotonCausticsCasters)get_enum(cscene,

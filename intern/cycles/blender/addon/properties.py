@@ -768,6 +768,14 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         subtype='PIXEL',
     )
 
+    photon_caustics_radius_per_pixel: BoolProperty(
+        name="Radius per Pixel",
+        description="Scale each pixel's photon gather radius by its own footprint, so caustics close to "
+        "the camera are sharper. Best with denoising, as they are noisier without it",
+        update=update_photon_caustics,
+        default=False,
+    )
+
     photon_caustics_radius: FloatProperty(
         name="Radius",
         description="Photon gather radius in scene units at the first sample. Lower values give "

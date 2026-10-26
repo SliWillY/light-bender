@@ -75,6 +75,10 @@ struct PhotonGatherDeferred {
   float3 Ng;
   float3 N;
   float half_thickness;
+  /* The query's radius terms (photon_gather_kernel(): the map's, or its own with Radius per
+   * Pixel). */
+  float radius_sq;
+  float inv_kernel_area;
   /* The closures' weights W, and the path's throughput. */
   Spectrum weight;
   Spectrum throughput;
@@ -423,6 +427,7 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
 /* Write a deferred gather's sum S, as photon_gather_write() writes photon_gather()'s result
  * without light passes and light groups. */
 ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *map,
+                                              const float inv_kernel_area,
                                               const float3 S,
                                               const Spectrum weight,
                                               const Spectrum throughput,
@@ -432,7 +437,7 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
                                               const int pixel_index,
                                               ccl_global float *buffer)
 {
-  const Spectrum L = rgb_to_spectrum(S) * weight * map->inv_kernel_area;
+  const Spectrum L = rgb_to_spectrum(S) * weight * inv_kernel_area;
   if (is_zero(L)) {
     return;
   }
@@ -456,6 +461,7 @@ ccl_device_forceinline void photon_gather_deferred_write(const ccl_private Photo
                                                          const float3 S)
 {
   photon_fast_write(d->map,
+                    d->inv_kernel_area,
                     S,
                     d->weight,
                     d->throughput,
@@ -493,9 +499,10 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
   q.P = sd->P;
   q.Ng = sd->Ng;
   q.N = sd->N;
-  /* As photon_gather(). */
-  q.half_thickness = map->half_thickness + 1e-6f * reduce_max(fabs(sd->P));
-  q.radius_sq = map->radius_sq;
+  /* As photon_gather(), with the gather's own radius under Radius per Pixel (M3.T8-B). */
+  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
+  q.half_thickness = kern.half_thickness + 1e-6f * reduce_max(fabs(sd->P));
+  q.radius_sq = kern.radius_sq;
   q.camera_above = dot(sd->Ng, sd->wi) > 0.0f;
   q.map = map;
   q.camera = *camera;
@@ -520,6 +527,8 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     d->Ng = q.Ng;
     d->N = q.N;
     d->half_thickness = q.half_thickness;
+    d->radius_sq = q.radius_sq;
+    d->inv_kernel_area = kern.inv_kernel_area;
     d->weight = weight;
     d->throughput = throughput;
     d->map = map;
@@ -537,6 +546,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                                        photon_fast_sum_thread(&q, num_records);
   /* The subset's weight (exactly the sum without a subset). */
   photon_fast_write(map,
+                    kern.inv_kernel_area,
                     S * float(q.stride),
                     weight,
                     throughput,
@@ -569,7 +579,7 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     q.Ng = d->Ng;
     q.N = d->N;
     q.half_thickness = d->half_thickness;
-    q.radius_sq = d->map->radius_sq;
+    q.radius_sq = d->radius_sq;
     q.camera_above = d->camera_above;
     q.map = d->map;
     q.camera = d->camera;

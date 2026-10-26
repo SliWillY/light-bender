@@ -883,6 +883,20 @@ static void photon_caustics_first_surface_positions(const vector<KernelPhoton> &
   }
 }
 
+float PathTrace::photon_footprint_per_radius() const
+{
+  /* Radius per Pixel (M3.T8-B, Radius Mode Auto): a gather's radius is Detail x its footprint x
+   * (the pass's radius / the first pass's), capped at the pass's radius; per map that is
+   * KernelPhotonMap::footprint_radius_scale = this x the map's radius. 0: off. */
+  const PhotonCausticsParams &params = photon_caustics_params_;
+  if (!params.radius_per_pixel || !params.radius_auto || !(params.detail > 0.0f) ||
+      !(photon_caustics_first_radius_ > 0.0f))
+  {
+    return 0.0f;
+  }
+  return params.detail / photon_caustics_first_radius_;
+}
+
 bool PathTrace::photon_caustics_active() const
 {
   /* A single device: the CPU, or OptiX (Integrator::get_photon_caustics_params()). Not where no
@@ -1304,7 +1318,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (num_maps == 0) {
       continue;
     }
-    path_trace_work->photon_use_device_maps(start_sample + i);
+    path_trace_work->photon_use_device_maps(start_sample + i, photon_footprint_per_radius());
     path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
     num_rendered += num_maps;
     num_calls++;
@@ -1366,6 +1380,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       if (radius <= kept->radius) {
         photon_cpu_cache_map_ = kept->map.map;
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
+        PhotonCausticsPass::set_map_footprint_radius(photon_cpu_cache_map_,
+                                                     photon_footprint_per_radius());
         path_trace_work->set_photon_map(&photon_cpu_cache_map_);
       }
       else {
@@ -1376,6 +1392,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                        kept->map.volume_photons.begin(),
                                        kept->map.volume_photons.end());
         photon_caustics_pass_.build(photon_caustics_buffer_, radius, kept->intensity_scale);
+        photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
         path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
       }
       photon_last_volume_ = kept->num_volume;
@@ -1462,6 +1479,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     const float radius = photon_caustics_pass_radius(pass) * radius_scale;
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale);
+    photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     photon_last_volume_ = photon_caustics_pass_.kernel_map()->num_volume_photons;
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;

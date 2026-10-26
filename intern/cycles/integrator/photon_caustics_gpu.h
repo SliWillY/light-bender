@@ -101,10 +101,11 @@ class PhotonCausticsGPU {
    * of the pass traced last as the call's next map, if the map memory has room for it beside the
    * call's other maps, and returns whether it did; the pass is kept otherwise, and the next call's
    * first build_map() builds it. use_maps() puts the call's maps in the launch parameters: map k
-   * for sample first_sample + k. */
+   * for sample first_sample + k, with Radius per Pixel's term `footprint_per_radius` (0: off;
+   * KernelPhotonMap::footprint_radius_scale). */
   void begin_maps();
   bool build_map(PhotonPassGPUStats &stats);
-  void use_maps(int first_sample);
+  void use_maps(int first_sample, float footprint_per_radius);
   /* Passes traced without host round trips (trace_pass()): their counters are read back once,
    * here, before use_maps(). Returns how many of the call's maps are good: from the first such pass
    * that needed the synchronous trace (its photons didn't fit the room estimated for them, or its

@@ -415,6 +415,13 @@ struct KernelPhotonMap {
    * cells hold more gathers a stratified subset of them. Set per pass on both devices
    * (PhotonCausticsPass::gather_cap()). */
   uint gather_cap = 0;
+  /* Radius per Pixel (M3.T8-B, design M3.T7 §9 variant m1): a surface gather's radius is this
+   * times the gather's own pixel footprint sd->dP, capped at `radius` (photon_gather_kernel()), so
+   * pixels nearer than the first pass's median photon get a smaller one; the cells stay. It is
+   * Detail x radius / the first pass's radius: Detail pixels on the pass schedule, with the
+   * resolution divider as the pass radius has it. 0: the map's radius for every gather. The beam
+   * estimate and the volume gathers keep the map's radius. */
+  float footprint_radius_scale = 0.0f;
 };
 
 /* The records a surface gather visits when its cells hold num_records > cap of them: every

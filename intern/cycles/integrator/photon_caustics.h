@@ -92,6 +92,10 @@ struct PhotonCausticsParams {
    * (photon_caustics_auto_radius()). Fixed: it is `radius`. */
   bool radius_auto = true;
   float detail = 2.0f;
+  /* Radius per Pixel (M3.T8-B, Radius Mode Auto only): each surface gather's radius is Detail x
+   * its own pixel footprint, capped at the pass's radius (KernelPhotonMap::footprint_radius_scale).
+   */
+  bool radius_per_pixel = false;
   /* Gather radius of the first pass (Radius Mode Fixed). */
   float radius = 0.02f;
   /* Radius schedule r_k^2 = r_1^2 * (C_k / N)^(alpha - 1), C_k the photon paths traced in passes
@@ -309,6 +313,17 @@ class PhotonCausticsPass {
   const KernelPhotonMap *kernel_map() const
   {
     return &kernel_map_;
+  }
+  /* Radius per Pixel (M3.T8-B): KernelPhotonMap::footprint_radius_scale of `map`, or of the map
+   * built last, from `per_radius` (Detail / the first pass's radius, 0 for off) and the map's gather
+   * radius. */
+  static void set_map_footprint_radius(KernelPhotonMap &map, const float per_radius)
+  {
+    map.footprint_radius_scale = per_radius * map.radius;
+  }
+  void set_footprint_radius(const float per_radius)
+  {
+    set_map_footprint_radius(kernel_map_, per_radius);
   }
 
  private:
