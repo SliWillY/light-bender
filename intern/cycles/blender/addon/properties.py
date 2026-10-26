@@ -431,6 +431,12 @@ def update_world(self, context):
     context.scene.world.update_tag()
 
 
+def update_light_photon_caustics(self, context):
+    # A light's photon caustics settings (M3.T8-C): force a depsgraph update, as update_world() does, or the viewport
+    # and a re-render with Persistent Data keep the light as it was (#138071).
+    self.id_data.update_tag()
+
+
 def set_transform_preview_pause(self, value, current_value, is_set):
     warnings.warn(
         "'CyclesRenderSettings.preview_pause' has no effect anymore and will "
@@ -1441,6 +1447,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         name="Cast",
         description="Cast photon caustics from this light. When disabled, this light casts no caustics "
         "at all",
+        update=update_light_photon_caustics,
         default=True,
     )
     # M3.T8-C (D68 B): only with Cast on and while photons render (lamps: point, spot, area, sun).
@@ -1448,6 +1455,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         name="Caustics Only",
         description="Use this light only for photon caustics. It adds no direct or bounce light, and the "
         "camera and reflections don't see it",
+        update=update_light_photon_caustics,
         default=False,
     )
 
