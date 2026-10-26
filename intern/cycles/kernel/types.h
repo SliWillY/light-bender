@@ -307,26 +307,35 @@ enum PathRayFlag : uint32_t {
    * gathers no more photons. */
   PATH_RAY_VOLUME_CAUSTICS = (1U << 28U),
 
-  /* Caustic photon pass (M3.T8): the ray left a rough reflection lobe (photon_lobe_is_rough()),
-   * which acts as a diffuse closure for the photon pass, so the caustics cut applies at its next
-   * surface (CAUSTICS_CUT_VISIBILITY()). Cleared at every bounce (path_state_next()). */
+  /* Caustic photon pass (M3.T8): the ray left a diffuse bounce (S1, M3.T8-B) or a rough reflection
+   * lobe (photon_lobe_is_rough()), which acts as a diffuse closure for the photon pass, so the
+   * caustics cut applies at its next surface (CAUSTICS_CUT_VISIBILITY()). Cleared at every bounce
+   * (path_state_next()); set only while photons render. */
   PATH_RAY_PHOTON_CUT = (1U << 29U),
   /* Caustic photon pass (M3.T8): the path has bounced off a rough reflection lobe, so it gathers
    * no more photons, on surfaces or in volumes. Kept for the rest of the path. */
   PATH_RAY_PHOTON_ROUGH_ANCESTOR = (1U << 30U),
 };
 
-/* The visibility that closures read for the caustics cut: a ray that leaves any volume scatter
- * with Volume Caustics on is cut as a diffuse ray is, and so is a ray that leaves a rough
- * reflection lobe (PATH_RAY_PHOTON_CUT). Never set otherwise, and the raw visibility in kernels
- * without the photon pass. */
+/* The visibility that closures read for the caustics cut. Light Bender (D63), M3.T8-B (S1): while
+ * photons render its Diffuse bit is the cut's own, not the ray's: set for a ray that leaves a
+ * diffuse bounce or a rough reflection lobe (PATH_RAY_PHOTON_CUT), and for a ray that leaves any
+ * volume scatter with Volume Caustics on. For camera paths that is the ray's Diffuse bit plus the
+ * rough lobes, as before; the Light Path node and OSL's raytype() read the ray's own visibility,
+ * so the photon's full shading can be a diffuse ray's without the cut (Light Path tricks such as
+ * a window by Is Diffuse Ray, D21). The raw visibility without photons and in kernels without the
+ * photon pass. */
 #ifdef __PHOTON_CAUSTICS__
 #  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) \
-    (((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
-       ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) || \
-      ((path_flag) & PATH_RAY_PHOTON_CUT)) ? \
-         PathRayVisibility((visibility) | PATH_RAY_VISIBILITY_DIFFUSE) : \
-         (visibility))
+    (kernel_data.integrator.use_photon_caustics ? \
+         PathRayVisibility( \
+             ((visibility) & ~PathRayVisibility(PATH_RAY_VISIBILITY_DIFFUSE)) | \
+             (((((path_flag) & PATH_RAY_VOLUME_CAUSTICS) && \
+                ((visibility) & PATH_RAY_VISIBILITY_VOLUME_SCATTER)) || \
+               ((path_flag) & PATH_RAY_PHOTON_CUT)) ? \
+                  PathRayVisibility(PATH_RAY_VISIBILITY_DIFFUSE) : \
+                  PathRayVisibility(PATH_RAY_VISIBILITY_NONE))) : \
+         PathRayVisibility(visibility))
 #else
 #  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) (visibility)
 #endif

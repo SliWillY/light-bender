@@ -96,20 +96,22 @@
  * that share for its closure type, and a delta is kept only if a BSDF-sampled ray of its type hits
  * the light (photon_light_reached_by_delta()).
  *
- * Limit (decision D21, no changes to stock code): the cut and the Light Path node's Is Diffuse Ray
- * (OSL: raytype("diffuse")) read the same visibility bit, so the full shading sees Is Diffuse Ray
- * = 0 and the kept one sees 1. Where the kept closures include a type the full ones lack (a window
- * that is Transparent for diffuse rays and Glass otherwise), kept follows full at that vertex: a
- * camera's diffuse ray sees those closures with or without the cut, so the vertex adds no caustic.
- * Light that reaches it after an earlier caustic bounce still crosses it with the full closures
- * where a camera's diffuse ray sees the kept ones (Glass, not Transparent: in the window test the
- * floor behind the window is about 7% too dark). Other uses of the ray type stay approximate:
- * shaders that only re-weight closures by it (where the kept sample weight of a closure type, or
- * of a delta, exceeds the full one by more than 4x, kept follows full for it:
+ * Light Path tricks (decision D21; S1, M3.T8-B). While photons render the cut reads its own flag,
+ * PATH_RAY_PHOTON_CUT (set after a diffuse bounce and after a rough reflection lobe), in place of
+ * the ray's Diffuse bit (CAUSTICS_CUT_VISIBILITY()), while the Light Path node's Is Diffuse Ray
+ * (OSL: raytype("diffuse")) reads the ray's own visibility. Both the full and the kept shading of a
+ * photon's vertex are a diffuse ray's (Is Diffuse Ray 1, as the camera path's ray from the
+ * receiver), the kept one with the flag: a window that is Transparent for diffuse rays and Glass
+ * otherwise is Transparent in both, so photons cross it as camera paths' diffuse rays do and store
+ * nothing there. Where the kept closures still include a type the full ones lack, kept follows full
+ * at that vertex (photon_kept_has_other_closures(), a guard now). Other uses of the ray type stay
+ * approximate: shaders that only re-weight closures by it (where the kept sample weight of a
+ * closure type, or of a delta, exceeds the full one by more than 4x, kept follows full for it:
  * PHOTON_LIGHT_PATH_MAX_KEPT_RATIO), the other Light Path outputs (on the camera side, vertices
- * beyond the first are reached by glossy or transmission rays; the depth outputs read the photon's
- * own bounce counts), and OSL raytype(), which doesn't flag the shader, so its closure swaps are
- * missed at mirrors and smooth refraction.
+ * beyond the first are reached by glossy or transmission rays, and a vertex reached by a rough
+ * glossy ray reads Is Diffuse Ray 0 where the photon's shading reads 1; the depth outputs read the
+ * photon's own bounce counts), and OSL raytype(), which doesn't flag the shader, so its closure
+ * swaps are missed at mirrors and smooth refraction.
  *
  * Smooth thin-walled glass (decision D35). For non-camera rays stock makes its transmission a
  * transparent closure (bsdf_thin_glass_transmission_setup()), which the caustics switches would
@@ -2181,14 +2183,17 @@ ccl_device_inline void photon_bssrdf_to_diffuse(ccl_private ShaderData *sd)
 }
 
 /* Set up and shade the photon's vertex as a path arriving along `ray` sees it, with the photon's
- * wavelength and as reached by a diffuse reflection. */
+ * wavelength and as reached by a diffuse reflection: a diffuse ray, with the caustics cut (`cut`,
+ * the kept shading) or without it (the full shading). S1 (M3.T8-B): the cut follows
+ * PATH_RAY_PHOTON_CUT, not the Diffuse bit (CAUSTICS_CUT_VISIBILITY()), so the Light Path node and
+ * OSL's raytype() read a diffuse ray in both, as at the camera path's vertex. */
 ccl_device_inline void photon_shade(KernelGlobals kg,
                                     IntegratorState state,
                                     ccl_private ShaderData *sd,
                                     const ccl_private Ray *ray,
                                     const ccl_private Intersection *isect,
                                     const float rand_wavelength,
-                                    const PathRayVisibility visibility)
+                                    const bool cut)
 {
   shader_setup_from_ray(kg, sd, ray, isect);
 #ifdef __SPECTRAL__
@@ -2198,7 +2203,12 @@ ccl_device_inline void photon_shade(KernelGlobals kg,
   }
 #endif
   photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(
-      kg, state, sd, nullptr, visibility, PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR);
+      kg,
+      state,
+      sd,
+      nullptr,
+      PATH_RAY_VISIBILITY_DIFFUSE,
+      PATH_RAY_REFLECT | PATH_RAY_DIFFUSE_ANCESTOR | (cut ? PATH_RAY_PHOTON_CUT : 0u));
   photon_bssrdf_to_diffuse(sd);
 #ifndef __SPECTRAL__
   (void)rand_wavelength;
@@ -4884,13 +4894,13 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM * (step + 1);
 
     /* Shade from the photon's side, as a camera path arriving by a diffuse reflection would
-     * without the cut: the diffuse visibility bit is left out, since it is what applies the cut
-     * (the kernel's caustics switches are off with photons). */
+     * without the cut: a diffuse ray without PATH_RAY_PHOTON_CUT, which is what applies the cut
+     * while photons render (S1, M3.T8-B; the kernel's caustics switches are off with photons). */
     photon_surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE>(kg,
                                                                  state,
                                                                  &sd,
                                                                  nullptr,
-                                                                 PATH_RAY_VISIBILITY_NONE,
+                                                                 PATH_RAY_VISIBILITY_DIFFUSE,
                                                                  PATH_RAY_REFLECT |
                                                                      PATH_RAY_DIFFUSE_ANCESTOR);
     photon_bssrdf_to_diffuse(&sd);
@@ -5225,7 +5235,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         float kept_sample_weight;
         const Spectrum full_weight = photon_closure_delta_weight(
             &sd, &picked, &full_sample_weight);
-        photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
+        photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, true);
         const Spectrum kept_weight = photon_closure_delta_weight(
             &sd, &picked, &kept_sample_weight);
         if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
@@ -5247,7 +5257,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * side's light evaluation of the lobe's closure type over its plain sum, in which D
          * cancels (up to the multiple importance weight), for the kept weight alike. */
         photon_shade(
-            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
+            kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
         photon_camera_side_sums(kg,
                                 &sd,
                                 wi,
@@ -5284,7 +5294,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         factor = (cos_wi > 1e-8f) ? fabsf(dot(D, sd.Ng)) / (cos_wi * pdf) : 0.0f;
       }
 
-      photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_NONE);
+      photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
       /* Sums per closure type: with a Light Path node, so the kept weights can be capped, on the
        * light side, for the light's ray visibility, and where kinds are missing. */
       const bool per_type = light_side || kinds_partial ||
@@ -5334,7 +5344,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       else {
         const uint64_t full_types = photon_closure_types(&sd);
         photon_shade(
-            kg, state, &sd, &camera_ray, &isect, rand_wavelength, PATH_RAY_VISIBILITY_DIFFUSE);
+            kg, state, &sd, &camera_ray, &isect, rand_wavelength, true);
         if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
           weight_kept = weight;
         }

@@ -645,6 +645,14 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT |
                                                  PATH_RAY_PHOTON_ROUGH_ANCESTOR;
   }
+  /* S1 (M3.T8-B): a diffuse bounce cuts by the same flag (CAUSTICS_CUT_VISIBILITY() reads it in
+   * place of the ray's Diffuse bit while photons render), so the cut no longer follows what the
+   * Light Path node reads. path_state_next() has just given the ray the Diffuse bit for this label. */
+  else if ((label & LABEL_DIFFUSE) && !(label & LABEL_TRANSPARENT) &&
+           kernel_data.integrator.use_photon_caustics)
+  {
+    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT;
+  }
 #endif
 
   guiding_record_surface_bounce(kg,
