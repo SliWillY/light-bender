@@ -187,8 +187,9 @@ NODE_DEFINE(Integrator)
   SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
   SOCKET_BOOLEAN(photon_caustics_volume, "Photon Caustics Volume", false);
   /* Glossy Threshold (M3.T8-C, D68 A): the roughness T of the photon pass's threshold. */
-  SOCKET_FLOAT(
-      photon_caustics_glossy_threshold, "Photon Caustics Glossy Threshold", PHOTON_ROUGH_T_DEFAULT);
+  SOCKET_FLOAT(photon_caustics_glossy_threshold,
+               "Photon Caustics Glossy Threshold",
+               PHOTON_ROUGH_T_DEFAULT);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);

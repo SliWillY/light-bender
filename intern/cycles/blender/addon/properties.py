@@ -1443,6 +1443,13 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         "at all",
         default=True,
     )
+    # M3.T8-C (D68 B): only with Cast on and while photons render (lamps: point, spot, area, sun).
+    photon_caustics_only: BoolProperty(
+        name="Caustics Only",
+        description="Use this light only for photon caustics. It adds no direct or bounce light, and the "
+        "camera and reflections don't see it",
+        default=False,
+    )
 
     @classmethod
     def register(cls):

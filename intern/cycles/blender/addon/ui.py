@@ -1929,6 +1929,10 @@ class CYCLES_LIGHT_PT_settings_photon_caustics(CyclesButtonsPanel, Panel):
         # Portals emit no photons.
         col.active = context.scene.cycles.use_photon_caustics and not (light.type == 'AREA' and light.cycles.is_portal)
         col.prop(light.cycles, "photon_caustics_cast", text="Cast")
+        # Caustics Only (M3.T8-C) acts only with Cast on.
+        sub = col.column()
+        sub.active = light.cycles.photon_caustics_cast
+        sub.prop(light.cycles, "photon_caustics_only", text="Caustics Only")
 
 
 class CYCLES_LIGHT_PT_nodes(CyclesButtonsPanel, Panel):

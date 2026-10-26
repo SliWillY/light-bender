@@ -1625,7 +1625,10 @@ struct KernelLight {
   float max_bounces;
   float strength[3];
   int use_caustics;
-  int pad;
+  /* Light Bender (D63): the light's shader_id as the caustic photon pass reads it (Light::
+   * copy_to_kernel()). It differs from shader_id only for a Caustics Only light (M3.T8-C, D68 B),
+   * whose shader_id hides it from camera paths while photons render. */
+  int photon_shader_id;
   union {
     KernelSpotLight spot;
     KernelAreaLight area;

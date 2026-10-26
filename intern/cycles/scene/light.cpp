@@ -101,6 +101,7 @@ NODE_ABSTRACT_DEFINE(Light)
   SOCKET_BOOLEAN(use_mis, "Use Mis", false);
   SOCKET_BOOLEAN(use_caustics, "Shadow Caustics", false);
   SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", true);
+  SOCKET_BOOLEAN(photon_caustics_only, "Photon Caustics Only", false);
 
   SOCKET_INT(max_bounces, "Max Bounces", 1024);
 
@@ -478,6 +479,14 @@ void Light::copy_to_kernel(KernelLight *klight,
   shader_id |= light_object_visibility_flags(object);
 
   klight->shader_id = shader_id | shader_flags;
+  /* Light Bender (D63): the caustic photon pass reads the light's own flags. A Caustics Only light
+   * (M3.T8-C, D68 B) is hidden from every camera path ray: without Multiple Importance no
+   * indirect ray hits it (lights_intersect(), integrate_sun_lights()), and camera rays are
+   * excluded; light sampling never picks it (LightManager). */
+  klight->photon_shader_id = klight->shader_id;
+  if (is_photon_caustics_only) {
+    klight->shader_id = (klight->shader_id & ~SHADER_USE_MIS) | SHADER_EXCLUDE_CAMERA;
+  }
   klight->object_id = object->index;
   klight->max_bounces = max_bounces;
   copy_v3_v3(klight->strength, strength);
@@ -617,7 +626,9 @@ void LightManager::device_update_distribution(Device * /*unused*/,
     }
   }
 
-  const size_t num_distribution = num_triangles + num_lights;
+  /* Light Bender (D63), M3.T8-C: Caustics Only lights are left out of light sampling. */
+  const int num_sampled_lights = num_lights - num_photon_caustics_only_;
+  const size_t num_distribution = num_triangles + num_sampled_lights;
 
   /* Distribution size. */
   kintegrator->num_distribution = num_distribution;
@@ -684,8 +695,8 @@ void LightManager::device_update_distribution(Device * /*unused*/,
   /* Lights. */
   int light_index = 0;
 
-  if (num_lights > 0) {
-    const float lightarea = (totarea > 0.0f) ? totarea / num_lights : 1.0f;
+  if (num_sampled_lights > 0) {
+    const float lightarea = (totarea > 0.0f) ? totarea / num_sampled_lights : 1.0f;
     for (Object *object : scene->objects) {
       if (!object->get_geometry()->is_light()) {
         continue;
@@ -693,6 +704,11 @@ void LightManager::device_update_distribution(Device * /*unused*/,
 
       Light *light = static_cast<Light *>(object->get_geometry());
       if (!light->is_enabled) {
+        continue;
+      }
+      if (light->is_photon_caustics_only) {
+        /* In the kernel's light array, not in the distribution. */
+        light_index++;
         continue;
       }
 
@@ -734,13 +750,13 @@ void LightManager::device_update_distribution(Device * /*unused*/,
 
   if (trianglearea > 0.0f) {
     kintegrator->distribution_pdf_triangles = 1.0f / trianglearea;
-    if (num_lights) {
+    if (num_sampled_lights) {
       kintegrator->distribution_pdf_triangles *= 0.5f;
     }
   }
 
-  if (num_lights) {
-    kintegrator->distribution_pdf_lights = 1.0f / num_lights;
+  if (num_sampled_lights) {
+    kintegrator->distribution_pdf_lights = 1.0f / num_sampled_lights;
     if (trianglearea > 0.0f) {
       kintegrator->distribution_pdf_lights *= 0.5f;
     }
@@ -1451,11 +1467,48 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
   dscene->lights.copy_to_device();
 }
 
+void LightManager::photon_caustics_only_lights(Scene *scene)
+{
+  num_photon_caustics_only_ = 0;
+  for (Object *object : scene->objects) {
+    if (!object->get_geometry()->is_light()) {
+      continue;
+    }
+    Light *light = static_cast<Light *>(object->get_geometry());
+    light->is_photon_caustics_only = photons_render_ && light->is_enabled &&
+                                     light->get_photon_caustics_only() &&
+                                     light->get_photon_caustics_cast() &&
+                                     !light->is_background_light() && !light->is_portal_light();
+    num_photon_caustics_only_ += light->is_photon_caustics_only;
+  }
+  if (num_photon_caustics_only_ > 0) {
+    LOG_INFO << "Caustic photons: " << num_photon_caustics_only_
+             << " Caustics Only lights, left out of light sampling and hidden from camera paths";
+  }
+}
+
 void LightManager::device_update(Device *device,
                                  DeviceScene *dscene,
                                  Scene *scene,
                                  Progress &progress)
 {
+  /* Light Bender (D63), M3.T8-C: Caustics Only lights leave camera paths only while photons
+   * render, so the lights are updated again when that changes and a light has the setting. */
+  {
+    const bool photons_render = scene->integrator->get_photon_caustics_params(device).use;
+    if (photons_render != photons_render_) {
+      photons_render_ = photons_render;
+      for (const Object *object : scene->objects) {
+        if (object->get_geometry()->is_light() &&
+            static_cast<const Light *>(object->get_geometry())->get_photon_caustics_only())
+        {
+          tag_update(scene, UPDATE_ALL);
+          break;
+        }
+      }
+    }
+  }
+
   if (!need_update()) {
     return;
   }
@@ -1468,6 +1521,7 @@ void LightManager::device_update(Device *device,
 
   /* Detect which lights are enabled, also determines if we need to update the background. */
   test_enabled_lights(scene);
+  photon_caustics_only_lights(scene);
 
   device_free(device, dscene, need_update_background);
 

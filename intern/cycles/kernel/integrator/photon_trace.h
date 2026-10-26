@@ -823,10 +823,11 @@ struct PhotonLight {
   /* Index in the kernel's light array; LAMP_NONE for a mesh emitter, and for the world unless it
    * has a background light. */
   int id;
-  /* KernelLight::shader_id: SHADER_USE_MIS, SHADER_CAST_SHADOW and the light's ray visibility
-   * (SHADER_EXCLUDE_*). For a mesh emitter the same flags as light sampling gives its triangles
-   * (light_sample(), triangle_light_sample()): its object's ray visibility, and SHADER_USE_MIS
-   * only if light sampling serves the side the photon leaves from (Emission Sampling). */
+  /* KernelLight::photon_shader_id: SHADER_USE_MIS, SHADER_CAST_SHADOW and the light's ray
+   * visibility (SHADER_EXCLUDE_*). For a mesh emitter the same flags as light sampling gives its
+   * triangles (light_sample(), triangle_light_sample()): its object's ray visibility, and
+   * SHADER_USE_MIS only if light sampling serves the side the photon leaves from (Emission
+   * Sampling). */
   int shader_flags;
   /* A mesh emitter: the photon leaves triangle `prim` of `object` at (u, v). Camera paths get its
    * light by BSDF-sampled rays of the kinds that see the object, and by light sampling only with
@@ -3153,16 +3154,29 @@ ccl_device Spectrum photon_closure_sums_light_eval(KernelGlobals kg,
      * for a sun, integrate_sun_lights() get it (light_sample_mis_weight_forward_distant() is
      * light_sample_mis_weight_forward_lamp() from the ray's origin). */
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light->id);
-    LightEval light_eval;
-    if (light->is_distant) {
-      light_eval = sun_light_eval_from_intersection(klight, wi);
+    if (klight->shader_id != klight->photon_shader_id) {
+      /* A Caustics Only light (M3.T8-C): light sampling doesn't serve it (it is in neither the
+       * light tree nor the distribution), so the hit has weight one, as through a portal. With
+       * the light visible to every kind, this is the sum a light that camera paths see gives. */
+      mis_weight = 1.0f;
     }
     else {
-      const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
-      light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+      LightEval light_eval;
+      if (light->is_distant) {
+        light_eval = sun_light_eval_from_intersection(klight, wi);
+      }
+      else {
+        const Intersection isect = photon_light_isect(light->id, klight->object_id, t);
+        light_eval = light_eval_from_intersection(kg, &isect, sd->P, wi, sd->N, path_flag);
+      }
+      mis_weight = light_sample_mis_weight_forward_lamp(kg,
+                                                        state,
+                                                        PATH_RAY_VISIBILITY_NONE,
+                                                        path_flag,
+                                                        klight->object_id,
+                                                        light_eval.pdf,
+                                                        sd->P);
     }
-    mis_weight = light_sample_mis_weight_forward_lamp(
-        kg, state, PATH_RAY_VISIBILITY_NONE, path_flag, klight->object_id, light_eval.pdf, sd->P);
   }
 
   return eval_nee * (1.0f - mis_weight) + eval * (mis_weight * pdf_visible / pdf);
@@ -4531,7 +4545,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   else {
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
     light.id = light_id;
-    light.shader_flags = klight->shader_id;
+    /* The light's own flags, also for a Caustics Only light (M3.T8-C): its photons are traced as
+     * for any light. */
+    light.shader_flags = klight->photon_shader_id;
     light.object = klight->object_id;
     light.shadow_linked = photon_light_is_shadow_linked(kg, klight->object_id);
     Spectrum constant_emission;

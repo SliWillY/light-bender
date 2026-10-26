@@ -300,7 +300,11 @@ LightTree::LightTree(Scene *scene,
       /* Regular lights. */
       Light *light = static_cast<Light *>(object->get_geometry());
       if (light->is_enabled) {
-        if (light->is_distant_light()) {
+        if (light->is_photon_caustics_only) {
+          /* Light Bender (D63), M3.T8-C: a Caustics Only light is in the kernel's light array
+           * for the photon pass, but light sampling never picks it. */
+        }
+        else if (light->is_distant_light()) {
           distant_lights_.emplace_back(scene, ~device_light_index, object->index);
         }
         else {

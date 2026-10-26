@@ -39,6 +39,9 @@ class Light : public Geometry {
   NODE_SOCKET_API(bool, use_caustics)
   /* Caustic photon pass: emits photons with Casters: Selected. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
+  /* Caustics Only (M3.T8-C, D68 B): with Cast on and while photons render, the light casts only
+   * photon caustics: camera paths never see it (is_photon_caustics_only). */
+  NODE_SOCKET_API(bool, photon_caustics_only)
 
   NODE_SOCKET_API(bool, is_enabled)
 
@@ -46,6 +49,12 @@ class Light : public Geometry {
 
   /* Normalize power by the surface area of the light. */
   NODE_SOCKET_API(bool, normalize)
+
+  /* Light Bender (D63), M3.T8-C: an enabled point, spot, area or sun light with Caustics Only and
+   * Cast on while photons render (LightManager::photon_caustics_only_lights()). It stays in the
+   * kernel's light array for the photon pass, but is in neither the light tree nor the
+   * distribution, and its shader_id hides it from every camera path ray (copy_to_kernel()). */
+  bool is_photon_caustics_only = false;
 
   void tag_update(Scene *scene);
 
@@ -243,6 +252,13 @@ class LightManager {
                                 Scene *scene,
                                 Progress &progress);
   void device_update_ies(DeviceScene *dscene);
+
+  /* Light Bender (D63), M3.T8-C: set Light::is_photon_caustics_only of the enabled lights, and
+   * count them. */
+  void photon_caustics_only_lights(Scene *scene);
+  /* Whether photons rendered at the last update, and the Caustics Only lights then. */
+  bool photons_render_ = false;
+  int num_photon_caustics_only_ = 0;
 
   struct IESSlot {
     IESFile ies;
