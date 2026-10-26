@@ -98,6 +98,10 @@ struct PhotonCausticsParams {
   float intensity = 1.0f;
   /* Volume Caustics: photons scatter in homogeneous volumes and camera rays gather them there. */
   bool use_volume = false;
+  /* The roughness threshold as KernelIntegrator::photon_rough_threshold has it (T^4, M3.T8): 0 for
+   * the rule without it, as while surface Path Guiding is on (Integrator::
+   * get_photon_caustics_params()). */
+  float rough_threshold = 0.0f;
   /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
   PhotonCausticsSceneData scene;
   /* The photon map cache's generation (Session::run_update_for_next_iteration()): a new one

@@ -336,8 +336,13 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
       use_photons ? (PHOTON_CAUSTICS_KERNEL_USE |
                      (photon_params.use_volume ? PHOTON_CAUSTICS_KERNEL_USE_VOLUME : 0)) :
                     0;
-  /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8). */
-  kintegrator->photon_rough_threshold = use_photons ? photon_rough_threshold() : 0.0f;
+  /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
+   * Guiding is on (get_photon_caustics_params()). */
+  kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
+  if (use_photons && photon_params.rough_threshold == 0.0f && photon_rough_threshold() > 0.0f) {
+    LOG_INFO << "Caustic photons: Path Guiding is on, so the roughness threshold is off: rough "
+                "reflection lobes are cut as sharp ones and lit by photons (the rule before M3.T8)";
+  }
   kintegrator->photon_rough_pad = 0;
   kintegrator->caustics_reflective = caustics_reflective && !use_photons;
   kintegrator->caustics_refractive = caustics_refractive && !use_photons;
@@ -659,6 +664,13 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);
+  /* The roughness threshold (M3.T8), off while surface Path Guiding is on (M3.T8-B, the Lead's
+   * call): with guiding the threshold counts part of the caustic twice (row t8guide, caustic +5.8%),
+   * without it guided renders match path tracing. Decided from the settings that turn guiding on
+   * (get_guiding_params()), so the kernel, aiming and the photon-pass skip read the same value. */
+  params.rough_threshold = get_guiding_params(device).use_surface_guiding ?
+                               0.0f :
+                               photon_rough_threshold();
   /* Volume Caustics need Cycles' unbiased volume sampling: with Volumes > Biased, volumes only dim
    * photons, as without the setting. So they do in a scene where no volume can scatter: there is
    * then no volume light to add, and photons and camera paths stay as without the setting. */

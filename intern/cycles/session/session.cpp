@@ -378,6 +378,7 @@ RenderWork Session::run_update_for_next_iteration()
           photon_caustics_params.use_volume != previous_params.use_volume ||
           photon_caustics_params.casters_selected != previous_params.casters_selected ||
           photon_caustics_params.intensity != previous_params.intensity ||
+          photon_caustics_params.rough_threshold != previous_params.rough_threshold ||
           photon_caustics_params.radius_auto != previous_params.radius_auto ||
           photon_caustics_params.detail != previous_params.detail ||
           photon_caustics_params.radius != previous_params.radius || seed != photon_cache_seed_ ||
