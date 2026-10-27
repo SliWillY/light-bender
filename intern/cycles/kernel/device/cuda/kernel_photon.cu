@@ -47,16 +47,18 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
  * - A vertex whose 2x2x2 cells lie in blocks without surface photons (the grid's occupancy bits,
  *   photon_grid_occupancy) gathers nothing: most pixels far from caustics stop there, after one
  *   load of an often shared word instead of the eight slot lookups of the walk.
- * - A Lambertian receiver (every BSDF closure a Diffuse BSDF of roughness 0 with the shading
- *   normal, so no bump; no shadow-terminator offset) without light passes or light groups: each of
- *   its closures evaluates to max(dot(N, wo), 0) / pi with that pdf, so photon_gather()'s one-sample
- *   MIS ratio pdf_diffuse / pdf_all is 1 where the photon arrived above Ng and 0 below it, and the
- *   sum is W / pi * sum(power * cos(N) / cos(Ng)) with W the closures' weights: the same up to float
- *   order, with no closure evaluated per photon. A query whose cells hold more than
- *   gather_coop_min records is deferred to the end of the kernel (photon_gather_deferred_finish()),
- *   where the warp is converged and gathers it together, consecutive records in consecutive lanes
- *   (coalesced loads, and one heavy pixel no longer holds 31 lanes idle); the others are gathered
- *   at once by their own thread.
+ * - A Lambertian receiver (every BSDF closure a Diffuse BSDF of roughness 0, all with one normal
+ *   N; no shadow-terminator offset) without light passes or light groups: each of its closures
+ *   evaluates to max(dot(N, wo), 0) / pi with that pdf, so photon_gather()'s one-sample MIS ratio
+ *   pdf_diffuse / pdf_all is 1 where the photon arrived above Ng and 0 below it, and the sum is
+ *   W / pi * sum(power * cos(N) / cos(Ng)) with W the closures' weights: the same up to float
+ *   order, with no closure evaluated per photon. Where N differs from the smoothed normal sd->N (a
+ *   bump, or only the rounding of a normalised normal: a quarter of the bottle room's pixels in
+ *   M3.T8F), each term also takes bsdf_eval()'s bump shadowing term (photon_fast_bump_term()).
+ *   A query whose cells hold more than gather_coop_min records is deferred to the end of the
+ *   kernel (photon_gather_deferred_finish()), where the warp is converged and gathers it together,
+ *   consecutive records in consecutive lanes (coalesced loads, and one heavy pixel no longer holds
+ *   31 lanes idle); the others are gathered at once by their own thread.
  * - Other receivers gather in place with photon_gather().
  *
  * Both ways a query's sum is formed the same way (photon_fast_lane_partial()): record r of the
@@ -74,6 +76,9 @@ struct PhotonGatherDeferred {
   float3 P;
   float3 Ng;
   float3 N;
+  /* The smoothed normal sd->N where the closures' N differs from it, and PhotonFastQuery::bump. */
+  float3 Ns;
+  int bump;
   float half_thickness;
   /* The query's radius terms (photon_gather_kernel(): the map's, or its own with Radius per
    * Pixel). */
@@ -113,7 +118,12 @@ ccl_device_forceinline ccl_private PhotonGatherDeferred *photon_gather_deferred_
 struct PhotonFastQuery {
   float3 P;
   float3 Ng;
+  /* The closures' normal; where it differs from the smoothed normal Ns (bump, or rounding),
+   * bsdf_eval() weights each photon by bump_shadowing_term(): bump 1, or 2 with Bump Map
+   * Correction (0: N is Ns). */
   float3 N;
+  float3 Ns;
+  int bump;
   float half_thickness;
   float radius_sq;
   int camera_above;
@@ -147,11 +157,12 @@ ccl_device_forceinline bool photon_grid_occupied(const ccl_global KernelPhotonMa
   return false;
 }
 
-/* Whether the receiver's BSDF closures are all Lambertian with the shading normal (see above),
- * and their weights. */
+/* Whether the receiver's BSDF closures are all Lambertian with one normal (see above), their
+ * weights and that normal. */
 ccl_device_forceinline bool photon_gather_lambertian(KernelGlobals kg,
                                                      const ccl_private ShaderData *sd,
-                                                     ccl_private Spectrum *r_weight)
+                                                     ccl_private Spectrum *r_weight,
+                                                     ccl_private float3 *r_N)
 {
   if (sd->type & PRIMITIVE_CURVE) {
     /* photon_closure_can_sample() tests curves against the closure's normal. */
@@ -159,14 +170,18 @@ ccl_device_forceinline bool photon_gather_lambertian(KernelGlobals kg,
   }
   Spectrum weight = zero_spectrum();
   float sample_weight = 0.0f;
+  bool first = true;
+  float3 N = sd->N;
   for (int i = 0; i < sd->num_closure; i++) {
     const ccl_private ShaderClosure *sc = &sd->closure[i];
     if (!CLOSURE_IS_BSDF(sc->type)) {
       continue;
     }
-    if (sc->type != CLOSURE_BSDF_DIFFUSE_ID || !isequal(sc->N, sd->N)) {
+    if (sc->type != CLOSURE_BSDF_DIFFUSE_ID || (!first && !isequal(sc->N, N))) {
       return false;
     }
+    N = sc->N;
+    first = false;
     weight += sc->weight;
     sample_weight += sc->sample_weight;
   }
@@ -177,7 +192,48 @@ ccl_device_forceinline bool photon_gather_lambertian(KernelGlobals kg,
     return false;
   }
   *r_weight = weight;
+  *r_N = N;
   return true;
+}
+
+/* bump_shadowing_term() (kernel/closure/bsdf.h) of a diffuse closure with normal N at a vertex
+ * with the smoothed normal Ns, for the direction wo as bsdf_eval() asks for it: the same
+ * operations, from the query's copies of the normals. */
+ccl_device_forceinline float photon_fast_bump_term(const float3 Ns,
+                                                   const float3 N,
+                                                   const bool use_correction,
+                                                   const float3 wo)
+{
+  const float cosNsI = dot(Ns, wo);
+  const float cosNsN = dot(Ns, N);
+  const float cosNI = dot(N, wo);
+  if (cosNsI * cosNsN * cosNI < 0.0f) {
+    return 0.0f;
+  }
+  if (!use_correction) {
+    return 1.0f;
+  }
+  const float cos_i = fabsf(cosNsI);
+  const float cos_d = fabsf(cosNsN);
+  if (cos_d >= 1.0f || cos_i >= 1.0f) {
+    return 1.0f;
+  }
+  if (cos_i < 1e-6f) {
+    return 0.0f;
+  }
+  const float tan2_d = 1.0f / sqr(cos_d) - 1.0f;
+  const float bump_alpha2 = saturatef(0.125f * tan2_d);
+  return bsdf_G<MicrofacetType::GGX>(bump_alpha2, cos_i);
+}
+
+/* The query's normals: the closures' N from photon_gather_lambertian(), the smoothed sd->N. */
+ccl_device_forceinline void photon_fast_query_normals(ccl_private PhotonFastQuery *q,
+                                                      const ccl_private ShaderData *sd,
+                                                      const float3 N)
+{
+  q->N = N;
+  q->Ns = sd->N;
+  q->bump = isequal(N, sd->N) ? 0 : ((sd->shader_flag & SD_USE_BUMP_MAP_CORRECTION) ? 2 : 1);
 }
 
 /* The record ranges of the gather's cells around q->P, in photon_gather()'s order, a slot seen
@@ -242,7 +298,15 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
   {
     return zero_float3();
   }
-  const float ratio = (fmaxf(dot(q->N, wo), 0.0f) * M_1_PI_F) / cos_NgO;
+  float cos_term = fmaxf(dot(q->N, wo), 0.0f) * M_1_PI_F;
+  if (q->bump != 0) {
+    const float bump_shadowing = photon_fast_bump_term(q->Ns, q->N, q->bump == 2, wo);
+    if (bump_shadowing == 0.0f) {
+      return zero_float3();
+    }
+    cos_term *= bump_shadowing;
+  }
+  const float ratio = cos_term / cos_NgO;
   const float3 power = photon_record_power(photon);
   return make_float3(
       __fmul_rn(power.x, ratio), __fmul_rn(power.y, ratio), __fmul_rn(power.z, ratio));
@@ -402,6 +466,16 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
   b->N = make_float3(__shfl_sync(full, q->N.x, src),
                      __shfl_sync(full, q->N.y, src),
                      __shfl_sync(full, q->N.z, src));
+  b->bump = __shfl_sync(full, q->bump, src);
+  if (b->bump != 0) {
+    /* Uniform over the warp: every lane takes the source's bump. */
+    b->Ns = make_float3(__shfl_sync(full, q->Ns.x, src),
+                        __shfl_sync(full, q->Ns.y, src),
+                        __shfl_sync(full, q->Ns.z, src));
+  }
+  else {
+    b->Ns = b->N;
+  }
   b->half_thickness = __shfl_sync(full, q->half_thickness, src);
   b->radius_sq = __shfl_sync(full, q->radius_sq, src);
   b->camera_above = __shfl_sync(full, q->camera_above, src);
@@ -490,15 +564,16 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return true;
   }
   Spectrum weight;
+  float3 lambert_N;
   if (use_passes || mode == PHOTON_GATHER_MODE_EARLY ||
-      !photon_gather_lambertian(kg, sd, &weight))
+      !photon_gather_lambertian(kg, sd, &weight, &lambert_N))
   {
     return false;
   }
   PhotonFastQuery q;
   q.P = sd->P;
   q.Ng = sd->Ng;
-  q.N = sd->N;
+  photon_fast_query_normals(&q, sd, lambert_N);
   /* As photon_gather(), with the gather's own radius under Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   q.half_thickness = kern.half_thickness + 1e-6f * reduce_max(fabs(sd->P));
@@ -526,6 +601,8 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     d->P = q.P;
     d->Ng = q.Ng;
     d->N = q.N;
+    d->Ns = q.Ns;
+    d->bump = q.bump;
     d->half_thickness = q.half_thickness;
     d->radius_sq = q.radius_sq;
     d->inv_kernel_area = kern.inv_kernel_area;
@@ -578,6 +655,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     q.P = d->P;
     q.Ng = d->Ng;
     q.N = d->N;
+    q.Ns = d->Ns;
+    q.bump = d->bump;
     q.half_thickness = d->half_thickness;
     q.radius_sq = d->radius_sq;
     q.camera_above = d->camera_above;
@@ -592,7 +671,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
   }
   else {
     /* Never a source of the broadcasts below; set so that every lane offers defined values. */
-    q.P = q.Ng = q.N = zero_float3();
+    q.P = q.Ng = q.N = q.Ns = zero_float3();
+    q.bump = 0;
     q.half_thickness = q.radius_sq = 0.0f;
     q.camera_above = 0;
     q.map = nullptr;
