@@ -281,9 +281,9 @@ ccl_device
 
 #ifdef __CAUSTICS_TRICKS__
       /* Light Bender (D63), M3.T8: while photons render, rough reflection lobes stay under the
-       * cut (photon_lobe_is_rough(); the metallic, specular and transmission lobes share these
-       * alphas, and the thin wall's reflection has the same product). Transmission is cut at any
-       * roughness. A no-op otherwise. */
+       * cut (photon_lobe_is_rough(); the metallic, specular and solid transmission lobes share
+       * these alphas; the thin wall's reflection has isotropic ones and its own flag below,
+       * thin_reflective_caustics). Transmission is cut at any roughness. A no-op otherwise. */
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
                                         photon_lobe_is_rough(kg, alpha_x, alpha_y));
@@ -329,6 +329,21 @@ ccl_device
       }
 
       const bool thin_wall = stack_load(stack, data.thin_wall);
+#ifdef __CAUSTICS_TRICKS__
+      /* Light Bender (D63), M3.GF (gate review A-n1): the thin wall's reflection gets isotropic
+       * alphas, sqr(roughness) (bsdf_thin_glass_setup()), and its class is frozen from those: the
+       * cut tests the same, not the clipped anisotropic alphas above, whose product is lower
+       * where sqr(roughness) exceeds the anisotropy's aspect. */
+      const bool wall_reflective_caustics = thin_wall ?
+                                                (kernel_data.integrator.caustics_reflective ||
+                                                 (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) ==
+                                                     0 ||
+                                                 photon_lobe_is_rough(
+                                                     kg, sqr(roughness), sqr(roughness))) :
+                                                reflective_caustics;
+#else
+      const bool wall_reflective_caustics = reflective_caustics;
+#endif
 
       /* Transmission component */
       const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
@@ -338,7 +353,7 @@ ccl_device
          * the rest. It stays, so light still goes straight through thin windows; only the
          * reflection is cut. */
         bool thin_transparent = false;
-        if (kernel_data.integrator.use_photon_caustics && thin_wall && !reflective_caustics &&
+        if (kernel_data.integrator.use_photon_caustics && thin_wall && !wall_reflective_caustics &&
             !refractive_caustics && !(ray_visibility & PATH_RAY_VISIBILITY_CAMERA))
         {
           const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
@@ -409,12 +424,12 @@ ccl_device
           }
           bsdf_transparent_setup(sd, fresnel.transmittance * transparent_weight, path_flag);
         }
-        else if (reflective_caustics || refractive_caustics) {
+        else if (wall_reflective_caustics || refractive_caustics) {
           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
           if (thin_wall) {
             bsdf_thin_glass_setup(kg,
                                   sd,
-                                  reflective_caustics,
+                                  wall_reflective_caustics,
                                   refractive_caustics,
                                   {specular_tint, clamped_base_color},
                                   transmission_weight * weight,
