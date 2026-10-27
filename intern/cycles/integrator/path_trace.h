@@ -424,6 +424,10 @@ class PathTrace {
   bool photon_cache_positions_valid_ = false;
   vector<unique_ptr<PhotonCPUCachedMap>> photon_cpu_cache_;
   int photon_cpu_cache_max_ = 0;
+  /* The host memory the CPU's map cache was planned with when it was sized, and what its kept maps
+   * take: a map is kept only while it fits in what is left (M3.GF, gate review B-m3). */
+  size_t photon_cpu_cache_planned_ = 0;
+  size_t photon_cpu_cache_used_ = 0;
   KernelPhotonMap photon_cpu_cache_map_;
   size_t photon_last_volume_ = 0;
   /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;

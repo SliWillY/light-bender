@@ -916,6 +916,8 @@ void PathTrace::photon_cache_begin(const uint64_t generation)
     }
     photon_cpu_cache_.clear();
     photon_cpu_cache_max_ = 0;
+    photon_cpu_cache_planned_ = 0;
+    photon_cpu_cache_used_ = 0;
     photon_cache_positions_.clear();
     photon_cache_positions_valid_ = false;
     photon_cache_generation_ = generation;
@@ -993,13 +995,28 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
       num--;
     }
     photon_cpu_cache_max_ = (num > 0) ? int(num) : -1;
+    photon_cpu_cache_planned_ = num * per_map;
+    photon_cpu_cache_used_ = 0;
     LOG_INFO << "Caustic photons: map cache for the first " << num << " passes (maps of "
-             << string_human_readable_size(map_bytes) << ")";
+             << string_human_readable_size(map_bytes) << ", "
+             << string_human_readable_size(photon_cpu_cache_planned_) << " planned)";
     if (num == 0) {
       return;
     }
   }
   if (int(photon_cpu_cache_.size()) >= photon_cpu_cache_max_) {
+    return;
+  }
+  if (photon_cpu_cache_used_ + map_bytes > photon_cpu_cache_planned_) {
+    /* Later passes can store several times more than the first, which the plan was sized from
+     * (Volume Caustics with Volume Bounces 3 or more, whose first pass's volume budget is lower):
+     * keep no more maps than the planned memory holds, as the GPU's cache_fits() (M3.GF, gate
+     * review B-m3). The passes not kept are traced again where a render needs them. */
+    LOG_INFO << "Caustic photons: pass " << emit.pass << "'s map ("
+             << string_human_readable_size(map_bytes) << ") doesn't fit in the map cache's "
+             << string_human_readable_size(photon_cpu_cache_planned_ - photon_cpu_cache_used_)
+             << " left: the cache keeps its " << photon_cpu_cache_.size() << " maps";
+    photon_cpu_cache_max_ = max(int(photon_cpu_cache_.size()), 1);
     return;
   }
   unique_ptr<PhotonCPUCachedMap> entry = make_unique<PhotonCPUCachedMap>();
@@ -1012,14 +1029,20 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
   entry->num_volume = map->num_volume_photons;
   photon_caustics_pass_.copy_map(entry->map);
   photon_cpu_cache_.push_back(std::move(entry));
+  photon_cpu_cache_used_ += map_bytes;
   LOG_DEBUG << "Caustic photons: pass " << emit.pass << " kept in the map cache ("
-            << photon_cpu_cache_.size() << " of " << photon_cpu_cache_max_ << " maps)";
+            << photon_cpu_cache_.size() << " of " << photon_cpu_cache_max_ << " maps, "
+            << string_human_readable_size(map_bytes) << "; "
+            << string_human_readable_size(photon_cpu_cache_used_) << " of "
+            << string_human_readable_size(photon_cpu_cache_planned_) << " planned)";
 }
 
 void PathTrace::photon_caustics_free_host_memory()
 {
   photon_cpu_cache_.clear();
   photon_cpu_cache_max_ = 0;
+  photon_cpu_cache_planned_ = 0;
+  photon_cpu_cache_used_ = 0;
   photon_cache_positions_ = vector<float3>();
   photon_cache_positions_valid_ = false;
   photon_cache_generation_ = ~uint64_t(0);
