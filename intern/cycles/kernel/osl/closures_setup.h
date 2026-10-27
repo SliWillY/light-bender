@@ -290,6 +290,7 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
                        LABEL_GLOSSY | LABEL_REFLECT,
@@ -323,6 +324,7 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
                        LABEL_GLOSSY | LABEL_REFLECT,
@@ -382,6 +384,7 @@ ccl_device void osl_closure_conductor_bsdf_setup(KernelGlobals kg,
                                                  const ccl_private ConductorBSDFClosure *closure,
                                                  float3 * /*layer_albedo*/)
 {
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {
@@ -444,6 +447,7 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     label |= LABEL_TRANSMIT;
   }
 
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
                        label,
@@ -599,6 +603,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
     }
   }
 
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
                        label,
@@ -673,6 +678,7 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   osl_zero_albedo(layer_albedo);
 
   const int label = (closure->refract) ? LABEL_TRANSMIT : LABEL_REFLECT;
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
                        LABEL_GLOSSY | label,
@@ -751,6 +757,7 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
     const ccl_private MicrofacetF82TintClosure *closure,
     float3 * /*layer_albedo*/)
 {
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {
@@ -841,6 +848,7 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
 {
   osl_zero_albedo(layer_albedo);
 
+  /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {

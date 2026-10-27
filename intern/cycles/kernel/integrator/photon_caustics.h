@@ -313,8 +313,11 @@ ccl_device_inline PhotonGatherKernel photon_gather_kernel(const ccl_global Kerne
   kern.inv_kernel_area = map->inv_kernel_area;
   kern.half_thickness = map->half_thickness;
   if (map->footprint_radius_scale > 0.0f) {
-    const float r = map->footprint_radius_scale * sd->dP;
+    float r = map->footprint_radius_scale * sd->dP;
     if (r > 0.0f && r < map->radius) {
+      /* At least 1e-4 of the pass's radius, so that a footprint whose square underflows can't
+       * make the kernel's area 0 and its inverse inf (M3.GF, gate review A-n5). */
+      r = fmaxf(r, 1e-4f * map->radius);
       kern.radius_sq = r * r;
       kern.inv_kernel_area = 1.0f / (M_PI_F * r * r);
       kern.half_thickness = PHOTON_GATHER_HALF_THICKNESS * r;

@@ -2620,9 +2620,11 @@ ccl_device_inline Spectrum photon_closure_delta_weight(const ccl_private ShaderD
     }
     if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
       /* The IOR stands for the whole Fresnel model; its data (f0, tint, colour, thin film) isn't
-       * compared. That is exact while only Fresnel-NONE closures can be kept in part (OSL's
-       * singular closures; SVM's cut drops every microfacet closure). Revisit with nested
-       * dielectrics (decision 7), if a cut ever keeps closures with Fresnel data. */
+       * compared. Only closures with the picked lobe's alphas are summed, a delta's or a sharp
+       * lobe's: SVM's cut drops every such closure (with the roughness threshold, M3.T8, it keeps
+       * rough ones only, which never match a picked delta or sharp lobe), so that is exact while
+       * only Fresnel-NONE closures can be kept in part (OSL's singular closures). Revisit with
+       * nested dielectrics (decision 7), if a cut ever keeps closures with Fresnel data. */
       const ccl_private MicrofacetBsdf *a = (const ccl_private MicrofacetBsdf *)sc;
       const ccl_private MicrofacetBsdf *b = (const ccl_private MicrofacetBsdf *)picked;
       if (a->alpha_x != b->alpha_x || a->alpha_y != b->alpha_y ||

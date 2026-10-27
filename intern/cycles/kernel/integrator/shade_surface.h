@@ -633,21 +633,22 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   path_state_next(kg, state, label, sd->runtime_flag);
 
 #ifdef __PHOTON_CAUSTICS__
-  /* Caustic photon pass (M3.T8): a bounce off a rough reflection lobe (photon_closure_is_rough(),
-   * the class frozen at shader evaluation) is a diffuse bounce for the photon pass: the cut
-   * applies at the next surface and the path gathers no more photons. Classified by the picked
-   * closure, whose sample gives the label (with path guiding's default RIS too; its Product MIS
-   * modes take the label of a closure chosen by the guided direction, so there the class can
-   * differ from the label's closure). */
+  /* Light Bender (D63), M3.T8 (SC2, SC3): a bounce off a rough reflection lobe
+   * (photon_closure_is_rough(), the class frozen at shader evaluation) is a diffuse bounce for
+   * the photon pass: the cut applies at the next surface and the path gathers no more photons.
+   * Classified by the picked closure, whose sample gives the label (with path guiding's default
+   * RIS too; its Product MIS modes take the label of a closure chosen by the guided direction, so
+   * there the class can differ from the label's closure). */
   if ((label & LABEL_GLOSSY) && (label & LABEL_REFLECT) &&
       !(label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) && photon_closure_is_rough(kg, sc))
   {
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT |
                                                  PATH_RAY_PHOTON_ROUGH_ANCESTOR;
   }
-  /* S1 (M3.T8-B): a diffuse bounce cuts by the same flag (CAUSTICS_CUT_VISIBILITY() reads it in
-   * place of the ray's Diffuse bit while photons render), so the cut no longer follows what the
-   * Light Path node reads. path_state_next() has just given the ray the Diffuse bit for this label. */
+  /* Light Bender (D63), S1 (M3.T8-B, SC3): a diffuse bounce cuts by the same flag
+   * (CAUSTICS_CUT_VISIBILITY() reads it in place of the ray's Diffuse bit while photons render),
+   * so the cut no longer follows what the Light Path node reads. path_state_next() has just given
+   * the ray the Diffuse bit for this label. */
   else if ((label & LABEL_DIFFUSE) && !(label & LABEL_TRANSPARENT) &&
            kernel_data.integrator.use_photon_caustics)
   {
