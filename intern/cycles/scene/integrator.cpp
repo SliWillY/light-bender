@@ -176,7 +176,7 @@ NODE_DEFINE(Integrator)
               PHOTON_CAUSTICS_RADIUS_AUTO);
   SOCKET_FLOAT(photon_caustics_detail, "Photon Caustics Detail", 2.0f);
   SOCKET_BOOLEAN(photon_caustics_radius_per_pixel, "Photon Caustics Radius per Pixel", false);
-  SOCKET_FLOAT(photon_caustics_radius, "Photon Caustics Radius", 0.02f);
+  SOCKET_FLOAT(photon_caustics_radius, "Photon Caustics Radius", 0.01f);
   static NodeEnum photon_caustics_casters_enum;
   photon_caustics_casters_enum.insert("all", PHOTON_CAUSTICS_CASTERS_ALL);
   photon_caustics_casters_enum.insert("selected", PHOTON_CAUSTICS_CASTERS_SELECTED);

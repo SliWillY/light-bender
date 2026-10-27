@@ -96,8 +96,10 @@ struct PhotonCausticsParams {
    * its own pixel footprint, capped at the pass's radius (KernelPhotonMap::footprint_radius_scale).
    */
   bool radius_per_pixel = false;
-  /* Gather radius of the first pass (Radius Mode Fixed). */
-  float radius = 0.02f;
+  /* Gather radius of the first pass (Radius Mode Fixed), in scene units. The add-on's default
+   * (properties.py, 0.01 m) as the socket's (Integrator::photon_caustics_radius): files without a
+   * stored value are versioned to the earlier 0.02 by the add-on (version_update.py). */
+  float radius = 0.01f;
   /* Radius schedule r_k^2 = r_1^2 * (C_k / N)^(alpha - 1), C_k the photon paths traced in passes
    * 1 to k (PathTrace::photon_caustics_pass_radius()): r_1^2 * k^(alpha - 1) when every pass traces
    * Photons (probabilistic progressive photon mapping, Knaus and Zwicker 2011), which makes the
