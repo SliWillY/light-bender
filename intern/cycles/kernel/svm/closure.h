@@ -366,7 +366,13 @@ ccl_device
            * closure still lets the path through to a light (bsdf_transparent_setup()). */
           const bool coat_has_albedo = (sd->num_closure_left > 0) ||
                                        (sd->shader_flag & SD_HAS_EMISSION);
-          if (coat_weight > CLOSURE_WEIGHT_CUTOFF && coat_has_albedo) {
+          const float coat_roughness = saturatef(stack_load(stack, data.coat_roughness));
+          /* Light Bender (D63), M3.GF (gate review A-m1): a rough coat stays under the cut
+           * (bsdf_coat_setup(), the same test), and principled_bsdf_emission() has attenuated
+           * `weight` by its albedo already: only a coat the cut removed needs it back. */
+          const bool coat_cut = !photon_lobe_is_rough(
+              kg, sqr(coat_roughness), sqr(coat_roughness));
+          if (coat_weight > CLOSURE_WEIGHT_CUTOFF && coat_has_albedo && coat_cut) {
             /* The cut also removed the coat, and with it the attenuation of the layers below by
              * the coat's albedo (bsdf_coat_setup() returns albedo 0 then). Give the pane that
              * attenuation back: the coat's albedo is estimated as bsdf_coat_setup() does it,
@@ -388,8 +394,7 @@ ccl_device
             coat_bsdf.N = coat_N;
             coat_bsdf.T = zero_float3();
             coat_bsdf.ior = coat_ior;
-            coat_bsdf.alpha_x = coat_bsdf.alpha_y = sqr(
-                saturatef(stack_load(stack, data.coat_roughness)));
+            coat_bsdf.alpha_x = coat_bsdf.alpha_y = sqr(coat_roughness);
             bsdf_microfacet_ggx_setup(&coat_bsdf);
             bsdf_microfacet_setup_fresnel_dielectric(kg, &coat_bsdf, sd->wi);
             const Spectrum coat_albedo = bsdf_microfacet_estimate_albedo(
