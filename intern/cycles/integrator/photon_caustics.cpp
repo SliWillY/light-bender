@@ -39,6 +39,18 @@ static bool photon_caustics_object_traced(const Object *object)
                                       PATH_RAY_VISIBILITY_TRANSMIT));
 }
 
+/* Objects whose lobes the caustics cut can drop on a camera path (the photon-pass skip): those
+ * photons can hit, and with Volume Caustics (`volume`) also those visible to Volume Scatter rays,
+ * which a camera path reaches after a scatter in a volume, where the cut applies (M3.GF, gate
+ * review A-n6). Photon rays don't test Volume Scatter visibility (PHOTON_TRACE_VISIBILITY), so an
+ * object visible only to those rays stays out of the casters, bounds and emitters. */
+static bool photon_caustics_object_cut(const Object *object, const bool volume)
+{
+  return photon_caustics_object_traced(object) ||
+         (volume && object->is_traceable() &&
+          (object->get_visibility() & PATH_RAY_VISIBILITY_VOLUME_SCATTER));
+}
+
 /* An object's world bounds, motion included. With motion blur, Object::compute_bounds() samples
  * the motion at t = 0, 1/128 .. 127/128 and misses its end: the bounds at t = 1 are added here. */
 static BoundBox photon_caustics_object_bounds(const Scene *scene, const Object *object)
@@ -192,7 +204,9 @@ static bool photon_caustics_skip_enabled()
 }
 
 /* The photon-pass skip (M3.T8-B): with nothing ticked, whether no material of an object photons
- * can hit has a lobe that the caustics cut can drop under the roughness threshold
+ * can hit (with Volume Caustics also of one visible to Volume Scatter rays,
+ * photon_caustics_object_cut()) has a lobe that the caustics cut can drop under the roughness
+ * threshold
  * (Shader::photon_sharp_roughness: also Principled's dielectric specular and coat, and linked
  * roughness or weights, a wider set than automatic aiming's). Then no photon path can take a cut
  * bounce, so no photon could be stored, and camera paths cut nothing: no photon pass is traced, and
@@ -206,7 +220,7 @@ static void photon_caustics_skip(const Scene *scene,
     return;
   }
   for (const Object *object : scene->objects) {
-    if (!photon_caustics_object_traced(object)) {
+    if (!photon_caustics_object_cut(object, params.use_volume)) {
       continue;
     }
     for (const Node *node : object->get_geometry()->get_used_shaders()) {

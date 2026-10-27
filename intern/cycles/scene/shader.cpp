@@ -605,8 +605,17 @@ static bool shader_node_photon_weight(ShaderNode *node, const char *name)
  * can drop, over the closures reaching the graph's Surface output (Shader::photon_cast_roughness,
  * photon_sharp_roughness). Call after finalize(). By node type, since a node's closure type is set
  * only when it compiles. Transmission (Glass, Refraction, Principled Transmission) is sharp at any
- * roughness under the threshold (variant B), and so are Toon's glossy and OSL scripts: 0. */
+ * roughness under the threshold (variant B), and so are Toon's glossy and OSL scripts: 0.
+ *
+ * Hair (M3.GF, gate review A-M1): with Open Shading Language (`osl`) the cut drops every hair
+ * closure, since osl_closure_skip() takes a closure labelled LABEL_GLOSSY alone (neither REFLECT
+ * nor TRANSMIT) to its "Glass Caustics" branch: the Hair BSDF and Principled Hair BSDF nodes are
+ * sharp (0) for the skip there. Of OSL's closures only glossy toon (counted above) and the four
+ * hair closures call it so. SVM's hair closures have no cut site, so with SVM hair stays out.
+ * Automatic aiming leaves hair out on both: aiming only moves photons toward the casters (Casters
+ * All keeps a uniform share for every other surface), so hair is still lit by photons, exactly. */
 static void shader_graph_photon_roughness(ShaderGraph *graph,
+                                          const bool osl,
                                           float &r_cast_roughness,
                                           float &r_sharp_roughness)
 {
@@ -633,6 +642,11 @@ static void shader_graph_photon_roughness(ShaderGraph *graph,
       r_cast_roughness = 0.0f;
       r_sharp_roughness = 0.0f;
       return;
+    }
+    if (osl && (type == HairBsdfNode::get_node_type() ||
+                type == PrincipledHairBsdfNode::get_node_type()))
+    {
+      r_sharp_roughness = 0.0f;
     }
     if (type == GlossyBsdfNode::get_node_type() || type == MetallicBsdfNode::get_node_type()) {
       const float r = shader_node_photon_lobe_roughness(
@@ -735,8 +749,10 @@ void ShaderManager::device_update_pre(Device * /*device*/,
         }
       }
       shader->has_volume_scatter = shader_graph_volume_can_scatter(shader->graph.get());
-      shader_graph_photon_roughness(
-          shader->graph.get(), shader->photon_cast_roughness, shader->photon_sharp_roughness);
+      shader_graph_photon_roughness(shader->graph.get(),
+                                    use_osl(),
+                                    shader->photon_cast_roughness,
+                                    shader->photon_sharp_roughness);
     }
 
     if (shader->reference_count()) {
