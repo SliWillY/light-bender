@@ -43,13 +43,16 @@ static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
  * (a debug setting for tests, at most PHOTON_GPU_MAX_MAPS_LIMIT). */
 #define PHOTON_GPU_MAX_MAPS 16
 #define PHOTON_GPU_MAX_MAPS_LIMIT 64
-/* The map memory takes at most this share of the photon memory's budget (1 / share), and at least
- * one pass's map; CYCLES_PHOTON_GPU_MAP_SHARE sets the share (a debug setting). A render call's
- * samples are its maps, and every call drains the integrator's wavefront: with automatic aiming a
- * pass at 10M paths stores 2-3M photons, and an eighth of the budget held 2 maps, 8 calls for 16
- * samples, at about 1.3 ms per sample more camera time than 2 calls (M3.T8F). Half the budget
- * holds 8 such maps; at 1M paths the maps are small and their number is capped
- * (PHOTON_GPU_MAX_MAPS). */
+/* The map memory takes at most a share (1 / share) of the photon memory's budget, and at least
+ * one pass's map: PHOTON_GPU_MAP_RESERVE_SHARE in the reservation, before the integrator states
+ * are sized from the memory left (so they stay as many as before), and PHOTON_GPU_MAP_BUDGET_SHARE
+ * when it grows for passes that store more than the reservation's estimate (the debug setting
+ * CYCLES_PHOTON_GPU_MAP_SHARE sets this one). A render call's samples are its maps, and every
+ * call drains the integrator's wavefront: with automatic aiming a pass at 10M paths stores 2-3M
+ * photons, and an eighth of the budget held 2 maps, 8 calls for 16 samples, about 1.3 ms per
+ * sample more camera time than 2 calls (M3.T8F). Half the budget holds 8 such maps; at 1M paths
+ * the maps are small and their number is capped (PHOTON_GPU_MAX_MAPS). */
+#define PHOTON_GPU_MAP_RESERVE_SHARE 8
 #define PHOTON_GPU_MAP_BUDGET_SHARE 2
 /* The viewport's map cache takes at most this share of the budget for its maps. */
 #define PHOTON_GPU_CACHE_BUDGET_SHARE 8
@@ -507,12 +510,13 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     budget = std::min(budget,
                       (memory_budget_ > launch_memory_) ? memory_budget_ - launch_memory_ : 0);
   }
-  /* The map memory's share of it (PHOTON_GPU_MAP_BUDGET_SHARE). */
+  /* The map memory's share of it: the reservation's here, the larger one for its growth after
+   * (PHOTON_GPU_MAP_BUDGET_SHARE). */
   static const size_t map_share = []() {
     const char *value = getenv("CYCLES_PHOTON_GPU_MAP_SHARE");
     return value ? size_t(std::clamp(atoi(value), 1, 64)) : size_t(PHOTON_GPU_MAP_BUDGET_SHARE);
   }();
-  map_budget_ = budget / map_share;
+  map_budget_ = budget / PHOTON_GPU_MAP_RESERVE_SHARE;
   cache_budget_ = budget / PHOTON_GPU_CACHE_BUDGET_SHARE;
   /* A first estimate of the stored photons, of a batch and of a pass: one per 16 paths (a glass
    * sphere over a floor stores one per 20), and for a batch at least those of the smallest batch
@@ -536,6 +540,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     int chunk = 0;
     alloc_volume_accel_scratch(capacity, chunk);
   }
+  map_budget_ = budget / map_share;
   LOG_INFO << "Caustic photons (GPU): memory for " << capacity << " photons per pass, "
            << map_photons_.data_size / capacity << " maps of that size and " << batch_capacity_
            << " photons per batch reserved"
