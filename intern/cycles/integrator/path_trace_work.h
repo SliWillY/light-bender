@@ -204,6 +204,12 @@ class PathTraceWork {
   virtual void photon_release() {}
   /* Free the memory of the volume photons' maps (Volume Caustics), between renders. */
   virtual void photon_free_volume_memory() {}
+  /* Between renders: the photon memory back to its reservation (PhotonCausticsGPU::
+   * free_growth()). */
+  virtual void photon_free_growth() {}
+  /* The device memory a denoiser on the work's device takes when it runs, which the photon memory
+   * leaves free (PhotonCausticsGPU::set_denoiser_room()). */
+  virtual void photon_set_denoiser_room(const size_t /*bytes*/) {}
   /* Trace pass `emit` of `num_paths` photon paths, to be built with the gather parameters of
    * `map`. `emitters_changed`: the emitter arrays `emit` points to changed since the last pass.
    * With `cache`, its map goes to the device's map cache if that has room. Returns false on a

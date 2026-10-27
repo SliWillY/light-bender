@@ -27,7 +27,19 @@ class OptiXDenoiser : public DenoiserGPU {
 
   static bool is_device_supported(const DeviceInfo &device);
 
+  /* Caustic photon pass: DenoiserGPU's, and the state and scratch memory that
+   * optixDenoiserComputeMemoryResources() gives for the tile denoise_configure_if_needed() would
+   * set up, from a temporary denoiser handle of the parameters' model and guides (the size is kept
+   * for the next calls with the same tile and passes). */
+  size_t photon_device_memory(const BufferParams &params, bool on_host) override;
+
  private:
+  /* The last photon_device_memory() estimate of the OptiX state and scratch, and what for. */
+  size_t photon_optix_bytes_ = 0;
+  int2 photon_tile_ = make_int2(0, 0);
+  int photon_passes_ = -1;
+  bool photon_upscale_ = false;
+
   /* Set fake albedo pixels in the albedo guiding pass storage.
    * After this point only passes which do not need albedo for denoising can be processed. */
   bool denoise_filter_guiding_set_fake_albedo(const DenoiseContext &context);

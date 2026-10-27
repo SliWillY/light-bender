@@ -105,10 +105,12 @@ void PathTrace::alloc_work_memory()
     /* Photons turned off: their host memory too (the CPU's maps and the map cache). */
     photon_caustics_free_host_memory();
   }
+  const size_t denoiser_room = reserve_photons ? photon_caustics_denoiser_room() : 0;
   for (auto &&path_trace_work : path_trace_works_) {
     /* Re-reserved when the photon pass needs more, freed without it, with the states sized again
      * either way (PathTraceWork::photon_reserve()). */
     if (reserve_photons) {
+      path_trace_work->photon_set_denoiser_room(denoiser_room);
       path_trace_work->photon_reserve(photon_caustics_params_.num_photons);
     }
     else {
@@ -179,8 +181,9 @@ void PathTrace::device_free()
     path_trace_work->get_render_buffers()->reset(empty_params);
   }
   render_state_.need_reset_params = true;
-  /* The caustic photon pass's volume maps (M3 design 5.4): after a final render. */
-  photon_caustics_free_volume_memory();
+  /* The caustic photon pass's volume maps (M3 design 5.4) and its other memory beyond the
+   * reservation (M3.GF): after a final render. */
+  photon_caustics_layer_finish();
 }
 
 void PathTrace::photon_caustics_free_volume_memory()
@@ -188,6 +191,28 @@ void PathTrace::photon_caustics_free_volume_memory()
   for (auto &&path_trace_work : path_trace_works_) {
     path_trace_work->photon_free_volume_memory();
   }
+}
+
+void PathTrace::photon_caustics_layer_finish()
+{
+  for (auto &&path_trace_work : path_trace_works_) {
+    path_trace_work->photon_free_growth();
+  }
+  photon_caustics_free_volume_memory();
+}
+
+size_t PathTrace::photon_caustics_denoiser_room()
+{
+  if (!denoiser_) {
+    return 0;
+  }
+  const Device *denoiser_device = denoiser_->get_denoiser_device();
+  if (denoiser_device == nullptr || denoiser_device->info.type == DEVICE_CPU) {
+    return 0;
+  }
+  /* A tiled render denoises its full frame once every tile is done, read back from disk to the
+   * host (process_full_buffer_from_disk()). */
+  return denoiser_->photon_device_memory(full_params_, tile_manager_.has_multiple_tiles());
 }
 
 void PathTrace::set_progress(Progress *progress)
@@ -1064,6 +1089,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   thread_capture_fp_settings();
 
   PathTraceWork *path_trace_work = path_trace_works_[0].get();
+  /* The denoiser may have changed since the photon memory was reserved (M3.GF). */
+  path_trace_work->photon_set_denoiser_room(photon_caustics_denoiser_room());
   photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_);
   /* The first radius, for a render from its first pass (also after a reset): with Radius Mode
    * Auto from pass 1's photons, below. A render without pass 1 takes the auto radius's fallbacks.

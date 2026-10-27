@@ -60,6 +60,8 @@ class PathTraceWorkGPU : public PathTraceWork {
   void photon_reserve(int num_paths) override;
   void photon_release() override;
   void photon_free_volume_memory() override;
+  void photon_free_growth() override;
+  void photon_set_denoiser_room(size_t bytes) override;
   size_t photon_device_memory() override;
   bool photon_pass_device(const KernelPhotonEmit &emit,
                           bool emitters_changed,
@@ -190,6 +192,8 @@ class PathTraceWorkGPU : public PathTraceWork {
   /* A photon trace launch took its stack's memory anew (PhotonCausticsGPU::launch_room_needed()):
    * sticky for the session, also across reservations. */
   bool photon_launch_room_needed_ = false;
+  /* The denoiser's room (photon_set_denoiser_room()), also for a reservation made later. */
+  size_t photon_denoiser_room_ = 0;
 
   /* Temporary buffer to get an array of queued path for a particular kernel. */
   device_vector<int> queued_paths_;

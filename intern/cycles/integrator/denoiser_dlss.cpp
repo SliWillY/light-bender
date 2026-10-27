@@ -144,6 +144,15 @@ DLSSDenoiser::~DLSSDenoiser()
   delete ngx_device_;
 }
 
+size_t DLSSDenoiser::photon_device_memory(const BufferParams &params, const bool on_host)
+{
+  const size_t num_pixels = size_t(max(params.width, 0)) * size_t(max(params.height, 0));
+  const size_t copy = on_host ? num_pixels * size_t(max(params.pass_stride, 0)) * sizeof(float) :
+                                0;
+  /* tex_color_ ... tex_specular_motion_: 4 + 1 + 4 + 4 + 4 + 2 + 2 channels; tex_output_: 4. */
+  return copy + num_pixels * (21 + 4) * sizeof(float);
+}
+
 bool DLSSDenoiser::is_device_supported(const DeviceInfo &device)
 {
   if (device.type != DEVICE_CUDA && device.type != DEVICE_OPTIX) {

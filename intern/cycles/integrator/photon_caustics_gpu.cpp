@@ -212,6 +212,14 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
   if (memory_budget_ != 0 && memory_size() + bytes > memory_budget_) {
     return false;
   }
+  /* All photon memory together within the photon budget, the kernels' stack aside: the surface
+   * and volume maps, the pass and batch arrays, the map cache (M3.GF, gate review B-m2, D71). */
+  if (budget_ != 0 && memory_size() - launch_memory_ + bytes > budget_) {
+    LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes)
+              << " more photon memory doesn't fit in the photon budget of "
+              << string_human_readable_size(budget_);
+    return false;
+  }
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
@@ -223,13 +231,16 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
    * that keeps it (an RTX 4070 Ti with CUDA 13.4 on Windows: free memory is the same before and
    * after every photon trace launch, measured in M4core GF), this is conservative. */
   const size_t room = (launch_room_released_ && launch_room_needed_) ? launch_room_bytes_ : 0;
-  const size_t reserve = total / 10 + room;
+  /* And the memory of a denoiser that runs on this device when it runs (set_denoiser_room()): it
+   * allocates it only then, after the passes grew (M3.GF, gate review B-m2). */
+  const size_t reserve = total / 10 + room + denoiser_room_;
   const bool has_memory = free > reserve && free - reserve >= bytes;
   LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes) << " more photon "
             << "memory " << (has_memory ? "fits" : "doesn't fit") << " (free "
             << string_human_readable_size(free) << ", kept free "
             << string_human_readable_size(reserve) << ", of it "
-            << string_human_readable_size(room) << " for the OptiX launches)";
+            << string_human_readable_size(room) << " for the OptiX launches and "
+            << string_human_readable_size(denoiser_room_) << " for the denoiser)";
   return has_memory;
 }
 
@@ -516,6 +527,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     const char *value = getenv("CYCLES_PHOTON_GPU_MAP_SHARE");
     return value ? size_t(std::clamp(atoi(value), 1, 64)) : size_t(PHOTON_GPU_MAP_BUDGET_SHARE);
   }();
+  budget_ = max(budget, size_t(1));
   map_budget_ = budget / PHOTON_GPU_MAP_RESERVE_SHARE;
   cache_budget_ = budget / PHOTON_GPU_CACHE_BUDGET_SHARE;
   /* A first estimate of the stored photons, of a batch and of a pass: one per 16 paths (a glass
@@ -541,13 +553,20 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     alloc_volume_accel_scratch(capacity, chunk);
   }
   map_budget_ = budget / map_share;
+  reserved_capacity_ = capacity_;
+  reserved_batch_capacity_ = batch_capacity_;
+  reserved_map_photons_ = map_photons_.data_size;
+  reserved_map_cells_ = map_cells_.data_size;
+  reserved_histogram_ = histogram_.data_size;
   LOG_INFO << "Caustic photons (GPU): memory for " << capacity << " photons per pass, "
            << map_photons_.data_size / capacity << " maps of that size and " << batch_capacity_
            << " photons per batch reserved"
            << (volume ? string_printf(", volume photons for %zu maps of that size",
                                       map_volume_photons_.data_size / capacity) :
                         string())
-           << ", " << string_human_readable_size(memory_size()) << " with the kernels' stack";
+           << ", " << string_human_readable_size(memory_size()) << " with the kernels' stack"
+           << " (photon budget " << string_human_readable_size(budget_) << ", "
+           << string_human_readable_size(denoiser_room_) << " kept free for the denoiser)";
 }
 
 size_t PhotonCausticsGPU::memory_size()
@@ -1505,6 +1524,63 @@ void PhotonCausticsGPU::free_volume_memory()
   if (freed > 0) {
     LOG_INFO << "Caustic photons (GPU): volume photon memory freed ("
              << string_human_readable_size(freed) << ")";
+  }
+}
+
+void PhotonCausticsGPU::free_growth()
+{
+  if (capacity_ == 0) {
+    return;
+  }
+  const size_t before = memory_size();
+  /* The render call's maps, and a pass traced but not built yet (its photons are in the pass
+   * arrays). */
+  clear_map();
+  has_pending_ = false;
+  pending_photons_ = 0;
+  pending_volume_ = 0;
+  pending_counted_ = false;
+  /* The map cache holds the maps of one scene state; what follows is another (a view layer) or
+   * nothing (device_free()). */
+  cache_clear();
+  cache_photons_.free();
+  cache_cells_.free();
+  cache_volume_photons_.free();
+  cache_accel_.free();
+  free_volume_memory();
+  /* Scratch allocated where a pass needs it. */
+  path_counts_.free();
+  path_offsets_.free();
+  caustic_pixels_.free();
+  scan_block_sums_.clear();
+  const auto shrink = [](auto &mem, const size_t size) {
+    if (mem.data_size > size) {
+      mem.alloc_to_device(size, true);
+    }
+  };
+  shrink(pass_photons_, reserved_capacity_);
+  shrink(keys_, reserved_capacity_);
+  shrink(keys_b_, reserved_capacity_);
+  shrink(values_, reserved_capacity_);
+  shrink(values_b_, reserved_capacity_);
+  capacity_ = reserved_capacity_;
+  shrink(batch_photons_, reserved_batch_capacity_);
+  shrink(batch_keys_b_, reserved_batch_capacity_);
+  shrink(batch_order_, reserved_batch_capacity_);
+  shrink(batch_order_b_, reserved_batch_capacity_);
+  if (batch_keys_.data_size > reserved_batch_capacity_) {
+    batch_keys_.alloc(reserved_batch_capacity_);
+    queue_->zero_to_device(batch_keys_);
+  }
+  batch_capacity_ = reserved_batch_capacity_;
+  batch_paths_limit_ = 0;
+  shrink(histogram_, reserved_histogram_);
+  shrink(map_photons_, reserved_map_photons_);
+  shrink(map_cells_, reserved_map_cells_);
+  const size_t after = memory_size();
+  if (after < before) {
+    LOG_INFO << "Caustic photons (GPU): photon memory back to its reservation, "
+             << string_human_readable_size(before) << " -> " << string_human_readable_size(after);
   }
 }
 

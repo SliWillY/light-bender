@@ -457,6 +457,10 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
     }
   }
 
+  /* The caustic photon pass's GPU memory back to its reservation, so that the next view layer's
+   * scene update finds what the passes grew into free (a no-op without photons). */
+  session->photon_caustics_layer_finish();
+
   /* add metadata */
   stamp_view_layer_metadata(scene, b_rlay_name);
 

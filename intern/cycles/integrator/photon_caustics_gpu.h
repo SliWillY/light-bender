@@ -160,6 +160,22 @@ class PhotonCausticsGPU {
       reserved_volume_ = false;
     }
   }
+
+  /* The device memory that a denoiser on this device takes when it runs (Denoiser::
+   * photon_device_memory()), which device_has_memory() keeps free beside a tenth of the device
+   * and the launch room (M3.GF, gate review B-m2). */
+  void set_denoiser_room(const size_t bytes)
+  {
+    denoiser_room_ = bytes;
+  }
+
+  /* Between renders (the end of a view layer, PathTrace::device_free()): the photon memory back to
+   * what reserve() claimed, so that what comes next (the next view layer's scene, a denoise of the
+   * full frame) finds the memory the photon passes grew into free: the pass and batch arrays and
+   * the map memory shrink to their reserved sizes, the map cache's memory and the volume memory
+   * (free_volume_memory()) are freed, the render call's maps and a pass not yet built dropped. The
+   * next passes grow them again where the memory allows (M3.GF, gate review B-m2). */
+  void free_growth();
   /* Whether a photon trace launch took its stack's memory anew (launch_room_seen()). */
   bool launch_room_needed() const
   {
@@ -341,9 +357,20 @@ class PhotonCausticsGPU {
   /* A launch was seen to take the room anew (sticky for the session, PathTraceWorkGPU): only
    * then does the photon memory leave it free; until then a tenth of the device stays free. */
   bool launch_room_needed_ = false;
-  /* The map memory's share of the budget (reserve()), and the map cache's. */
+  /* The photon budget (reserve(): a quarter of the free memory then, without the kernels'
+   * stack), which all photon memory together stays within, beside the kernels' stack (M3.GF, gate
+   * review B-m2, D71); the map memory's share of it, and the map cache's. */
+  size_t budget_ = 0;
   size_t map_budget_ = 0;
   size_t cache_budget_ = 0;
+  /* The room device_has_memory() keeps free for a denoiser (set_denoiser_room()). */
+  size_t denoiser_room_ = 0;
+  /* What reserve() gave the pass and batch arrays and the map memory (free_growth()). */
+  size_t reserved_capacity_ = 0;
+  size_t reserved_batch_capacity_ = 0;
+  size_t reserved_map_photons_ = 0;
+  size_t reserved_map_cells_ = 0;
+  size_t reserved_histogram_ = 0;
   /* What reserve() reserved for. */
   int reserved_paths_ = 0;
   bool reserved_raytrace_ = false;

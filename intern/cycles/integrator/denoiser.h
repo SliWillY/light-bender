@@ -112,6 +112,17 @@ class Denoiser {
    *   and access to this device happen. */
   Device *get_denoiser_device() const;
 
+  /* Caustic photon pass (M3.GF, gate review B-m2): the GPU memory this denoiser allocates to
+   * denoise a buffer of these parameters, as it sizes it at its first denoise, so that the photon
+   * memory leaves it free (PathTrace::photon_caustics_denoiser_room()). With `on_host` the buffer
+   * lives in host memory, as a tiled final render's full frame read back from disk, and is copied
+   * to the denoiser's device first. 0 for a denoiser that doesn't run on a GPU. Only the photon
+   * pass calls it. */
+  virtual size_t photon_device_memory(const BufferParams & /*params*/, bool /*on_host*/)
+  {
+    return 0;
+  }
+
   std::function<bool(void)> is_cancelled_cb;
 
   bool is_cancelled() const

@@ -199,6 +199,11 @@ class PathTrace {
    * render (device_free()), and at the end of each frame with Persistent Data
    * (Session::photon_caustics_frame_finish()). */
   void photon_caustics_free_volume_memory();
+  /* At the end of a view layer's render (Session::photon_caustics_layer_finish()) and in
+   * device_free(): the photon memory on the GPU back to its reservation, the volume maps freed, so
+   * that the next view layer's scene and a denoise of the full frame find the memory the passes
+   * grew into (M3.GF, gate review B-m2). */
+  void photon_caustics_layer_finish();
 
  protected:
   /* Actual implementation of the rendering pipeline.
@@ -292,6 +297,11 @@ class PathTrace {
                               float intensity_scale);
   /* Free the host memory of the CPU's photon maps (photons turned off). */
   void photon_caustics_free_host_memory();
+  /* The GPU memory the denoiser takes when it denoises the frame (Denoiser::
+   * photon_device_memory(): the full frame, read back from disk when it is rendered in tiles), 0
+   * without a denoiser on a GPU; handed to the works before they reserve and grow photon memory
+   * (M3.GF, gate review B-m2). */
+  size_t photon_caustics_denoiser_room();
 
   /* The photon budget under Noise Threshold (M3 design §2). With Noise Threshold the passes of an
    * adaptive interval (0 up to the first filter sample, then one per adaptive step) trace

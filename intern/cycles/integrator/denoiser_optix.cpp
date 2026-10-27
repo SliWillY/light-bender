@@ -37,6 +37,48 @@ bool OptiXDenoiser::is_device_supported(const DeviceInfo &device)
   return false;
 }
 
+size_t OptiXDenoiser::photon_device_memory(const BufferParams &params, const bool on_host)
+{
+  const size_t base = DenoiserGPU::photon_device_memory(params, on_host);
+  /* The tile and the model as denoise_configure_if_needed() and denoise_create_if_needed() pick
+   * them (the temporal model needs the motion pass, which needs Temporally Stable). */
+  const int2 tile = make_int2(min(params.width, 4096), min(params.height, 4096));
+  const bool upscale = params_.upscale_factor == 2.0f;
+  if (tile.x <= 0 || tile.y <= 0) {
+    return base;
+  }
+  if (tile.x != photon_tile_.x || tile.y != photon_tile_.y || int(params_.passes) != photon_passes_ ||
+      upscale != photon_upscale_)
+  {
+    OptiXDevice *const optix_device = static_cast<OptiXDevice *>(denoiser_device_);
+    const CUDAContextScope scope(optix_device);
+    OptixDenoiserOptions options = {};
+    options.guideAlbedo = (params_.passes & DENOISER_PASS_ALBEDO) != 0;
+    options.guideNormal = (params_.passes & DENOISER_PASS_NORMAL) != 0;
+    options.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
+    const bool temporal = params_.temporally_stable &&
+                          params.get_pass_offset(PASS_MOTION) != PASS_UNUSED;
+    const OptixDenoiserModelKind model = temporal ? (upscale ?
+                                                         OPTIX_DENOISER_MODEL_KIND_TEMPORAL_UPSCALE2X :
+                                                         OPTIX_DENOISER_MODEL_KIND_TEMPORAL) :
+                                                    (upscale ? OPTIX_DENOISER_MODEL_KIND_UPSCALE2X :
+                                                               OPTIX_DENOISER_MODEL_KIND_AOV);
+    OptixDenoiser handle = nullptr;
+    OptixDenoiserSizes sizes = {};
+    photon_optix_bytes_ = 0;
+    if (optixDenoiserCreate(optix_device->context, model, &options, &handle) == OPTIX_SUCCESS) {
+      if (optixDenoiserComputeMemoryResources(handle, tile.x, tile.y, &sizes) == OPTIX_SUCCESS) {
+        photon_optix_bytes_ = sizes.stateSizeInBytes + sizes.withOverlapScratchSizeInBytes;
+      }
+      optixDenoiserDestroy(handle);
+    }
+    photon_tile_ = tile;
+    photon_passes_ = int(params_.passes);
+    photon_upscale_ = upscale;
+  }
+  return base + photon_optix_bytes_;
+}
+
 bool OptiXDenoiser::denoise_buffer(const BufferParams &buffer_params,
                                    const BufferParams &denoised_buffer_params,
                                    RenderBuffers *render_buffers,

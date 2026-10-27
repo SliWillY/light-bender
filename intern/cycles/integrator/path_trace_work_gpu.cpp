@@ -1446,7 +1446,23 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
   }
   photon_caustics_ = make_unique<PhotonCausticsGPU>(
       device_, queue_.get(), photon_launch_room_needed_);
+  photon_caustics_->set_denoiser_room(photon_denoiser_room_);
   photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
+}
+
+void PathTraceWorkGPU::photon_set_denoiser_room(const size_t bytes)
+{
+  photon_denoiser_room_ = bytes;
+  if (photon_caustics_) {
+    photon_caustics_->set_denoiser_room(bytes);
+  }
+}
+
+void PathTraceWorkGPU::photon_free_growth()
+{
+  if (photon_caustics_) {
+    photon_caustics_->free_growth();
+  }
 }
 
 size_t PathTraceWorkGPU::photon_device_memory()

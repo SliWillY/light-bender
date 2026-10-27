@@ -25,6 +25,11 @@ class DenoiserGPU : public Denoiser {
                       bool allow_inplace_modification,
                       float2 pixel_jitter) override;
 
+  /* Caustic photon pass: the memory every GPU denoiser takes (denoise_buffer(), DenoiseContext):
+   * the copy of a buffer that lives on another device, or the guiding passes' buffer of a denoise
+   * that isn't in place. */
+  size_t photon_device_memory(const BufferParams &params, bool on_host) override;
+
  protected:
   class DenoisePass;
   class DenoiseContext;

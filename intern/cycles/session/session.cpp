@@ -840,6 +840,11 @@ void Session::photon_caustics_frame_finish()
   path_trace_->photon_caustics_free_volume_memory();
 }
 
+void Session::photon_caustics_layer_finish()
+{
+  path_trace_->photon_caustics_layer_finish();
+}
+
 void Session::collect_statistics(RenderStats *render_stats)
 {
   scene->collect_statistics(render_stats);

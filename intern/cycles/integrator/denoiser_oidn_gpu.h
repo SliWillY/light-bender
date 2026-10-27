@@ -21,6 +21,13 @@ class OIDNDenoiserGPU : public DenoiserGPU {
 
   static bool is_device_supported(const DeviceInfo &device);
 
+  /* Caustic photon pass: DenoiserGPU's, and the scratch memory the filters may take (their
+   * maxMemoryMB, max_mem_; the color, output and guides are the render buffer's own). */
+  size_t photon_device_memory(const BufferParams &params, bool on_host) override
+  {
+    return DenoiserGPU::photon_device_memory(params, on_host) + (size_t(max_mem_) << 20);
+  }
+
  protected:
   enum class ExecMode {
     SYNC,

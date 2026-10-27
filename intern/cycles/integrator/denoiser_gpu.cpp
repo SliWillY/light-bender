@@ -29,6 +29,27 @@ DenoiserGPU::~DenoiserGPU()  // NOLINT
   /* Explicit implementation, to allow forward declaration of Device in the header. */
 }
 
+size_t DenoiserGPU::photon_device_memory(const BufferParams &params, const bool on_host)
+{
+  const size_t num_pixels = size_t(max(params.width, 0)) * size_t(max(params.height, 0));
+  if (on_host) {
+    /* The buffer's copy on the denoiser's device, which the denoise then modifies in place. */
+    return num_pixels * size_t(max(params.pass_stride, 0)) * sizeof(float);
+  }
+  /* The guiding passes as DenoiseContext gathers them: albedo, normal and the motion flow. */
+  size_t floats = 0;
+  if (params_.passes & DENOISER_PASS_ALBEDO) {
+    floats += 3;
+  }
+  if (params_.passes & DENOISER_PASS_NORMAL) {
+    floats += 3;
+  }
+  if (params.get_pass_offset(PASS_MOTION) != PASS_UNUSED) {
+    floats += 2;
+  }
+  return num_pixels * floats * sizeof(float);
+}
+
 bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
                                  const BufferParams &denoised_buffer_params,
                                  RenderBuffers *render_buffers,

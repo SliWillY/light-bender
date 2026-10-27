@@ -154,6 +154,9 @@ class Session {
   void device_free();
   /* The end of a frame with Persistent Data: the caustic photon pass's volume maps are freed. */
   void photon_caustics_frame_finish();
+  /* The end of a view layer's render: the caustic photon pass's GPU memory back to its
+   * reservation (PathTrace::photon_caustics_layer_finish()). */
+  void photon_caustics_layer_finish();
 
   /* Returns the rendering progress or 0 if no progress can be determined
    * (for example, when rendering with unlimited samples). */
