@@ -2411,6 +2411,52 @@ ccl_device int photon_bsdf_sample_closure(KernelGlobals kg,
   return label;
 }
 
+/* A sharp lobe whose roughness depends on the side (M3.GF, gate review A's option (a) for
+ * sharpback): the photon picked closure `index` of its shading, a sharp lobe there, which the trace
+ * weights by its own sample as a delta. Shaded from the camera side (camera_ray), the vertex can
+ * have the same closures (`signature`, PhotonSharpSet) with that one not sharp: a Backfacing or
+ * Layer Weight input moved its roughness across the sharp bound. Then the camera side's value of
+ * that closure toward wi over the photon's own sample pdf, f_cam(wi, D) |D.Ng| / (|wi.Ng| pdf), as
+ * at a vertex without sharp lobes, weights it instead of the photon's lobe; the photon's sample
+ * still decides where the light goes, and since the camera side skips that closure at the other
+ * samples (photon_camera_side_eval()) its light is estimated once. Returns false where the
+ * photon's weight stays (the closures differ, or that closure is sharp on the camera side too);
+ * either way sd is left shaded from the camera side. r_rough: that closure is a rough reflection
+ * lobe, which the cut keeps (photon_cut_keeps_rough()). The reverse case (the camera side's lobe
+ * sharp, the photon's not) stays: the camera side evaluates its sharp lobe with float's error in
+ * D (see the top), a documented limit. Out of line (ccl_photon_outline): at sharp vertices only. */
+ccl_photon_outline bool photon_sharp_camera_weight(KernelGlobals kg,
+                                                   IntegratorState state,
+                                                   ccl_private ShaderData *sd,
+                                                   const ccl_private Ray *camera_ray,
+                                                   const ccl_private Intersection *isect,
+                                                   const float rand_wavelength,
+                                                   const int index,
+                                                   const uint signature,
+                                                   const float3 wi,
+                                                   const float3 D,
+                                                   const float pdf,
+                                                   ccl_private Spectrum *r_weight,
+                                                   ccl_private bool *r_rough)
+{
+  photon_shade(kg, state, sd, camera_ray, isect, rand_wavelength, false);
+  if (index < 0 || index >= sd->num_closure || photon_closure_signature(sd) != signature) {
+    return false;
+  }
+  const ccl_private ShaderClosure *sc = &sd->closure[index];
+  if (!CLOSURE_IS_BSDF(sc->type) || photon_closure_is_sharp(sc)) {
+    return false;
+  }
+  float eval_pdf = 0.0f;
+  const Spectrum eval = bsdf_eval(kg, sd, sc, wi, &eval_pdf);
+  const float cos_wi = fabsf(dot(wi, sd->Ng));
+  const float factor = (cos_wi > 1e-8f && pdf > 0.0f) ? fabsf(dot(D, sd->Ng)) / (cos_wi * pdf) :
+                                                        0.0f;
+  *r_weight = (eval_pdf != 0.0f) ? eval * sc->weight * factor : zero_spectrum();
+  *r_rough = photon_closure_is_rough(kg, sc) && !CLOSURE_IS_GLASS(sc->type);
+  return true;
+}
+
 /* What a camera path arriving at sd (shaded from its side) takes toward the light side wi. For a
  * transparent sample, the sum of the transparent closures: their delta goes straight through. For
  * other samples, the BSDF closures evaluated toward wi, each with the cosine to its own normal, as
@@ -5136,6 +5182,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Weighted as a delta: a mirror or smooth refraction, or a sharp lobe. */
     const bool sharp = split_sharp && !(label & LABEL_SINGULAR) && photon_closure_is_sharp(sc);
     const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
+    /* The sharp lobe's closure index, before sd is shaded again (photon_sharp_camera_weight()). */
+    const int sharp_index = sharp ? int(sc - sd.closure) : -1;
     if (delta_weight && !(photon_label_kind(label) & kinds) && !(sharp && !scattered)) {
       /* The camera path's ray of this delta or sharp lobe doesn't see the previous vertex. At the
        * first scattering vertex light sampling can still reach the light through a sharp lobe:
@@ -5292,6 +5340,35 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                            0.0f;
         weight *= share;
         weight_kept *= share;
+      }
+      else if (sharp && !(sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) &&
+               !(kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
+      {
+        /* The camera side may see this lobe as not sharp (M3.GF, sharpback): then its own value
+         * weights it. A rough reflection lobe there is kept by the cut, as at a rough vertex, and
+         * its bounce acts as a diffuse one. */
+        Spectrum camera_weight = zero_spectrum();
+        bool camera_rough = false;
+        if (photon_sharp_camera_weight(kg,
+                                       state,
+                                       &sd,
+                                       &camera_ray,
+                                       &isect,
+                                       rand_wavelength,
+                                       sharp_index,
+                                       sharp_set.signature,
+                                       wi,
+                                       D,
+                                       pdf,
+                                       &camera_weight,
+                                       &camera_rough))
+        {
+          weight = camera_weight;
+          if (camera_rough) {
+            weight_kept = weight;
+            glossy_share = 0.0f;
+          }
+        }
       }
     }
     else {
