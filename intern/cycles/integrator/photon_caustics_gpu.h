@@ -341,8 +341,9 @@ class PhotonCausticsGPU {
   /* A launch was seen to take the room anew (sticky for the session, PathTraceWorkGPU): only
    * then does the photon memory leave it free; until then a tenth of the device stays free. */
   bool launch_room_needed_ = false;
-  /* The map memory's share of the budget (reserve()). */
+  /* The map memory's share of the budget (reserve()), and the map cache's. */
   size_t map_budget_ = 0;
+  size_t cache_budget_ = 0;
   /* What reserve() reserved for. */
   int reserved_paths_ = 0;
   bool reserved_raytrace_ = false;
