@@ -155,6 +155,11 @@ KERNEL_STRUCT_MEMBER(film, int, pass_guiding_probability)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_avg_roughness)
 /* Photon caustics (takes the place of a padding member). */
 KERNEL_STRUCT_MEMBER(film, int, pass_caustics)
+/* Photon caustics under Noise Threshold (M3.GF, PASS_PHOTON_ADAPTIVE), padded to 16 bytes. */
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_adaptive)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad1)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad2)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad3)
 KERNEL_STRUCT_END(KernelFilm)
 
 /* Integrator. */

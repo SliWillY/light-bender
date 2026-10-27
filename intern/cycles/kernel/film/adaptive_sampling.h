@@ -60,9 +60,27 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
 
   /* The per pixel error as seen in section 2.1 of
    * "A hierarchical automatic stopping condition for Monte Carlo global illumination" */
-  const float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
-                                 intensity_scale;
-  const float intensity = (I.x + I.y + I.z) * intensity_scale;
+  float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
+                           intensity_scale;
+  float intensity = (I.x + I.y + I.z) * intensity_scale;
+
+  /* Light Bender (D63), M3.GF item 10 (D73): while caustic photons render, their surface gathers'
+   * light cancels in I - A (photon_film_write_combined_adaptive()), and the pass holds per pixel
+   * the expected variance and value of that light, from photons around each gather's disk that it
+   * doesn't contain (PhotonGatherRing), and the light found. The photon part of the error and of
+   * the intensity is then their expectation: sqrt(2 / pi) sigma for the difference, as for a
+   * Gaussian, and the expected light for the found one, so that the stopping time doesn't follow
+   * the photon values (a pixel whose gathers found none yet would look converged). A pixel without
+   * photon light around it takes the formula above. */
+  if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+    const float3 photon = kernel_read_pass_float3(buffer + kernel_data.film.pass_photon_adaptive);
+    if (photon.x != 0.0f || photon.y != 0.0f || photon.z != 0.0f) {
+      const float photon_difference = 0.7978846f * sqrtf(fmaxf(photon.x, 0.0f)) *
+                                      intensity_scale;
+      error_difference = sqrtf(sqr(error_difference) + sqr(photon_difference));
+      intensity = fmaxf((I.x + I.y + I.z - photon.z + photon.y) * intensity_scale, 0.0f);
+    }
+  }
 
   /* Anything with R+G+B > 1 is highly exposed - even in sRGB it's a range that
    * some displays aren't even able to display without significant losses in

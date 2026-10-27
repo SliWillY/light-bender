@@ -199,6 +199,7 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_volume_transmit_denoised = PASS_UNUSED;
   kfilm->pass_volume_majorant = PASS_UNUSED;
   kfilm->pass_caustics = PASS_UNUSED;
+  kfilm->pass_photon_adaptive = PASS_UNUSED;
   kfilm->pass_lightgroup = PASS_UNUSED;
 
   /* Mark passes as unused so that the kernel knows the pass is inaccessible. */
@@ -366,6 +367,9 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
         break;
       case PASS_CAUSTICS:
         kfilm->pass_caustics = kfilm->pass_stride;
+        break;
+      case PASS_PHOTON_ADAPTIVE:
+        kfilm->pass_photon_adaptive = kfilm->pass_stride;
         break;
       case PASS_VOLUME_MAJORANT:
         kfilm->pass_volume_majorant = kfilm->pass_stride;
@@ -573,6 +577,11 @@ void Film::update_passes(Scene *scene)
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
+    /* Light Bender (D63), M3.GF: while caustic photons render, the stop test's photon sums
+     * (PASS_PHOTON_ADAPTIVE, film_adaptive_sampling_convergence_check()). */
+    if (integrator->get_photon_caustics_params(scene->device).use) {
+      add_auto_pass(scene, PASS_PHOTON_ADAPTIVE);
+    }
   }
 
   /* Create passes needed for denoising. */

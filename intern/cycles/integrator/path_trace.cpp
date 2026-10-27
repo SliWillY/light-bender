@@ -643,14 +643,19 @@ enum PhotonTileSchedule {
   PHOTON_TILE_SCHEDULE_FRAME = 1,
   /* Each tile its own photon paths per pass, but the radii of the frame's schedule. */
   PHOTON_TILE_SCHEDULE_FRAME_RADIUS = 2,
+  /* Every pass of a tiled frame traces Photons (M3.GF, gate review B-m1): the tile that would
+   * decide an interval for the frame (the first, at the buffer's origin) can't tell whether later
+   * tiles hold caustics, so a background first tile would set the floor for the frame's caustic
+   * tiles. The default. */
+  PHOTON_TILE_SCHEDULE_FULL = 3,
 };
 
 static PhotonTileSchedule photon_tile_schedule()
 {
   static const PhotonTileSchedule schedule = []() {
     const char *value = getenv("CYCLES_PHOTON_TILE_SCHEDULE");
-    const int mode = value ? atoi(value) : int(PHOTON_TILE_SCHEDULE_FRAME);
-    return (mode >= 0 && mode <= 2) ? PhotonTileSchedule(mode) : PHOTON_TILE_SCHEDULE_FRAME;
+    const int mode = value ? atoi(value) : int(PHOTON_TILE_SCHEDULE_FULL);
+    return (mode >= 0 && mode <= 3) ? PhotonTileSchedule(mode) : PHOTON_TILE_SCHEDULE_FULL;
   }();
   return schedule;
 }
@@ -750,6 +755,9 @@ int PathTrace::photon_pass_paths(const int pass)
     }
   }
   if (!photon_budget_active()) {
+    return num_paths;
+  }
+  if (photon_tile_schedule() == PHOTON_TILE_SCHEDULE_FULL && tile_manager_.has_multiple_tiles()) {
     return num_paths;
   }
   const int interval = photon_budget_interval(photon_budget_adaptive_, pass - 1);

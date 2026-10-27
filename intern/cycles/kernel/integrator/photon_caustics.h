@@ -326,6 +326,165 @@ ccl_device_inline PhotonGatherKernel photon_gather_kernel(const ccl_global Kerne
   return kern;
 }
 
+/* Noise Threshold with photons (M3.GF item 10, D73 option (c)). A pixel whose gathers have found
+ * no photon yet shows no photon noise, so Cycles' stop test lets it stop while one that found
+ * some goes on: the stopping time follows the photon values, and sparse photon light reads dark.
+ * So the surface gather also measures the photon light around its disk, from the records of its
+ * cells that lie outside the disk on the receiver's surface (the ring): for photons spread like a
+ * Poisson process, counts in disjoint regions are independent, so the ring tells how dense and
+ * bright the photon light is around P without depending on what the disk caught. Each ring record
+ * adds its term s, as a Lambertian receiver of the closures' weights would weigh it (summed over
+ * RGB, with the path's throughput); the pass PASS_PHOTON_ADAPTIVE accumulates per pixel the
+ * expected variance and the expected value of the disk's estimate (photon_gather_ring_write()),
+ * which film_adaptive_sampling_convergence_check() reads in place of the photon values' own noise
+ * and brightness. Only with photons and Noise Threshold (the pass exists). */
+struct PhotonGatherRing {
+  /* Sum of s and of s^2 over the ring's records (each counted with the subset's stride). */
+  float sum;
+  float sum_sq;
+  /* The cells' box, whose records the ring takes. */
+  float3 box_min;
+  float3 box_max;
+};
+
+ccl_device_inline void photon_gather_ring_init(ccl_private PhotonGatherRing *ring,
+                                               const ccl_global KernelPhotonMap *map,
+                                               const float3 P)
+{
+  const int3 lo = photon_grid_gather_corner(P, map->cell_size_inv);
+  const float h = 1.0f / map->cell_size_inv;
+  ring->sum = 0.0f;
+  ring->sum_sq = 0.0f;
+  ring->box_min = make_float3(float(lo.x) * h, float(lo.y) * h, float(lo.z) * h);
+  ring->box_max = make_float3(float(lo.x + 2) * h, float(lo.y + 2) * h, float(lo.z + 2) * h);
+}
+
+ccl_device_inline bool photon_gather_ring_contains(const ccl_private PhotonGatherRing *ring,
+                                                   const float3 p)
+{
+  return p.x >= ring->box_min.x && p.y >= ring->box_min.y && p.z >= ring->box_min.z &&
+         p.x < ring->box_max.x && p.y < ring->box_max.y && p.z < ring->box_max.z;
+}
+
+/* One point where the plane dot(N, X) = d crosses the box's edge along axis u (the box's other
+ * two coordinates v, w fixed), in the plane's basis (X, Y) about P. */
+ccl_device_inline void photon_plane_edge_point(const float nu,
+                                               const float nv,
+                                               const float nw,
+                                               const float d,
+                                               const float umin,
+                                               const float umax,
+                                               const float v,
+                                               const float w,
+                                               const int axis,
+                                               const float3 P,
+                                               const float3 X,
+                                               const float3 Y,
+                                               ccl_private float2 *pts,
+                                               ccl_private int *num)
+{
+  if (fabsf(nu) < 1e-6f) {
+    return;
+  }
+  const float u = (d - nv * v - nw * w) / nu;
+  if (!(u >= umin && u <= umax)) {
+    return;
+  }
+  const float3 q = (axis == 0) ? make_float3(u, v, w) :
+                   (axis == 1) ? make_float3(w, u, v) :
+                                 make_float3(v, w, u);
+  pts[*num] = make_float2(dot(q - P, X), dot(q - P, Y));
+  (*num)++;
+}
+
+/* The area of the plane through P with unit normal N inside the box [bmin, bmax]: the polygon of
+ * the points where the plane crosses the box's twelve edges, ordered by angle about their mean. */
+ccl_device_inline float photon_plane_box_area(const float3 P,
+                                              const float3 N,
+                                              const float3 bmin,
+                                              const float3 bmax)
+{
+  float3 X, Y;
+  make_orthonormals(N, &X, &Y);
+  const float d = dot(N, P);
+  float2 pts[12];
+  int num = 0;
+  for (int i = 0; i < 4; i++) {
+    const bool a = (i & 1) != 0;
+    const bool b = (i & 2) != 0;
+    /* Edges along x (y, z fixed), along y (z, x fixed), along z (x, y fixed). */
+    photon_plane_edge_point(N.x, N.y, N.z, d, bmin.x, bmax.x, a ? bmax.y : bmin.y,
+                            b ? bmax.z : bmin.z, 0, P, X, Y, pts, &num);
+    photon_plane_edge_point(N.y, N.z, N.x, d, bmin.y, bmax.y, a ? bmax.z : bmin.z,
+                            b ? bmax.x : bmin.x, 1, P, X, Y, pts, &num);
+    photon_plane_edge_point(N.z, N.x, N.y, d, bmin.z, bmax.z, a ? bmax.x : bmin.x,
+                            b ? bmax.y : bmin.y, 2, P, X, Y, pts, &num);
+  }
+  if (num < 3) {
+    return 0.0f;
+  }
+  float2 c = make_float2(0.0f, 0.0f);
+  for (int i = 0; i < num; i++) {
+    c += pts[i];
+  }
+  c /= float(num);
+  float angle[12];
+  for (int i = 0; i < num; i++) {
+    angle[i] = atan2f(pts[i].y - c.y, pts[i].x - c.x);
+  }
+  /* Insertion sort by angle (at most 12 points). */
+  for (int i = 1; i < num; i++) {
+    const float a = angle[i];
+    const float2 p = pts[i];
+    int j = i - 1;
+    while (j >= 0 && angle[j] > a) {
+      angle[j + 1] = angle[j];
+      pts[j + 1] = pts[j];
+      j--;
+    }
+    angle[j + 1] = a;
+    pts[j + 1] = p;
+  }
+  float area2 = 0.0f;
+  for (int i = 0; i < num; i++) {
+    const float2 p = pts[i];
+    const float2 q = pts[(i + 1 < num) ? i + 1 : 0];
+    area2 += p.x * q.y - q.x * p.y;
+  }
+  return 0.5f * fabsf(area2);
+}
+
+/* The ring's expected statistics of the disk's estimate, added to the pixel's
+ * PASS_PHOTON_ADAPTIVE: the ring area A is the receiver's tangent plane inside the cells less
+ * the disk; the disk's expected value is Intensity sum(s) / A and, the photons being Poisson, its
+ * expected variance Intensity^2 sum(s^2) / (A pi r^2). Also the light the gather found, summed
+ * over RGB (`found`), which the test takes out of the pixel's intensity. */
+ccl_device_inline void photon_gather_ring_write(KernelGlobals kg,
+                                                const ccl_global KernelPhotonMap *map,
+                                                const ccl_private PhotonGatherRing *ring,
+                                                const float3 P,
+                                                const float3 Ng,
+                                                const float radius_sq,
+                                                const float found,
+                                                ccl_global float *ccl_restrict buffer)
+{
+  const float disk_area = M_PI_F * radius_sq;
+  const float ring_area = photon_plane_box_area(P, Ng, ring->box_min, ring->box_max) - disk_area;
+  float mean = 0.0f;
+  float variance = 0.0f;
+  if (ring_area > 0.25f * disk_area && (ring->sum > 0.0f || ring->sum_sq > 0.0f)) {
+    mean = map->intensity * ring->sum / ring_area;
+    variance = sqr(map->intensity) * ring->sum_sq / (ring_area * disk_area);
+  }
+  if (!(isfinite_safe(mean) && isfinite_safe(variance)) ||
+      (mean == 0.0f && variance == 0.0f && found == 0.0f))
+  {
+    return;
+  }
+  ccl_global float *pass = buffer + kernel_data.film.pass_photon_adaptive;
+  film_write_pass_float3(pass, make_float3(variance, mean, found));
+}
+
 /* Contribution to the pixel of light summed over photons: the path's throughput, the disk
  * kernel's normalization and Intensity. */
 ccl_device_inline Spectrum photon_gather_contribution(const Spectrum throughput,
@@ -393,14 +552,16 @@ ccl_device_inline float photon_gather_subset_rand(KernelGlobals kg, ConstIntegra
  * radius of `kern` (photon_gather_kernel()). With use_passes, also the light passes' split and the
  * light groups (PhotonGatherPasses). With more records in the query's cells than the map's
  * gather_cap, a subset of them (photon_gather_subset()). */
-template<bool use_passes>
+template<bool use_passes, bool use_ring = false>
 ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   ConstIntegratorState state,
                                   ccl_private ShaderData *sd,
                                   const ccl_global KernelPhotonMap *map,
                                   const ccl_private PhotonGatherKernel *kern,
                                   const ccl_private PhotonGatherBounces *camera,
-                                  ccl_private PhotonGatherPasses *passes)
+                                  ccl_private PhotonGatherPasses *passes,
+                                  ccl_private PhotonGatherRing *ring = nullptr,
+                                  const Spectrum ring_throughput = zero_spectrum())
 {
   PhotonGatherSum L;
   photon_gather_sum_init(&L);
@@ -465,6 +626,21 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           0.0f);
   const float subset_weight = float(subset.stride);
 
+  /* The ring's terms (PhotonGatherRing): a Lambertian receiver of the gathering closures'
+   * weights, with the path's throughput. */
+  Spectrum ring_scale = zero_spectrum();
+  if (use_ring) {
+    for (int i = 0; i < sd->num_closure; i++) {
+      const ccl_private ShaderClosure *sc = &sd->closure[i];
+      if (CLOSURE_IS_BSDF(sc->type) &&
+          (photon_closure_is_diffuse(sc->type) || (has_rough && photon_closure_is_rough(kg, sc))))
+      {
+        ring_scale += sc->weight;
+      }
+    }
+    ring_scale *= ring_throughput * M_1_PI_F;
+  }
+
   uint base = 0;
   for (int s = 0; s < num_slots; s++) {
     const uint begin = begins[s];
@@ -477,6 +653,35 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       const float3 d = photon_record_P(photon) - P;
       const float dist_sq = dot(d, d);
       if (dist_sq > kern->radius_sq) {
+        if (use_ring && photon_gather_ring_contains(ring, photon_record_P(photon))) {
+          /* A ring record: the disk's tests, its term as the Lambertian proxy weighs it. */
+          const float3 ring_N = photon_record_N(photon);
+          const float ring_cos_n = dot(ring_N, sd->Ng);
+          if (fabsf(ring_cos_n) >= 0.9f) {
+            const float3 ring_N_aligned = (ring_cos_n < 0.0f) ? -ring_N : ring_N;
+            const float ring_plane = half_thickness +
+                                     sqrtf(dist_sq * len_squared(ring_N_aligned - sd->Ng));
+            const float3 ring_wo = photon_record_wi(photon);
+            const float ring_cos_g = fabsf(dot(sd->Ng, ring_wo));
+            if (fabsf(dot(d, sd->Ng)) <= ring_plane && ring_cos_g > 1e-4f) {
+              const bool ring_transmits = (dot(sd->Ng, ring_wo) > 0.0f) !=
+                                          (dot(sd->Ng, sd->wi) > 0.0f);
+              if (photon_gather_bounces_allow(
+                      kg,
+                      map,
+                      camera,
+                      photon_record_meta(photon),
+                      ring_transmits ? PHOTON_RECEIVER_TRANSMIT : PHOTON_RECEIVER_REFLECT))
+              {
+                const float term = reduce_add(ring_scale *
+                                              rgb_to_spectrum(photon_record_power(photon))) *
+                                   (fabsf(dot(sd->N, ring_wo)) / ring_cos_g);
+                ring->sum += term;
+                ring->sum_sq += term * term;
+              }
+            }
+          }
+        }
         continue;
       }
       /* Same surface. Photons that arrived from either side are kept: the receiver's BSDF decides
@@ -580,6 +785,10 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
+  if (use_ring) {
+    ring->sum *= subset_weight;
+    ring->sum_sq *= subset_weight;
+  }
   /* The subset's weight on the sum (exactly the sum without a subset). */
   return photon_gather_sum_get(&L) * (kern->inv_kernel_area * subset_weight);
 }
@@ -665,8 +874,38 @@ ccl_device_inline PhotonGatherBounces photon_gather_camera_bounces(ConstIntegrat
   return camera;
 }
 
+/* film_write_combined_pass() for a surface gather's light under Noise Threshold with the ring's
+ * pass (PhotonGatherRing): the adaptive aux buffer gets it on every sample with weight 1 instead
+ * of on half of them with weight 2, so it cancels in the stop test's difference, which then holds
+ * the path-traced noise only; the ring's expectations stand in for the photons' own. Returns
+ * whether it went to Combined (not to the shadow catcher's passes). */
+ccl_device_inline bool photon_film_write_combined_adaptive(KernelGlobals kg,
+                                                           const PathRayVisibility path_visibility,
+                                                           const uint32_t path_flag,
+                                                           const Spectrum contribution,
+                                                           ccl_global float *ccl_restrict buffer)
+{
+#ifdef __SHADOW_CATCHER__
+  if (film_write_shadow_catcher(kg, path_flag, contribution, buffer)) {
+    return false;
+  }
+#endif
+  if (kernel_data.film.light_pass_flag & PASSMASK(COMBINED)) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_combined, contribution);
+  }
+  if (kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED) {
+    const float3 rgb = spectrum_to_rgb(contribution);
+    film_write_pass_float4(buffer + kernel_data.film.pass_adaptive_aux_buffer,
+                           make_float4(rgb.x, rgb.y, rgb.z, 0.0f));
+  }
+  film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, contribution);
+  return true;
+}
+
 /* Write gathered light L to the combined and Caustics passes, and to the light passes (as
- * pass_flag files it) and light groups set up in passes. */
+ * pass_flag files it) and light groups set up in passes. With `adaptive` (a surface gather with
+ * the ring's pass) Combined is written by photon_film_write_combined_adaptive(), and r_found gets
+ * the light written to it, summed over RGB. */
 ccl_device_inline void photon_gather_write(KernelGlobals kg,
                                            ConstIntegratorState state,
                                            const ccl_global KernelPhotonMap *map,
@@ -675,7 +914,9 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
                                            const Spectrum throughput,
                                            const Spectrum L,
                                            const ccl_private PhotonGatherPasses *passes,
-                                           ccl_global float *ccl_restrict buffer)
+                                           ccl_global float *ccl_restrict buffer,
+                                           const bool adaptive = false,
+                                           ccl_private float *r_found = nullptr)
 {
   if (is_zero(L)) {
     return;
@@ -708,7 +949,14 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const int sample = INTEGRATOR_STATE(state, path, sample);
 
-  film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  if (adaptive) {
+    if (photon_film_write_combined_adaptive(kg, path_visibility, path_flag, contribution, buffer)) {
+      *r_found = reduce_add(spectrum_to_rgb(contribution));
+    }
+  }
+  else {
+    film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
+  }
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
@@ -755,6 +1003,35 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const bool use_passes);
 #endif
 
+/* The surface gather under Noise Threshold with the ring's pass (M3.GF, PhotonGatherRing): the
+ * gather with the ring's statistics, its light written so that it cancels in the stop test's
+ * difference, and the ring's expectations. Out of line (ccl_photon_outline), so the gather
+ * without it compiles as before. */
+ccl_photon_outline void integrate_surface_photon_gather_adaptive(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    ccl_private ShaderData *sd,
+    const ccl_global KernelPhotonMap *map,
+    const ccl_private PhotonGatherKernel *kern,
+    const ccl_private PhotonGatherBounces *camera,
+    ccl_private PhotonGatherPasses *passes,
+    const bool use_passes,
+    const uint32_t path_flag,
+    const Spectrum throughput,
+    ccl_global float *ccl_restrict buffer)
+{
+  PhotonGatherRing ring;
+  photon_gather_ring_init(&ring, map, sd->P);
+  const Spectrum L = use_passes ? photon_gather<true, true>(
+                                      kg, state, sd, map, kern, camera, passes, &ring, throughput) :
+                                  photon_gather<false, true>(
+                                      kg, state, sd, map, kern, camera, nullptr, &ring, throughput);
+  float found = 0.0f;
+  photon_gather_write(
+      kg, state, map, path_flag, path_flag, throughput, L, passes, buffer, true, &found);
+  photon_gather_ring_write(kg, map, &ring, sd->P, sd->Ng, kern->radius_sq, found, buffer);
+}
+
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
  * combined and Caustics passes, and to the light passes and light groups if the scene has them.
  * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
@@ -800,6 +1077,11 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
+  if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+    integrate_surface_photon_gather_adaptive(
+        kg, state, sd, map, &kern, &camera, &passes, use_passes, path_flag, throughput, buffer);
+    return;
+  }
   const Spectrum L = use_passes ?
                          photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes) :
                          photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr);

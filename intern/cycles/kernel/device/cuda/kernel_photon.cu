@@ -134,6 +134,12 @@ struct PhotonFastQuery {
   /* The records visited (photon_gather_subset()): every stride-th from offset. */
   uint stride;
   uint offset;
+  /* Noise Threshold with photons (PhotonGatherRing, M3.GF): the cells' box, whose records outside
+   * the disk form the ring, and what turns a ring record's term into its s (the path's throughput
+   * times the closures' weights). Set only for the ring's instantiations. */
+  float3 box_min;
+  float3 box_max;
+  float3 ring_scale;
 };
 
 /* Whether any block of 8^3 cells that the gather around P visits holds a surface photon. */
@@ -312,14 +318,66 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
       __fmul_rn(power.x, ratio), __fmul_rn(power.y, ratio), __fmul_rn(power.z, ratio));
 }
 
+/* A ring record's s (PhotonGatherRing): a record of the cells' box outside the disk that passes
+ * the disk's other tests, with its term as photon_fast_term() forms it; 0 for other records. */
+ccl_device_forceinline float photon_fast_ring_term(const ccl_private PhotonFastQuery *q,
+                                                   const ccl_private KernelPhotonGPU &photon)
+{
+  const float3 p = photon_record_P(photon);
+  const float3 d = p - q->P;
+  const float dist_sq = dot(d, d);
+  if (dist_sq <= q->radius_sq || !(p.x >= q->box_min.x && p.y >= q->box_min.y &&
+                                   p.z >= q->box_min.z && p.x < q->box_max.x &&
+                                   p.y < q->box_max.y && p.z < q->box_max.z))
+  {
+    return 0.0f;
+  }
+  const float3 photon_N = photon_record_N(photon);
+  const float cos_n = dot(photon_N, q->Ng);
+  if (fabsf(cos_n) < 0.9f) {
+    return 0.0f;
+  }
+  const float3 photon_N_aligned = (cos_n < 0.0f) ? -photon_N : photon_N;
+  const float max_plane_distance = q->half_thickness +
+                                   sqrtf(dist_sq * len_squared(photon_N_aligned - q->Ng));
+  if (fabsf(dot(d, q->Ng)) > max_plane_distance) {
+    return 0.0f;
+  }
+  const float3 wo = photon_record_wi(photon);
+  const float cos_NgO = dot(q->Ng, wo);
+  if (!(cos_NgO > 1e-4f)) {
+    return 0.0f;
+  }
+  if (!photon_gather_bounces_allow(nullptr,
+                                   q->map,
+                                   &q->camera,
+                                   photon_record_meta(photon),
+                                   q->camera_above ? PHOTON_RECEIVER_REFLECT :
+                                                     PHOTON_RECEIVER_TRANSMIT))
+  {
+    return 0.0f;
+  }
+  float cos_term = fmaxf(dot(q->N, wo), 0.0f) * M_1_PI_F;
+  if (q->bump != 0) {
+    cos_term *= photon_fast_bump_term(q->Ns, q->N, q->bump == 2, wo);
+  }
+  return dot(q->ring_scale, photon_record_power(photon)) * (cos_term / cos_NgO);
+}
+
 /* Partial j of the query's sum: the compensated sum, in record order, of its visited records i
  * (counted among the visited ones: record r = offset + stride i of its cells' records in slot
- * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. */
+ * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. With
+ * use_ring also the ring's sums of s and s^2 of those records, in r_ring (x, y), summed in the
+ * same order. */
+template<bool use_ring = false>
 ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonFastQuery *q,
-                                                       const uint j)
+                                                       const uint j,
+                                                       ccl_private float3 *r_ring = nullptr)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
+  float ring_sum = 0.0f;
+  float ring_sum_sq = 0.0f;
   const uint step = 32u * q->stride;
   const uint first = q->offset + q->stride * j;
   uint base = 0;
@@ -332,8 +390,16 @@ ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonF
     for (uint k = q->begin[s] + skip; k < end; k += step) {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
+      if (use_ring) {
+        const float ring_s = photon_fast_ring_term(q, photon);
+        ring_sum += ring_s;
+        ring_sum_sq += ring_s * ring_s;
+      }
     }
     base += len;
+  }
+  if (use_ring) {
+    *r_ring = make_float3(ring_sum, ring_sum_sq, 0.0f);
   }
   return photon_gather_sum_get(&sum);
 }
@@ -407,11 +473,15 @@ ccl_device_forceinline float3 photon_warp_pairwise_sum(float3 v)
   return v;
 }
 
-/* The query's sum formed by its own thread. */
+/* The query's sum formed by its own thread; with use_ring also the ring's sums (r_ring x, y) by
+ * the same tree. */
+template<bool use_ring = false>
 ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFastQuery *q,
-                                                     const uint num_records)
+                                                     const uint num_records,
+                                                     ccl_private float3 *r_ring = nullptr)
 {
   PhotonPairwiseSum tree;
+  PhotonPairwiseSum ring_tree;
   if (num_records <= 32u && q->stride == 1u) {
     /* One record per partial: the partial is 0 + its term, as its compensated sum gives it. */
     uint p = 0;
@@ -420,21 +490,40 @@ ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFas
       for (uint k = q->begin[s]; k < q->end[s]; k++, p++) {
         const KernelPhotonGPU photon = q->map->gpu_photons[k];
         photon_pairwise_push(&tree, p, zero_float3() + photon_fast_term(q, photon));
+        if (use_ring) {
+          const float ring_s = photon_fast_ring_term(q, photon);
+          photon_pairwise_push(&ring_tree, p, make_float3(ring_s, ring_s * ring_s, 0.0f));
+        }
       }
+    }
+    if (use_ring) {
+      *r_ring = photon_pairwise_finish(&ring_tree, num_records);
     }
     return photon_pairwise_finish(&tree, num_records);
   }
   for (uint j = 0; j < 32u; j++) {
-    photon_pairwise_push(&tree, j, photon_fast_lane_partial(q, j));
+    float3 ring_partial = zero_float3();
+    photon_pairwise_push(&tree, j, photon_fast_lane_partial<use_ring>(q, j, &ring_partial));
+    if (use_ring) {
+      photon_pairwise_push(&ring_tree, j, ring_partial);
+    }
+  }
+  if (use_ring) {
+    *r_ring = ring_tree.root;
   }
   return tree.root;
 }
 
-/* PHOTON_GATHER_MODE_FAST: a plain compensated sum in record order. */
-ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private PhotonFastQuery *q)
+/* PHOTON_GATHER_MODE_FAST: a plain compensated sum in record order (with use_ring the ring's plain
+ * sums in r_ring x, y). */
+template<bool use_ring = false>
+ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private PhotonFastQuery *q,
+                                                         ccl_private float3 *r_ring = nullptr)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
+  float ring_sum = 0.0f;
+  float ring_sum_sq = 0.0f;
   uint base = 0;
 #  pragma unroll
   for (int s = 0; s < 8; s++) {
@@ -445,8 +534,16 @@ ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private Photo
     {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
+      if (use_ring) {
+        const float ring_s = photon_fast_ring_term(q, photon);
+        ring_sum += ring_s;
+        ring_sum_sq += ring_s * ring_s;
+      }
     }
     base += len;
+  }
+  if (use_ring) {
+    *r_ring = make_float3(ring_sum, ring_sum_sq, 0.0f);
   }
   return photon_gather_sum_get(&sum);
 }
@@ -498,22 +595,71 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
   b->offset = __shfl_sync(full, q->offset, src);
 }
 
+/* The ring's part of lane src's query (photon_fast_query_broadcast()). */
+ccl_device_forceinline void photon_fast_query_broadcast_ring(const ccl_private PhotonFastQuery *q,
+                                                             const int src,
+                                                             ccl_private PhotonFastQuery *b)
+{
+  const uint full = 0xffffffffu;
+  b->box_min = make_float3(__shfl_sync(full, q->box_min.x, src),
+                           __shfl_sync(full, q->box_min.y, src),
+                           __shfl_sync(full, q->box_min.z, src));
+  b->box_max = make_float3(__shfl_sync(full, q->box_max.x, src),
+                           __shfl_sync(full, q->box_max.y, src),
+                           __shfl_sync(full, q->box_max.z, src));
+  b->ring_scale = make_float3(__shfl_sync(full, q->ring_scale.x, src),
+                              __shfl_sync(full, q->ring_scale.y, src),
+                              __shfl_sync(full, q->ring_scale.z, src));
+}
+
+/* The ring of a Lambertian query at P (PhotonGatherRing): its cells' box and its scale. */
+ccl_device_forceinline void photon_fast_query_ring(ccl_private PhotonFastQuery *q,
+                                                   const Spectrum weight,
+                                                   const Spectrum throughput)
+{
+  PhotonGatherRing ring;
+  photon_gather_ring_init(&ring, q->map, q->P);
+  q->box_min = ring.box_min;
+  q->box_max = ring.box_max;
+  q->ring_scale = spectrum_to_rgb(throughput * weight);
+}
+
+/* With the ring (PhotonGatherRing): its expectations from the query's ring sums R (x: s, y: s^2,
+ * with the subset's stride), and the light written to Combined, summed over RGB. */
+ccl_device_forceinline void photon_fast_ring_write(const ccl_global KernelPhotonMap *map,
+                                                   const float3 P,
+                                                   const float3 Ng,
+                                                   const float radius_sq,
+                                                   const float3 R,
+                                                   const float found,
+                                                   ccl_global float *buffer)
+{
+  PhotonGatherRing ring;
+  photon_gather_ring_init(&ring, map, P);
+  ring.sum = R.x;
+  ring.sum_sq = R.y;
+  photon_gather_ring_write(nullptr, map, &ring, P, Ng, radius_sq, found, buffer);
+}
+
 /* Write a deferred gather's sum S, as photon_gather_write() writes photon_gather()'s result
- * without light passes and light groups. */
-ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *map,
-                                              const float inv_kernel_area,
-                                              const float3 S,
-                                              const Spectrum weight,
-                                              const Spectrum throughput,
-                                              const uint32_t visibility,
-                                              const uint32_t path_flag,
-                                              const int sample,
-                                              const int pixel_index,
-                                              ccl_global float *buffer)
+ * without light passes and light groups. With `adaptive` (the ring's pass) Combined is written as
+ * photon_film_write_combined_adaptive() writes it; returns the light written there, summed over
+ * RGB. */
+ccl_device_forceinline float photon_fast_write(const ccl_global KernelPhotonMap *map,
+                                               const float inv_kernel_area,
+                                               const float3 S,
+                                               const Spectrum weight,
+                                               const Spectrum throughput,
+                                               const uint32_t visibility,
+                                               const uint32_t path_flag,
+                                               const int sample,
+                                               const int pixel_index,
+                                               ccl_global float *buffer,
+                                               const bool adaptive = false)
 {
   const Spectrum L = rgb_to_spectrum(S) * weight * inv_kernel_area;
   if (is_zero(L)) {
-    return;
+    return 0.0f;
   }
   /* The photon budget's caustic pixels, as photon_gather_write(). */
   if (map->caustic_pixels != nullptr) {
@@ -524,26 +670,44 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
     contribution *= map->intensity;
   }
   contribution = ensure_finite(contribution);
-  film_write_combined_pass(
-      nullptr, PathRayVisibility(visibility), path_flag, sample, contribution, buffer);
+  float found = 0.0f;
+  if (adaptive) {
+    if (photon_film_write_combined_adaptive(
+            nullptr, PathRayVisibility(visibility), path_flag, contribution, buffer))
+    {
+      found = reduce_add(spectrum_to_rgb(contribution));
+    }
+  }
+  else {
+    film_write_combined_pass(
+        nullptr, PathRayVisibility(visibility), path_flag, sample, contribution, buffer);
+  }
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
+  return found;
 }
 
+/* A deferred gather's sum S, and with use_ring its ring sums R. */
+template<bool use_ring = false>
 ccl_device_forceinline void photon_gather_deferred_write(const ccl_private PhotonGatherDeferred *d,
-                                                         const float3 S)
+                                                         const float3 S,
+                                                         const float3 R = zero_float3())
 {
-  photon_fast_write(d->map,
-                    d->inv_kernel_area,
-                    S,
-                    d->weight,
-                    d->throughput,
-                    d->visibility,
-                    d->path_flag,
-                    d->sample,
-                    d->pixel_index,
-                    d->buffer);
+  const float found = photon_fast_write(d->map,
+                                        d->inv_kernel_area,
+                                        S,
+                                        d->weight,
+                                        d->throughput,
+                                        d->visibility,
+                                        d->path_flag,
+                                        d->sample,
+                                        d->pixel_index,
+                                        d->buffer,
+                                        use_ring);
+  if (use_ring) {
+    photon_fast_ring_write(d->map, d->P, d->Ng, d->radius_sq, R, found, d->buffer);
+  }
 }
 
 ccl_device bool photon_gather_cuda(KernelGlobals kg,
@@ -619,6 +783,27 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return true;
   }
   /* Few records: here, by this thread. */
+  if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+    /* Noise Threshold with photons: the ring's sums too (PhotonGatherRing, M3.GF). */
+    photon_fast_query_ring(&q, weight, throughput);
+    float3 R = zero_float3();
+    const float3 S = (mode == PHOTON_GATHER_MODE_FAST) ?
+                         photon_fast_sum_sequential<true>(&q, &R) :
+                         photon_fast_sum_thread<true>(&q, num_records, &R);
+    const float found = photon_fast_write(map,
+                                          kern.inv_kernel_area,
+                                          S * float(q.stride),
+                                          weight,
+                                          throughput,
+                                          uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                                          path_flag,
+                                          INTEGRATOR_STATE(state, path, sample),
+                                          INTEGRATOR_STATE(state, path, render_pixel_index),
+                                          buffer,
+                                          true);
+    photon_fast_ring_write(map, q.P, q.Ng, q.radius_sq, R * float(q.stride), found, buffer);
+    return true;
+  }
   const float3 S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
                                                        photon_fast_sum_thread(&q, num_records);
   /* The subset's weight (exactly the sum without a subset). */
@@ -636,8 +821,10 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
 }
 
 /* The deferred Lambertian gathers of the warp, at the end of the kernel (every thread of the block
- * calls it). */
-ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private PhotonGatherDeferred *d)
+ * calls it); with use_ring also their rings' sums (PhotonGatherRing, M3.GF), by the same trees. */
+template<bool use_ring>
+ccl_device_forceinline void photon_gather_deferred_finish_impl(
+    const ccl_private PhotonGatherDeferred *d)
 {
   const uint lane = threadIdx.x & 31u;
   const uint first = threadIdx.x - lane;
@@ -668,6 +855,9 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
         num_records, q.map->gather_cap, d->subset_rand);
     q.stride = subset.stride;
     q.offset = subset.offset;
+    if (use_ring) {
+      photon_fast_query_ring(&q, d->weight, d->throughput);
+    }
   }
   else {
     /* Never a source of the broadcasts below; set so that every lane offers defined values. */
@@ -684,6 +874,7 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
     }
     q.stride = 1u;
     q.offset = 0u;
+    q.box_min = q.box_max = q.ring_scale = zero_float3();
   }
 
   /* The warp's queries with many records, gathered together in lane order. Without a full warp
@@ -691,24 +882,43 @@ ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private Phot
   const bool coop = pending && lanes == 32u;
   const uint coop_mask = __ballot_sync(warp_mask, coop);
   float3 S = zero_float3();
+  float3 R = zero_float3();
   for (uint m = coop_mask; m != 0u; m &= m - 1u) {
     const int src = __ffs(m) - 1;
     PhotonFastQuery b;
     photon_fast_query_broadcast(&q, src, &b);
-    const float3 total = photon_warp_pairwise_sum(photon_fast_lane_partial(&b, lane));
+    if (use_ring) {
+      photon_fast_query_broadcast_ring(&q, src, &b);
+    }
+    float3 ring_partial = zero_float3();
+    const float3 total = photon_warp_pairwise_sum(
+        photon_fast_lane_partial<use_ring>(&b, lane, &ring_partial));
+    const float3 ring_total = use_ring ? photon_warp_pairwise_sum(ring_partial) : zero_float3();
     if (int(lane) == src) {
       S = total;
+      R = ring_total;
     }
   }
   if (!pending) {
     return;
   }
   if (!coop && num_records > 0u) {
-    S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
-                                            photon_fast_sum_thread(&q, num_records);
+    S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential<use_ring>(&q, &R) :
+                                            photon_fast_sum_thread<use_ring>(&q, num_records, &R);
   }
   /* The subset's weight (exactly the sum without a subset). */
-  photon_gather_deferred_write(d, S * float(q.stride));
+  photon_gather_deferred_write<use_ring>(d, S * float(q.stride), R * float(q.stride));
+}
+
+ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private PhotonGatherDeferred *d)
+{
+  /* The same for every thread (a launch's constant). */
+  if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+    photon_gather_deferred_finish_impl<true>(d);
+  }
+  else {
+    photon_gather_deferred_finish_impl<false>(d);
+  }
 }
 
 /* --------------------------------------------------------------------------------------------
