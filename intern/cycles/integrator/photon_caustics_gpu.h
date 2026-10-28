@@ -301,6 +301,7 @@ class PhotonCausticsGPU {
   bool alloc_batch_output(size_t capacity);
   size_t pass_bytes_per_photon() const;
   bool device_has_memory(size_t bytes);
+  size_t device_spare_memory();
   static size_t batch_bytes_per_photon();
   void dump_pass(const KernelPhotonEmit &emit, size_t num_photons);
 

@@ -209,17 +209,19 @@ int PhotonCausticsGPU::max_maps() const
 
 bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
 {
-  if (memory_budget_ != 0 && memory_size() + bytes > memory_budget_) {
-    return false;
+  return device_spare_memory() >= bytes;
+}
+
+/* The memory photon memory may still take. It grows into the device's free memory where a pass
+ * needs it, beyond the photon budget (free / 4 at reservation, which sizes the maps per call and
+ * the map cache), and goes back to its reservation at the end of a view layer and in
+ * PathTrace::device_free() (free_growth(); M3.GF, gate review B-m2, D74 B). */
+size_t PhotonCausticsGPU::device_spare_memory()
+{
+  if (memory_budget_ != 0 && memory_size() >= memory_budget_) {
+    return 0;
   }
-  /* All photon memory together within the photon budget, the kernels' stack aside: the surface
-   * and volume maps, the pass and batch arrays, the map cache (M3.GF, gate review B-m2, D71). */
-  if (budget_ != 0 && memory_size() - launch_memory_ + bytes > budget_) {
-    LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes)
-              << " more photon memory doesn't fit in the photon budget of "
-              << string_human_readable_size(budget_);
-    return false;
-  }
+  const size_t budget_spare = (memory_budget_ != 0) ? memory_budget_ - memory_size() : SIZE_MAX;
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
@@ -234,14 +236,13 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
   /* And the memory of a denoiser that runs on this device when it runs (set_denoiser_room()): it
    * allocates it only then, after the passes grew (M3.GF, gate review B-m2). */
   const size_t reserve = total / 10 + room + denoiser_room_;
-  const bool has_memory = free > reserve && free - reserve >= bytes;
-  LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(bytes) << " more photon "
-            << "memory " << (has_memory ? "fits" : "doesn't fit") << " (free "
-            << string_human_readable_size(free) << ", kept free "
-            << string_human_readable_size(reserve) << ", of it "
+  const size_t spare = std::min((free > reserve) ? free - reserve : size_t(0), budget_spare);
+  LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(spare)
+            << " more photon memory fits (free " << string_human_readable_size(free)
+            << ", kept free " << string_human_readable_size(reserve) << ", of it "
             << string_human_readable_size(room) << " for the OptiX launches and "
             << string_human_readable_size(denoiser_room_) << " for the denoiser)";
-  return has_memory;
+  return spare;
 }
 
 bool PhotonCausticsGPU::alloc_pass_arrays(const size_t capacity)
