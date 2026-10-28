@@ -5321,9 +5321,39 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * kinds on the light segment leave camera paths only part of the light: they reach it by
          * light sampling and by BSDF sampling, as at any rough vertex. The share is the camera
          * side's light evaluation of the lobe's closure type over its plain sum, in which D
-         * cancels (up to the multiple importance weight), for the kept weight alike. */
-        photon_shade(
-            kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
+         * cancels (up to the multiple importance weight), for the kept weight alike. If the
+         * camera side sees the lobe as not sharp (M3.GF item 7, sharpback: the first vertex of a
+         * hit-only emitter's photon is always here), its own value weights it, as below, times
+         * that share; photon_sharp_camera_weight() leaves sd shaded from the camera side. */
+        if (!(sd.shader_flag & SD_HAS_LIGHT_PATH_NODE) &&
+            !(kernel_data.kernel_features & KERNEL_FEATURE_OSL_SHADING))
+        {
+          Spectrum camera_weight = zero_spectrum();
+          bool camera_rough = false;
+          if (photon_sharp_camera_weight(kg,
+                                         state,
+                                         &sd,
+                                         &camera_ray,
+                                         &isect,
+                                         rand_wavelength,
+                                         sharp_index,
+                                         sharp_set.signature,
+                                         wi,
+                                         D,
+                                         pdf,
+                                         &camera_weight,
+                                         &camera_rough))
+          {
+            weight = camera_weight;
+            if (camera_rough) {
+              weight_kept = weight;
+              glossy_share = 0.0f;
+            }
+          }
+        }
+        else {
+          photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
+        }
         photon_camera_side_sums(kg,
                                 &sd,
                                 wi,
