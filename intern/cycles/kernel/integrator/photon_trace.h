@@ -4707,6 +4707,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                       (light.is_world ? uint(PHOTON_FLAG_WORLD) : 0u);
   /* The kinds of camera ray that can carry the light of the current segment (PhotonRayKind). */
   uint kinds = light_kinds;
+  /* With Volume Caustics a camera path's Volume Scatter ray is a kind too (V), so photons also
+   * find objects only that ray sees (M3.GF, gate review A-n6); the kinds decide which interact. */
+  const uint trace_visibility = PHOTON_TRACE_VISIBILITY |
+                                (photon_kind_volume(kg) ? uint(PATH_RAY_VISIBILITY_VOLUME_SCATTER) :
+                                                          0u);
 
   for (int step = 0; step < PHOTON_MAX_PATH_STEPS; step++) {
     /* A degenerate sample can make the throughput non-finite; such a photon can't store anything
@@ -4716,7 +4721,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     }
 
     Intersection isect ccl_optional_struct_init;
-    const bool hit = scene_intersect(kg, &ray, PHOTON_TRACE_VISIBILITY, &isect);
+    const bool hit = scene_intersect(kg, &ray, trace_visibility, &isect);
 
 #ifdef __VOLUME__
     if (use_volumes) {

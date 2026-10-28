@@ -30,25 +30,16 @@ static_assert(sizeof(KernelPhoton) == 60,
  * without casters, so the caustics of every surface stay correct; M0 validated 0.8. */
 static constexpr float PHOTON_AIM_PROBABILITY_ALL = 0.8f;
 
-/* Objects that photons can hit: what scene_intersect() finds with the visibility of photon rays.
- * Lights are not traceable objects. */
-static bool photon_caustics_object_traced(const Object *object)
+/* Objects that photons can hit: what scene_intersect() finds with the visibility of photon rays,
+ * with Volume Caustics (`volume`) also objects visible only to Volume Scatter rays, which a camera
+ * path reaches after a scatter in a volume, where the cut applies (M3.GF, gate review A-n6:
+ * photon_trace()'s trace_visibility). Lights are not traceable objects. */
+static bool photon_caustics_object_traced(const Object *object, const bool volume)
 {
-  return object->is_traceable() &&
-         (object->get_visibility() & (PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
-                                      PATH_RAY_VISIBILITY_TRANSMIT));
-}
-
-/* Objects whose lobes the caustics cut can drop on a camera path (the photon-pass skip): those
- * photons can hit, and with Volume Caustics (`volume`) also those visible to Volume Scatter rays,
- * which a camera path reaches after a scatter in a volume, where the cut applies (M3.GF, gate
- * review A-n6). Photon rays don't test Volume Scatter visibility (PHOTON_TRACE_VISIBILITY), so an
- * object visible only to those rays stays out of the casters, bounds and emitters. */
-static bool photon_caustics_object_cut(const Object *object, const bool volume)
-{
-  return photon_caustics_object_traced(object) ||
-         (volume && object->is_traceable() &&
-          (object->get_visibility() & PATH_RAY_VISIBILITY_VOLUME_SCATTER));
+  const uint kinds = PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY |
+                     PATH_RAY_VISIBILITY_TRANSMIT |
+                     (volume ? uint(PATH_RAY_VISIBILITY_VOLUME_SCATTER) : 0u);
+  return object->is_traceable() && (object->get_visibility() & kinds);
 }
 
 /* An object's world bounds, motion included. With motion blur, Object::compute_bounds() samples
@@ -101,7 +92,9 @@ static void photon_caustics_world(const Scene *scene, PhotonCausticsSceneData &d
   data.world_radiance = isfinite_safe(radiance) ? radiance : 0.0f;
 }
 
-static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsSceneData &data)
+static void photon_caustics_scene_bounds(const Scene *scene,
+                                         const bool volume,
+                                         PhotonCausticsSceneData &data)
 {
   data.bounds_center = zero_float3();
   data.bounds_radius = 0.0f;
@@ -110,7 +103,7 @@ static void photon_caustics_scene_bounds(const Scene *scene, PhotonCausticsScene
 
   BoundBox bounds = BoundBox::empty;
   for (const Object *object : scene->objects) {
-    if (photon_caustics_object_traced(object)) {
+    if (photon_caustics_object_traced(object, volume)) {
       bounds.grow(photon_caustics_object_bounds(scene, object));
     }
   }
@@ -205,7 +198,7 @@ static bool photon_caustics_skip_enabled()
 
 /* The photon-pass skip (M3.T8-B): with nothing ticked, whether no material of an object photons
  * can hit (with Volume Caustics also of one visible to Volume Scatter rays,
- * photon_caustics_object_cut()) has a lobe that the caustics cut can drop under the roughness
+ * photon_caustics_object_traced()) has a lobe that the caustics cut can drop under the roughness
  * threshold
  * (Shader::photon_sharp_roughness: also Principled's dielectric specular and coat, and linked
  * roughness or weights, a wider set than automatic aiming's). Then no photon path can take a cut
@@ -220,7 +213,7 @@ static void photon_caustics_skip(const Scene *scene,
     return;
   }
   for (const Object *object : scene->objects) {
-    if (!photon_caustics_object_cut(object, params.use_volume)) {
+    if (!photon_caustics_object_traced(object, params.use_volume)) {
       continue;
     }
     for (const Node *node : object->get_geometry()->get_used_shaders()) {
@@ -253,7 +246,9 @@ static void photon_caustics_casters(const Scene *scene,
 {
   data.any_ticked = false;
   for (const Object *object : scene->objects) {
-    if (photon_caustics_object_traced(object) && photon_caustics_object_ticked(object)) {
+    if (photon_caustics_object_traced(object, params.use_volume) &&
+        photon_caustics_object_ticked(object))
+    {
       data.any_ticked = true;
       break;
     }
@@ -265,7 +260,7 @@ static void photon_caustics_casters(const Scene *scene,
 
   vector<KernelPhotonCaster> spheres;
   for (const Object *object : scene->objects) {
-    if (!photon_caustics_object_traced(object)) {
+    if (!photon_caustics_object_traced(object, params.use_volume)) {
       continue;
     }
     bool cast = photon_caustics_object_ticked(object);
@@ -451,7 +446,9 @@ static bool photon_caustics_lights(const Scene *scene,
  * emission estimate. The kernel reads a triangle's probability back from the same float CDF and
  * mixes a uniform pick into it, so the estimate only spends the photons, it can't bias them.
  * Textures, and whether a side emits at all, are accounted for per photon. */
-static void photon_caustics_mesh_emitters(const Scene *scene, PhotonCausticsSceneData &data)
+static void photon_caustics_mesh_emitters(const Scene *scene,
+                                          const bool volume,
+                                          PhotonCausticsSceneData &data)
 {
   data.mesh_emitters.clear();
   data.mesh_prims.clear();
@@ -463,7 +460,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene, PhotonCausticsScen
   size_t num_unrecorded = 0;
   for (const Object *object : scene->objects) {
     const Geometry *geometry = object->get_geometry();
-    if (!geometry || !geometry->is_mesh() || !photon_caustics_object_traced(object)) {
+    if (!geometry || !geometry->is_mesh() || !photon_caustics_object_traced(object, volume)) {
       continue;
     }
     const Mesh *mesh = static_cast<const Mesh *>(geometry);
@@ -685,12 +682,12 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
 {
   PhotonCausticsSceneData &data = params.scene;
   photon_caustics_world(scene, data);
-  photon_caustics_scene_bounds(scene, data);
+  photon_caustics_scene_bounds(scene, params.use_volume, data);
   photon_caustics_casters(scene, params, data);
   photon_caustics_skip(scene, params, data);
   bool any_light_reaching = false;
   const bool any_light_cast = photon_caustics_lights(scene, data, any_light_reaching);
-  photon_caustics_mesh_emitters(scene, data);
+  photon_caustics_mesh_emitters(scene, params.use_volume, data);
   photon_caustics_volumes(scene, data);
   photon_caustics_shading(scene, data);
 
