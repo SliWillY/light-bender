@@ -309,9 +309,8 @@ PassInfo Pass::get_info(const PassType type,
       pass_info.use_filter = false;
       break;
     case PASS_PHOTON_ADAPTIVE:
-      /* Caustic photons under Noise Threshold (M3.GF): the ring's expected variance and value, the
-       * samples that measured them, and the photon light the stop test leaves out. */
-      pass_info.num_components = 4;
+      /* Caustic photons under Noise Threshold (M3.GF): the photon light the stop test leaves out. */
+      pass_info.num_components = 1;
       pass_info.use_filter = false;
       break;
 

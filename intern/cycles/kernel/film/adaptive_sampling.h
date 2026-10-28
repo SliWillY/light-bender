@@ -60,30 +60,18 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
 
   /* The per pixel error as seen in section 2.1 of
    * "A hierarchical automatic stopping condition for Monte Carlo global illumination" */
-  float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
-                           intensity_scale;
+  const float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
+                                 intensity_scale;
   float intensity = (I.x + I.y + I.z) * intensity_scale;
 
-  /* Light Bender (D63), M3.GF item 10 (D74, methods (a) and (b)): while caustic photons render,
-   * their light cancels in I - A (photon_film_write_combined()) and the pass holds it (w, summed
-   * over RGB), so it leaves the intensity too. In their place the photon part takes its expected
-   * noise and light per sample from the ring around the gathers of the pixel's first samples
-   * (PhotonGatherRing: x the summed expected variance, y the summed expected value, z the samples
-   * that measured them), scaled to the pixel's samples: sqrt(2 / pi) sigma for the difference, as
-   * for a Gaussian, in quadrature with the path-traced difference. The stopping time then doesn't
-   * follow the photon values (with stock's test a pixel whose gathers had found no photon yet
-   * looked converged and stopped, and dim photon light read dark). */
+  /* Light Bender (D63), M3.GF item 10 (D74, method (a)): while caustic photons render, their light
+   * cancels in I - A (photon_film_write_combined()) and the pass holds it, summed over RGB, so it
+   * leaves the intensity too: the test sees the path-traced light and its noise only. The stopping
+   * time then doesn't follow the photon values; with stock's test a pixel whose gathers had found
+   * no photon yet looked converged and stopped, and dim photon light read dark. */
   if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
-    const float4 photon = kernel_read_pass_float4(buffer + kernel_data.film.pass_photon_adaptive);
-    float sum = I.x + I.y + I.z - photon.w;
-    if (photon.z > 0.0f && (photon.x > 0.0f || photon.y > 0.0f)) {
-      const float scale = sample / photon.z;
-      const float photon_difference = 0.7978846f * sqrtf(photon.x * scale) *
-                                      intensity_scale;
-      error_difference = sqrtf(sqr(error_difference) + sqr(photon_difference));
-      sum += photon.y * scale;
-    }
-    intensity = fmaxf(sum * intensity_scale, 0.0f);
+    const float photon = kernel_read_pass_float(buffer + kernel_data.film.pass_photon_adaptive);
+    intensity = fmaxf((I.x + I.y + I.z - photon) * intensity_scale, 0.0f);
   }
 
   /* Anything with R+G+B > 1 is highly exposed - even in sRGB it's a range that

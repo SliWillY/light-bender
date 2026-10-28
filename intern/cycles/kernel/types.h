@@ -482,10 +482,9 @@ enum PassType {
    * When reading this pass, it is converted to majorant transmittance */
   PASS_VOLUME_MAJORANT,
   PASS_VOLUME_MAJORANT_SAMPLE_COUNT,
-  /* Caustic photon pass under Noise Threshold (M3.GF, internal): per pixel the expected variance
-   * and value of the photon light from the ring around the gathers of its first samples, their
-   * number (PhotonGatherRing), and the photon light written to Combined, summed over RGB, which
-   * the stop test leaves out (photon_film_write_combined()). */
+  /* Caustic photon pass under Noise Threshold (M3.GF, internal): per pixel the photon light
+   * written to Combined, summed over RGB, which the stop test leaves out
+   * (photon_film_write_combined()). */
   PASS_PHOTON_ADAPTIVE,
   PASS_CATEGORY_DATA_END = 63,
 

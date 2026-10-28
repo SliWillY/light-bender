@@ -557,10 +557,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const bool use_passes)
 {
   const int mode = map->gather_mode;
-  /* The pixel's first samples under Noise Threshold also measure the ring around the disk
-   * (PhotonGatherRing), which photon_gather() does: also where the cells are empty, so that the
-   * sample counts. */
-  if (mode == PHOTON_GATHER_MODE_LEGACY || photon_adaptive_ring_sample(buffer)) {
+  if (mode == PHOTON_GATHER_MODE_LEGACY) {
     return false;
   }
   if (mode == PHOTON_GATHER_MODE_SKIP || !photon_grid_occupied(map, sd->P)) {
