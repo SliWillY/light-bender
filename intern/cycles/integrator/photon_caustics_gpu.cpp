@@ -1005,13 +1005,20 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         continue;
       }
       /* The pass stores more than the photon arrays hold: grow them for the pass's projected
-       * total and trace it again, if the device has the memory. */
+       * total and trace it again, if the device has the memory; if it hasn't, as far as nine
+       * tenths of the memory it has room for (D74 B), at least by a quarter, so the pass keeps
+       * more of its paths and grows this way at most once. */
       const double projected = double(num_stored + batch_stored) * double(num_paths) /
                                double(offset + work);
-      const size_t capacity = std::min(size_t(projected * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
+      size_t capacity = std::min(size_t(projected * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
       if (max_stored == 0 && capacity > capacity_ &&
-          device_has_memory((capacity - capacity_) * pass_bytes_per_photon()))
+          !device_has_memory((capacity - capacity_) * pass_bytes_per_photon()))
       {
+        const size_t fits = capacity_ +
+                            device_spare_memory() / 10 * 9 / pass_bytes_per_photon();
+        capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
+      }
+      if (max_stored == 0 && capacity > capacity_) {
         LOG_INFO << "Caustic photons (GPU): pass " << emit.pass << " stores about "
                  << size_t(projected) << " photons, more than the " << capacity_
                  << " the photon memory holds: grown to " << capacity << ", tracing it again";
