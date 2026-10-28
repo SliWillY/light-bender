@@ -577,9 +577,13 @@ void Film::update_passes(Scene *scene)
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
-    /* Light Bender (D63), M3.GF: while caustic photons render, the stop test's photon sums
-     * (PASS_PHOTON_ADAPTIVE, film_adaptive_sampling_convergence_check()). */
-    if (integrator->get_photon_caustics_params(scene->device).use) {
+    /* Light Bender (D63), M3.GF item 10 (D74): while caustic photons render, the photon light that
+     * the stop test leaves out (PASS_PHOTON_ADAPTIVE, film_adaptive_sampling_convergence_check()).
+     * CYCLES_PHOTON_NT_STOCK=1, a debug setting for measurements, keeps stock's test. */
+    const char *nt_stock = getenv("CYCLES_PHOTON_NT_STOCK");
+    if (integrator->get_photon_caustics_params(scene->device).use &&
+        !(nt_stock && atoi(nt_stock) != 0))
+    {
       add_auto_pass(scene, PASS_PHOTON_ADAPTIVE);
     }
   }
