@@ -353,8 +353,7 @@ struct PhotonGatherRing {
 
 /* Whether this sample of the pixel measures the ring: one of its first samples, by the pixel's
  * sample count (film_write_sample(); on the GPU a sample still in flight may count a later one). */
-ccl_device_inline bool photon_adaptive_ring_sample(KernelGlobals kg,
-                                                   const ccl_global float *ccl_restrict buffer)
+ccl_device_inline bool photon_adaptive_ring_sample(const ccl_global float *ccl_restrict buffer)
 {
   return kernel_data.film.pass_photon_adaptive != PASS_UNUSED &&
          __float_as_uint(buffer[kernel_data.film.pass_sample_count]) <=
@@ -473,8 +472,7 @@ ccl_device_inline float photon_plane_box_area(const float3 P,
  * tangent plane inside the cells less the disk; the disk's expected value is
  * Intensity sum(s) / A and, the photons being Poisson, its expected variance
  * Intensity^2 sum(s^2) / (A pi r^2). */
-ccl_device_inline void photon_gather_ring_write(KernelGlobals kg,
-                                                const ccl_global KernelPhotonMap *map,
+ccl_device_inline void photon_gather_ring_write(const ccl_global KernelPhotonMap *map,
                                                 const ccl_private PhotonGatherRing *ring,
                                                 const float3 P,
                                                 const float3 Ng,
@@ -1037,7 +1035,7 @@ ccl_photon_outline void integrate_surface_photon_gather_ring(
                                   photon_gather<false, true>(
                                       kg, state, sd, map, kern, camera, nullptr, &ring, throughput);
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, passes, buffer);
-  photon_gather_ring_write(kg, map, &ring, sd->P, sd->Ng, kern->radius_sq, buffer);
+  photon_gather_ring_write(map, &ring, sd->P, sd->Ng, kern->radius_sq, buffer);
 }
 
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
@@ -1085,7 +1083,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
-  if (photon_adaptive_ring_sample(kg, buffer)) {
+  if (photon_adaptive_ring_sample(buffer)) {
     integrate_surface_photon_gather_ring(
         kg, state, sd, map, &kern, &camera, &passes, use_passes, path_flag, throughput, buffer);
     return;
