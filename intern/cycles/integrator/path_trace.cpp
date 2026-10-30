@@ -639,14 +639,19 @@ enum PhotonTileSchedule {
   /* Each tile its own photon paths per pass and radii, from its own counts (before M3.T6F). */
   PHOTON_TILE_SCHEDULE_PER_TILE = 0,
   /* One schedule for the frame: the photon paths per pass of each interval, and with them the
-   * radii, as the first tile to reach the interval decided them. */
+   * radii, as the first tile to reach the interval decided them. The default (M3.GF-B). Its limit
+   * (gate review B-m1): a first tile that stops sampling early gives later tiles fewer photon
+   * paths per pass, so more noise there, never a wrong brightness. At 4K with 2048 px tiles on
+   * OptiX (M3.GF) a frame took 37.1 s against one tile's 28.0 s (28.2 s against 25.6 s with the
+   * caustic outside the first tile), every tile's caustic equal to one tile's within noise. */
   PHOTON_TILE_SCHEDULE_FRAME = 1,
   /* Each tile its own photon paths per pass, but the radii of the frame's schedule. */
   PHOTON_TILE_SCHEDULE_FRAME_RADIUS = 2,
   /* Every pass of a tiled frame traces Photons (M3.GF, gate review B-m1): the tile that would
    * decide an interval for the frame (the first, at the buffer's origin) can't tell whether later
    * tiles hold caustics, so a background first tile would set the floor for the frame's caustic
-   * tiles. The default. */
+   * tiles. A debug mode now: in the same measurement it took 119.3 s (75.3 s) and gained nothing
+   * measurable. */
   PHOTON_TILE_SCHEDULE_FULL = 3,
 };
 
@@ -654,8 +659,8 @@ static PhotonTileSchedule photon_tile_schedule()
 {
   static const PhotonTileSchedule schedule = []() {
     const char *value = getenv("CYCLES_PHOTON_TILE_SCHEDULE");
-    const int mode = value ? atoi(value) : int(PHOTON_TILE_SCHEDULE_FULL);
-    return (mode >= 0 && mode <= 3) ? PhotonTileSchedule(mode) : PHOTON_TILE_SCHEDULE_FULL;
+    const int mode = value ? atoi(value) : int(PHOTON_TILE_SCHEDULE_FRAME);
+    return (mode >= 0 && mode <= 3) ? PhotonTileSchedule(mode) : PHOTON_TILE_SCHEDULE_FRAME;
   }();
   return schedule;
 }
