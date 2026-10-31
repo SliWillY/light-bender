@@ -59,6 +59,17 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
  *   kernel (photon_gather_deferred_finish()), where the warp is converged and gathers it together,
  *   consecutive records in consecutive lanes (coalesced loads, and one heavy pixel no longer holds
  *   31 lanes idle); the others are gathered at once by their own thread.
+ * - Other receivers (Principled, rough reflection lobes, several closure normals: the general
+ *   gather, M3.VPF-B) without light passes or light groups, whose BSDF closures and their Fresnel
+ *   data fit PHOTON_GENERAL_MAX_SLOTS (no hair, no ramps, not a curve): a query whose cells hold
+ *   more than gather_coop_min records is deferred to the end of the kernel with a copy of what
+ *   photon_gather() reads of the receiver's ShaderData, and the warp gathers it together
+ *   (photon_general_sum_warp()): the lanes test 32 consecutive visited records with
+ *   photon_gather()'s tests, the records that pass ("candidates") are queued in order, and the
+ *   closures are evaluated for 32 candidates at once, so a warp step evaluates closures for 32
+ *   photons instead of for the one in five that pass the tests. Smaller queries are summed in
+ *   place by their own thread (photon_general_sum_thread()), the same way. The records visited
+ *   are photon_gather()'s, so the result differs from it only by float order.
  * - Other receivers gather in place with photon_gather().
  *
  * Both ways a query's sum is formed the same way (photon_fast_lane_partial()): record r of the
@@ -66,10 +77,19 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
  * sum in record order, and the 32 partials are added by a fixed pairwise tree. A thread forms the
  * tree with a stack (PhotonPairwiseSum), the warp by a butterfly of shuffles, which adds the same
  * pairs: so the bits don't depend on which warp a pixel's path lands in (the shading queue's order
- * varies from run to run), and the image stays the same from run to run. */
+ * varies from run to run), and the image stays the same from run to run. A general query's sum
+ * is formed alike over its candidates: candidate p (in the order of the records visited) goes to
+ * partial p mod 32. */
 
-/* A vertex's deferred Lambertian gather, in the kernel's per-thread slot (the kernel passes its
- * address as the kernel globals, which no GPU code reads: kernel/device/cuda/globals.h). */
+/* Most BSDF closures plus their Fresnel data a deferred general query carries (M3.VPF-B). */
+#  define PHOTON_GENERAL_MAX_SLOTS 8
+/* CYCLES_PHOTON_GATHER_MODE=7, a debug setting for timing and comparison: as AUTO, but general
+ * receivers gathered by photon_gather() as before M3.VPF-B. */
+#  define PHOTON_GATHER_MODE_GENERAL_OLD 7
+
+/* A vertex's deferred gather, in the kernel's per-thread slot (the kernel passes its address as
+ * the kernel globals, which no GPU code reads: kernel/device/cuda/globals.h): pending 1 for a
+ * Lambertian query, 2 for a general one. */
 struct PhotonGatherDeferred {
   int pending;
   int camera_above;
@@ -97,6 +117,19 @@ struct PhotonGatherDeferred {
   /* The random number of the query's subset (photon_gather_subset()), if its cells hold more than
    * the map's gather_cap records. */
   float subset_rand;
+  /* A general query (pending 2): what photon_general_term() reads of the receiver's ShaderData
+   * besides P and Ng, its BSDF closures in their order, then their Fresnel data; extra[i] is the
+   * slot of closure i's Fresnel data, -1 for none. */
+  float3 wi;
+  float3 sd_N;
+  int sd_type;
+  int sd_object;
+  int sd_shader_flag;
+  int has_rough;
+  int num_closure;
+  int num_slots;
+  signed char extra[PHOTON_GENERAL_MAX_SLOTS];
+  ShaderClosure closure[PHOTON_GENERAL_MAX_SLOTS];
 };
 
 /* The slot travels as the KernelGlobals pointer from integrator_shade_surface_photon() through the
@@ -236,12 +269,14 @@ ccl_device_forceinline void photon_fast_query_normals(ccl_private PhotonFastQuer
   q->bump = isequal(N, sd->N) ? 0 : ((sd->shader_flag & SD_USE_BUMP_MAP_CORRECTION) ? 2 : 1);
 }
 
-/* The record ranges of the gather's cells around q->P, in photon_gather()'s order, a slot seen
+/* The record ranges of the gather's cells around P, in photon_gather()'s order, a slot seen
  * before left empty. Returns the number of records. */
-ccl_device_forceinline uint photon_fast_query_ranges(ccl_private PhotonFastQuery *q)
+ccl_device_forceinline uint photon_cell_ranges(const ccl_global KernelPhotonMap *map,
+                                               const float3 P,
+                                               ccl_private uint *begin,
+                                               ccl_private uint *end)
 {
-  const ccl_global KernelPhotonMap *map = q->map;
-  const int3 lo = photon_grid_gather_corner(q->P, map->cell_size_inv);
+  const int3 lo = photon_grid_gather_corner(P, map->cell_size_inv);
   uint slots[8];
   uint total = 0;
 #  pragma unroll
@@ -254,11 +289,16 @@ ccl_device_forceinline uint photon_fast_query_ranges(ccl_private PhotonFastQuery
       seen |= (slots[j] == slot);
     }
     slots[i] = slot;
-    q->begin[i] = seen ? 0u : (map->cell_start[slot] & PHOTON_GRID_START_MASK);
-    q->end[i] = seen ? 0u : (map->cell_start[slot + 1] & PHOTON_GRID_START_MASK);
-    total += q->end[i] - q->begin[i];
+    begin[i] = seen ? 0u : (map->cell_start[slot] & PHOTON_GRID_START_MASK);
+    end[i] = seen ? 0u : (map->cell_start[slot + 1] & PHOTON_GRID_START_MASK);
+    total += end[i] - begin[i];
   }
   return total;
+}
+
+ccl_device_forceinline uint photon_fast_query_ranges(ccl_private PhotonFastQuery *q)
+{
+  return photon_cell_ranges(q->map, q->P, q->begin, q->end);
 }
 
 /* A photon's term in a Lambertian query's sum: photon_gather()'s tests, then power * cos(N) /
@@ -546,6 +586,495 @@ ccl_device_forceinline void photon_gather_deferred_write(const ccl_private Photo
                     d->buffer);
 }
 
+/* --------------------------------------------------------------------------------------------
+ * The general gather (M3.VPF-B; see the top of this file). */
+
+/* What photon_gather()'s tests of a record read of its query: passed by value. */
+struct PhotonGeneralTests {
+  float3 P;
+  float3 Ng;
+  float half_thickness;
+  float radius_sq;
+  int camera_above;
+  int has_rough;
+  const ccl_global KernelPhotonMap *map;
+  PhotonGatherBounces camera;
+};
+
+/* A general query: its tests, and its cells' record ranges with the subset it visits. */
+struct PhotonGeneralQuery {
+  PhotonGeneralTests t;
+  uint begin[8];
+  uint end[8];
+  uint stride;
+  uint offset;
+};
+
+/* The warp's copy of the general query it gathers, in shared memory: the query, a ShaderData
+ * holding what photon_general_term() reads of it (N, Ng, wi, type, object, shader_flag,
+ * num_closure; the other members are left unset) with its closures, the candidates' queue. */
+#  define PHOTON_GENERAL_VIEW_BYTES \
+    (offsetof(ShaderData, closure) + PHOTON_GENERAL_MAX_SLOTS * sizeof(ShaderClosure))
+#  define PHOTON_GENERAL_QUEUE 64
+struct PhotonGeneralShared {
+  PhotonGeneralQuery q;
+  int4 view[(PHOTON_GENERAL_VIEW_BYTES + 15) / 16];
+  uint queue[PHOTON_GENERAL_QUEUE];
+};
+
+/* Slots of sc's Fresnel data (closure_alloc_extra()), -1 for data the copy can't carry. */
+ccl_device_forceinline int photon_general_extra_slots(const ccl_private ShaderClosure *sc)
+{
+  if (!CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+    return 0;
+  }
+  size_t size = 0;
+  switch (((const ccl_private MicrofacetBsdf *)sc)->fresnel_type) {
+    case MicrofacetFresnel::NONE:
+    case MicrofacetFresnel::DIELECTRIC:
+      return 0;
+    case MicrofacetFresnel::DIELECTRIC_TINT:
+      size = sizeof(FresnelDielectricTint);
+      break;
+    case MicrofacetFresnel::CONDUCTOR:
+      size = sizeof(FresnelConductor);
+      break;
+    case MicrofacetFresnel::GENERALIZED_SCHLICK:
+      size = sizeof(FresnelGeneralizedSchlick);
+      break;
+    case MicrofacetFresnel::F82_TINT:
+      size = sizeof(FresnelF82Tint);
+      break;
+    default:
+      return -1;
+  }
+  return int((size + sizeof(ShaderClosure) - 1) / sizeof(ShaderClosure));
+}
+
+/* The slots a deferred query needs for sd's BSDF closures and their Fresnel data, -1 if one of
+ * them reads more than the copy holds (hair, ramps: data outside the closure, or ShaderData
+ * members photon_general_term() doesn't copy). */
+ccl_device_forceinline int photon_general_slots(const ccl_private ShaderData *sd)
+{
+  int num = 0;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF(sc->type)) {
+      continue;
+    }
+    if (sc->type == CLOSURE_BSDF_HAIR_CHIANG_ID || sc->type == CLOSURE_BSDF_HAIR_HUANG_ID ||
+        sc->type == CLOSURE_BSDF_PHONG_RAMP_ID || sc->type == CLOSURE_BSDF_DIFFUSE_RAMP_ID)
+    {
+      return -1;
+    }
+    const int extra = photon_general_extra_slots(sc);
+    if (extra < 0) {
+      return -1;
+    }
+    num += 1 + extra;
+  }
+  return num;
+}
+
+/* photon_gather()'s tests of a record before its closures, in its order: the disk, the same
+ * surface, a direction off the surface, the bounce limits and ray visibility of the receiver's
+ * diffuse and rough bounces. A record that passes is a candidate. */
+ccl_device_forceinline bool photon_general_test(KernelGlobals kg,
+                                                const ccl_private PhotonGeneralTests &t,
+                                                const ccl_private KernelPhotonGPU &photon,
+                                                ccl_private bool *r_allow_diffuse,
+                                                ccl_private bool *r_allow_rough,
+                                                ccl_private float *r_cos_g)
+{
+  const float3 d = photon_record_P(photon) - t.P;
+  const float dist_sq = dot(d, d);
+  if (dist_sq > t.radius_sq) {
+    return false;
+  }
+  const float3 photon_N = photon_record_N(photon);
+  const float cos_n = dot(photon_N, t.Ng);
+  if (fabsf(cos_n) < 0.9f) {
+    return false;
+  }
+  const float3 photon_N_aligned = (cos_n < 0.0f) ? -photon_N : photon_N;
+  const float max_plane_distance = t.half_thickness +
+                                   sqrtf(dist_sq * len_squared(photon_N_aligned - t.Ng));
+  if (fabsf(dot(d, t.Ng)) > max_plane_distance) {
+    return false;
+  }
+  const float3 wo = photon_record_wi(photon);
+  const float cos_NgO = dot(t.Ng, wo);
+  const float cos_g = fabsf(cos_NgO);
+  if (cos_g <= 1e-4f) {
+    return false;
+  }
+  const bool receiver_transmits = (cos_NgO > 0.0f) != (t.camera_above != 0);
+  const PhotonRecordMeta meta = photon_record_meta(photon);
+  const bool allow_diffuse = photon_gather_bounces_allow(
+      kg,
+      t.map,
+      &t.camera,
+      meta,
+      receiver_transmits ? PHOTON_RECEIVER_TRANSMIT : PHOTON_RECEIVER_REFLECT);
+  const bool allow_rough = t.has_rough && !receiver_transmits &&
+                           photon_gather_bounces_allow(
+                               kg, t.map, &t.camera, meta, PHOTON_RECEIVER_GLOSSY);
+  *r_allow_diffuse = allow_diffuse;
+  *r_allow_rough = allow_rough;
+  *r_cos_g = cos_g;
+  return allow_diffuse || allow_rough;
+}
+
+/* Record k's term in the general query's sum: photon_gather()'s, from the receiver's closures in
+ * sd (the vertex's own, or the warp's copy). Out of line, so that the thread and the warp form
+ * every term with the same instructions. */
+ccl_device_noinline Spectrum photon_general_term(KernelGlobals kg,
+                                                 ccl_private ShaderData *sd,
+                                                 const PhotonGeneralTests t,
+                                                 const uint k)
+{
+  const KernelPhotonGPU photon = t.map->gpu_photons[k];
+  bool allow_diffuse;
+  bool allow_rough;
+  float cos_g;
+  if (!photon_general_test(kg, t, photon, &allow_diffuse, &allow_rough, &cos_g)) {
+    return zero_spectrum();
+  }
+  const float3 wo = photon_record_wi(photon);
+  Spectrum eval_all = zero_spectrum();
+  float pdf_all = 0.0f;
+  float pdf_diffuse = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (!CLOSURE_IS_BSDF(sc->type)) {
+      continue;
+    }
+    float pdf = 0.0f;
+    const Spectrum eval = bsdf_eval(kg, sd, sc, wo, &pdf);
+    if (pdf == 0.0f) {
+      continue;
+    }
+    eval_all += eval * sc->weight;
+    pdf_all += pdf * sc->sample_weight;
+    if (photon_closure_is_diffuse(sc->type) ?
+            (allow_diffuse && photon_closure_can_sample(sd, sc, wo)) :
+            (allow_rough && photon_closure_is_rough(kg, sc) &&
+             photon_rough_can_sample(sd, sc, wo)))
+    {
+      pdf_diffuse += pdf * sc->sample_weight;
+    }
+  }
+  if (pdf_diffuse == 0.0f) {
+    return zero_spectrum();
+  }
+  const Spectrum power = rgb_to_spectrum(photon_record_power(photon));
+  return eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power;
+}
+
+/* Whether record k of the query is a candidate. */
+ccl_device_forceinline bool photon_general_candidate(KernelGlobals kg,
+                                                     const ccl_private PhotonGeneralTests &t,
+                                                     const uint k)
+{
+  const KernelPhotonGPU photon = t.map->gpu_photons[k];
+  bool allow_diffuse;
+  bool allow_rough;
+  float cos_g;
+  return photon_general_test(kg, t, photon, &allow_diffuse, &allow_rough, &cos_g);
+}
+
+/* The query's sum formed by its own thread from sd: candidate p to partial p mod 32. */
+ccl_device_forceinline float3 photon_general_sum_thread(KernelGlobals kg,
+                                                        ccl_private ShaderData *sd,
+                                                        const ccl_private PhotonGeneralQuery *q,
+                                                        const uint num_records)
+{
+  PhotonPairwiseSum tree;
+  if (num_records <= 32u) {
+    /* At most one candidate per partial: the partial is 0 + its term, as its compensated sum
+     * gives it. */
+    uint p = 0;
+    uint base = 0;
+    for (int s = 0; s < 8; s++) {
+      const uint len = q->end[s] - q->begin[s];
+      for (uint k = q->begin[s] + photon_gather_subset_first(base, q->offset, q->stride, len);
+           k < q->end[s];
+           k += q->stride)
+      {
+        if (photon_general_candidate(kg, q->t, k)) {
+          photon_pairwise_push(&tree, p, zero_float3() + photon_general_term(kg, sd, q->t, k));
+          p++;
+        }
+      }
+      base += len;
+    }
+    return photon_pairwise_finish(&tree, p);
+  }
+  for (uint j = 0; j < 32u; j++) {
+    PhotonGatherSum sum;
+    photon_gather_sum_init(&sum);
+    uint rank = 0;
+    uint base = 0;
+    for (int s = 0; s < 8; s++) {
+      const uint len = q->end[s] - q->begin[s];
+      for (uint k = q->begin[s] + photon_gather_subset_first(base, q->offset, q->stride, len);
+           k < q->end[s];
+           k += q->stride)
+      {
+        if (photon_general_candidate(kg, q->t, k)) {
+          if ((rank & 31u) == j) {
+            photon_gather_sum_add(&sum, photon_general_term(kg, sd, q->t, k));
+          }
+          rank++;
+        }
+      }
+      base += len;
+    }
+    photon_pairwise_push(&tree, j, photon_gather_sum_get(&sum));
+  }
+  return tree.root;
+}
+
+/* The warp's sum of the query in sh (the whole warp calls it, converged): each step the lanes test
+ * 32 consecutive visited records, the candidates join the queue in visited order, and every 32
+ * queued candidates are evaluated at once, candidate p by lane p mod 32 into its partial. */
+ccl_device_forceinline float3 photon_general_sum_warp(KernelGlobals kg,
+                                                      ccl_private PhotonGeneralShared *sh,
+                                                      const uint lane)
+{
+  const uint full = 0xffffffffu;
+  const uint lanes_below = (1u << lane) - 1u;
+  ccl_private ShaderData *sd = (ccl_private ShaderData *)sh->view;
+  const PhotonGeneralTests t = sh->q.t;
+  const uint stride = sh->q.stride;
+  const uint step = 32u * stride;
+  PhotonGatherSum partial;
+  photon_gather_sum_init(&partial);
+  /* The queue: candidates head .. head + count - 1 (head a multiple of 32). */
+  uint head = 0;
+  uint count = 0;
+  uint base = 0;
+  for (int s = 0; s < 8; s++) {
+    const uint begin = sh->q.begin[s];
+    const uint end = sh->q.end[s];
+    const uint len = end - begin;
+    const uint skip = photon_gather_subset_first(base, sh->q.offset, stride, len);
+    base += len;
+    for (uint k0 = begin + skip; k0 < end; k0 += step) {
+      const uint k = k0 + stride * lane;
+      const bool candidate = (k < end) && photon_general_candidate(kg, t, k);
+      const uint ballot = __ballot_sync(full, candidate);
+      if (candidate) {
+        sh->queue[(head + count + __popc(ballot & lanes_below)) % PHOTON_GENERAL_QUEUE] = k;
+      }
+      count += __popc(ballot);
+      __syncwarp();
+      if (count >= 32u) {
+        const uint kk = sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE];
+        photon_gather_sum_add(&partial, photon_general_term(kg, sd, t, kk));
+        head += 32u;
+        count -= 32u;
+        __syncwarp();
+      }
+    }
+  }
+  if (lane < count) {
+    photon_gather_sum_add(
+        &partial, photon_general_term(kg, sd, t, sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE]));
+  }
+  return photon_warp_pairwise_sum(photon_gather_sum_get(&partial));
+}
+
+/* Lane src's deferred general query into the warp's shared copy (by lane src alone). */
+ccl_device_forceinline void photon_general_publish(const ccl_private PhotonGatherDeferred *d,
+                                                   ccl_private PhotonGeneralShared *sh)
+{
+  PhotonGeneralQuery &q = sh->q;
+  q.t.P = d->P;
+  q.t.Ng = d->Ng;
+  q.t.half_thickness = d->half_thickness;
+  q.t.radius_sq = d->radius_sq;
+  q.t.camera_above = d->camera_above;
+  q.t.has_rough = d->has_rough;
+  q.t.map = d->map;
+  q.t.camera = d->camera;
+  const uint num_records = photon_cell_ranges(d->map, d->P, q.begin, q.end);
+  const PhotonGatherSubset subset = photon_gather_subset(
+      num_records, d->map->gather_cap, d->subset_rand);
+  q.stride = subset.stride;
+  q.offset = subset.offset;
+  ccl_private ShaderData *sd = (ccl_private ShaderData *)sh->view;
+  sd->N = d->sd_N;
+  sd->Ng = d->Ng;
+  sd->wi = d->wi;
+  sd->type = d->sd_type;
+  sd->object = d->sd_object;
+  sd->shader_flag = d->sd_shader_flag;
+  sd->num_closure = d->num_closure;
+  for (int i = 0; i < d->num_slots; i++) {
+    sd->closure[i] = d->closure[i];
+  }
+  for (int i = 0; i < d->num_closure; i++) {
+    if (d->extra[i] >= 0) {
+      ((ccl_private MicrofacetBsdf *)&sd->closure[i])->fresnel = &sd->closure[d->extra[i]];
+    }
+  }
+}
+
+/* The warp's deferred general queries, one after another (the whole warp, converged). */
+ccl_device_forceinline void photon_general_finish(const ccl_private PhotonGatherDeferred *d,
+                                                  ccl_private PhotonGeneralShared *sh,
+                                                  const uint lane,
+                                                  const uint mask)
+{
+  KernelGlobals kg = photon_gather_deferred_globals((ccl_private PhotonGatherDeferred *)d);
+  float3 S = zero_float3();
+  uint stride = 1u;
+  for (uint m = mask; m != 0u; m &= m - 1u) {
+    const int src = __ffs(m) - 1;
+    if (int(lane) == src) {
+      photon_general_publish(d, sh);
+    }
+    __syncwarp();
+    const float3 total = photon_general_sum_warp(kg, sh, lane);
+    if (int(lane) == src) {
+      S = total;
+      stride = sh->q.stride;
+    }
+    __syncwarp();
+  }
+  if (d->pending == 2) {
+    /* The subset's weight (exactly the sum without a subset). */
+    photon_fast_write(d->map,
+                      d->inv_kernel_area,
+                      S * float(stride),
+                      one_spectrum(),
+                      d->throughput,
+                      d->visibility,
+                      d->path_flag,
+                      d->sample,
+                      d->pixel_index,
+                      d->buffer);
+  }
+}
+
+/* A general receiver's gather (photon_gather_cuda()): false where photon_gather() is to gather. */
+ccl_device_forceinline bool photon_gather_general_cuda(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    ccl_private ShaderData *sd,
+    const ccl_global KernelPhotonMap *map,
+    const ccl_private PhotonGatherBounces *camera,
+    ccl_global float *buffer,
+    const Spectrum throughput,
+    const uint32_t path_flag,
+    const int mode)
+{
+  if ((mode != PHOTON_GATHER_MODE_AUTO && mode != PHOTON_GATHER_MODE_WARP &&
+       mode != PHOTON_GATHER_MODE_THREAD) ||
+      (sd->type & PRIMITIVE_CURVE))
+  {
+    return false;
+  }
+  const int num_slots = photon_general_slots(sd);
+  if (num_slots < 0 || num_slots > PHOTON_GENERAL_MAX_SLOTS) {
+    return false;
+  }
+  /* As photon_gather(), with the gather's own radius under Radius per Pixel (M3.T8-B). */
+  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
+  PhotonGeneralQuery q;
+  q.t.P = sd->P;
+  q.t.Ng = sd->Ng;
+  q.t.half_thickness = kern.half_thickness + 1e-6f * reduce_max(fabs(sd->P));
+  q.t.radius_sq = kern.radius_sq;
+  q.t.camera_above = dot(sd->Ng, sd->wi) > 0.0f;
+  q.t.has_rough = photon_shader_has_rough(kg, sd);
+  q.t.map = map;
+  q.t.camera = *camera;
+  const uint num_records = photon_cell_ranges(map, sd->P, q.begin, q.end);
+  if (num_records == 0u) {
+    return true;
+  }
+  /* A subset of the records if they are too many (photon_gather_subset()). */
+  const bool capped = (map->gather_cap > 0u && num_records > map->gather_cap);
+  const float subset_rand = capped ? photon_gather_subset_rand(kg, state) : 0.0f;
+  const PhotonGatherSubset subset = photon_gather_subset(
+      num_records, map->gather_cap, subset_rand);
+  q.stride = subset.stride;
+  q.offset = subset.offset;
+  /* The warp gathers deferred queries only in whole warps (photon_gather_deferred_finish()). */
+  if ((blockDim.x & 31u) == 0u &&
+      (mode == PHOTON_GATHER_MODE_WARP ||
+       (mode == PHOTON_GATHER_MODE_AUTO && num_records > map->gather_coop_min)))
+  {
+    /* For the warp, at the end of the kernel. */
+    ccl_private PhotonGatherDeferred *d = photon_gather_deferred_slot(kg);
+    d->pending = 2;
+    d->camera_above = q.t.camera_above;
+    d->P = q.t.P;
+    d->Ng = q.t.Ng;
+    d->half_thickness = q.t.half_thickness;
+    d->radius_sq = q.t.radius_sq;
+    d->inv_kernel_area = kern.inv_kernel_area;
+    d->throughput = throughput;
+    d->map = map;
+    d->buffer = buffer;
+    d->path_flag = path_flag;
+    d->visibility = uint32_t(INTEGRATOR_STATE(state, path, visibility));
+    d->sample = INTEGRATOR_STATE(state, path, sample);
+    d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
+    d->camera = *camera;
+    d->subset_rand = subset_rand;
+    d->wi = sd->wi;
+    d->sd_N = sd->N;
+    d->sd_type = sd->type;
+    d->sd_object = sd->object;
+    d->sd_shader_flag = sd->shader_flag;
+    d->has_rough = q.t.has_rough;
+    /* The BSDF closures in their order, then their Fresnel data. */
+    int num_closure = 0;
+    for (int i = 0; i < sd->num_closure; i++) {
+      if (CLOSURE_IS_BSDF(sd->closure[i].type)) {
+        d->closure[num_closure++] = sd->closure[i];
+      }
+    }
+    int slot = num_closure;
+    for (int i = 0, c = 0; i < sd->num_closure; i++) {
+      const ccl_private ShaderClosure *sc = &sd->closure[i];
+      if (!CLOSURE_IS_BSDF(sc->type)) {
+        continue;
+      }
+      const int extra = photon_general_extra_slots(sc);
+      d->extra[c] = (extra > 0) ? (signed char)slot : (signed char)-1;
+      if (extra > 0) {
+        const ccl_private ShaderClosure *data =
+            (const ccl_private ShaderClosure *)((const ccl_private MicrofacetBsdf *)sc)->fresnel;
+        for (int e = 0; e < extra; e++) {
+          d->closure[slot++] = data[e];
+        }
+      }
+      c++;
+    }
+    d->num_closure = num_closure;
+    d->num_slots = slot;
+    return true;
+  }
+  /* Here, by this thread. */
+  const float3 S = photon_general_sum_thread(kg, sd, &q, num_records);
+  /* The subset's weight (exactly the sum without a subset). */
+  photon_fast_write(map,
+                    kern.inv_kernel_area,
+                    S * float(q.stride),
+                    one_spectrum(),
+                    throughput,
+                    uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                    path_flag,
+                    INTEGRATOR_STATE(state, path, sample),
+                    INTEGRATOR_STATE(state, path, render_pixel_index),
+                    buffer);
+  return true;
+}
+
 ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    ConstIntegratorState state,
                                    ccl_private ShaderData *sd,
@@ -556,7 +1085,8 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const uint32_t path_flag,
                                    const bool use_passes)
 {
-  const int mode = map->gather_mode;
+  const bool general_old = (map->gather_mode == PHOTON_GATHER_MODE_GENERAL_OLD);
+  const int mode = general_old ? int(PHOTON_GATHER_MODE_AUTO) : map->gather_mode;
   if (mode == PHOTON_GATHER_MODE_LEGACY) {
     return false;
   }
@@ -565,10 +1095,12 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
   }
   Spectrum weight;
   float3 lambert_N;
-  if (use_passes || mode == PHOTON_GATHER_MODE_EARLY ||
-      !photon_gather_lambertian(kg, sd, &weight, &lambert_N))
-  {
+  if (use_passes || mode == PHOTON_GATHER_MODE_EARLY) {
     return false;
+  }
+  if (!photon_gather_lambertian(kg, sd, &weight, &lambert_N)) {
+    return !general_old && photon_gather_general_cuda(
+                               kg, state, sd, map, camera, buffer, throughput, path_flag, mode);
   }
   PhotonFastQuery q;
   q.P = sd->P;
@@ -637,13 +1169,20 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
 
 /* The deferred Lambertian gathers of the warp, at the end of the kernel (every thread of the block
  * calls it). */
-ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private PhotonGatherDeferred *d)
+ccl_device_forceinline void photon_gather_deferred_finish(
+    const ccl_private PhotonGatherDeferred *d, ccl_private PhotonGeneralShared *shared)
 {
   const uint lane = threadIdx.x & 31u;
   const uint first = threadIdx.x - lane;
   const uint lanes = min(blockDim.x - first, 32u);
   const uint warp_mask = (lanes == 32u) ? 0xffffffffu : ((1u << lanes) - 1u);
-  const bool pending = d->pending != 0;
+  /* General queries, deferred only in whole warps (photon_gather_general_cuda()). */
+  const uint general_mask = __ballot_sync(warp_mask, d->pending == 2);
+  if (general_mask != 0u) {
+    photon_general_finish(d, shared + (threadIdx.x >> 5), lane, general_mask);
+  }
+  /* Lambertian queries. */
+  const bool pending = d->pending == 1;
   if (__ballot_sync(warp_mask, pending) == 0u) {
     return;
   }
@@ -724,6 +1263,9 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int work_size)
 {
   const int global_index = ccl_gpu_global_id_x();
+  /* Each warp's copy of the general query it gathers (photon_general_finish()). */
+  __shared__ int4
+      general_shared[GPU_KERNEL_BLOCK_NUM_THREADS / 32][(sizeof(PhotonGeneralShared) + 15) / 16];
 
   PhotonGatherDeferred deferred;
   deferred.pending = 0;
@@ -732,7 +1274,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_call(
         integrator_shade_surface(photon_gather_deferred_globals(&deferred), state, render_buffer));
   }
-  photon_gather_deferred_finish(&deferred);
+  photon_gather_deferred_finish(&deferred, (ccl_private PhotonGeneralShared *)general_shared);
 }
 ccl_gpu_kernel_postfix
 
