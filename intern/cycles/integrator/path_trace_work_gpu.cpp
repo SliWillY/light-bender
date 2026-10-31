@@ -1510,6 +1510,7 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
   alloc_work_memory();
   photon_caustics_->set_use_volume(
       (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
+  photon_caustics_->set_cancel_check(photon_cancel_check_);
   return photon_caustics_->trace_pass(
       emit, emitters_changed, num_paths, max_num_paths_, map, stats, cache);
 }

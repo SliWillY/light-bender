@@ -20,6 +20,7 @@ class DeviceScene;
 class Film;
 class PathTraceDisplay;
 class RenderBuffers;
+struct PhotonCancelCheck;
 
 class PathTraceWork {
  public:
@@ -182,6 +183,12 @@ class PathTraceWork {
   }
   /* Photon map used by the camera paths of the next samples (nullptr: none). */
   virtual void set_photon_map(const KernelPhotonMap * /*map*/) {}
+  /* The photon loop's cancel checks for the photon traces of the work (PathTrace, M3.VPF), or
+   * null. */
+  void photon_set_cancel_check(PhotonCancelCheck *check)
+  {
+    photon_cancel_check_ = check;
+  }
 
   /* Caustic photon pass on the device (the GPU's): the maps stay on the device, several per render
    * call, one for each sample (PhotonCausticsGPU). photon_pass_device() traces a pass,
@@ -352,6 +359,8 @@ class PathTraceWork {
   BufferParams effective_denoised_buffer_params_;
 
   const bool *cancel_requested_flag_ = nullptr;
+  /* The photon loop's cancel checks (photon_set_cancel_check()), or null. */
+  PhotonCancelCheck *photon_cancel_check_ = nullptr;
 };
 
 CCL_NAMESPACE_END

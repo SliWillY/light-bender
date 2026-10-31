@@ -215,6 +215,68 @@ struct PhotonPassGPUStats {
    * coarse (PHOTON_CACHE_COARSE). */
   int num_rebuilt = 0;
   bool rebuilt_coarse = false;
+  /* The trace stopped part way for a cancel (PhotonCancelCheck): the pass is abandoned, nothing of
+   * it is kept, used or counted (M3.VPF). */
+  bool cancelled = false;
+};
+
+/* Most photon paths traced between two cancel checks (M3.VPF): a pass of more paths is traced in
+ * chunks of at most this many and stops between them when a cancel is requested, so a camera move
+ * in the viewport waits for at most one chunk, not for a whole pass (PathTraceWorkCPU::
+ * trace_photons() checks far more often, every 1024 paths of a thread). 2^19: aimed paths in the
+ * bottle room with a Principled floor take about 62 ms per million on an RTX 4070 Ti, so a chunk
+ * of 2^20 took 65 ms; 2^19 about 33 ms. */
+static constexpr int PHOTON_CANCEL_CHUNK_PATHS = 1 << 19;
+/* The GPU trace's chunk: PHOTON_CANCEL_CHUNK_PATHS, or CYCLES_PHOTON_CANCEL_CHUNK=N paths (0: no
+ * limit, the batches as before M3.VPF; a debug setting, to measure the chunks' cost). */
+int photon_cancel_chunk_paths();
+
+/* The photon loop's cancel checks in a render work (M3.VPF; PathTrace::
+ * path_trace_photon_caustics(), PhotonCausticsGPU::trace_pass(), PathTraceWorkCPU::
+ * trace_photons()): whether a cancel is requested (PathTrace::cancel(), as the loop always read
+ * it), and the longest span of wall time in which a requested cancel isn't seen, logged per work.
+ * requested() is a check; restart() follows work that checked all along (the camera samples, a
+ * wave of CPU photon chunks); note() a span measured elsewhere (a CPU chunk on its thread). */
+struct PhotonCancelCheck {
+  const bool *flag = nullptr;
+  /* An interactive session (PhotonCausticsParams::interactive): the GPU's passes traced without
+   * round trips also stay within a chunk and wait for each group (PhotonCausticsGPU::
+   * trace_pass_fast()), so a cancel waits for at most one chunk there too. */
+  bool interactive = false;
+  double last = 0.0;
+  double longest = 0.0;
+  /* What the longest span was (a label of the check that ended it). */
+  const char *longest_what = "";
+  int num_checks = 0;
+
+  void begin(const bool *cancel_flag, const bool is_interactive, double now)
+  {
+    flag = cancel_flag;
+    interactive = is_interactive;
+    last = now;
+    longest = 0.0;
+    longest_what = "";
+    num_checks = 0;
+  }
+  /* A check, `what` the work since the last one. */
+  bool requested(double now, const char *what)
+  {
+    note(now - last, what);
+    last = now;
+    num_checks++;
+    return flag != nullptr && *flag;
+  }
+  void restart(double now)
+  {
+    last = now;
+  }
+  void note(double span, const char *what)
+  {
+    if (span > longest) {
+      longest = span;
+      longest_what = what;
+    }
+  }
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
@@ -293,6 +355,22 @@ class PhotonCausticsPass {
   void set_volume_budget_paths(const int num_paths)
   {
     volume_budget_paths_ = num_paths;
+  }
+  /* What update_volume_budget() and set_volume_budget_paths() change: a pass that is set up but
+   * not rendered (a cancel, M3.VPF) gives it back, so that the pass's next try sets the same budget
+   * (PathTrace::path_trace_photon_caustics()). */
+  struct VolumeBudgetState {
+    float store_probability = 1.0f;
+    int paths = 0;
+  };
+  VolumeBudgetState volume_budget_state() const
+  {
+    return {volume_store_probability_, volume_budget_paths_};
+  }
+  void set_volume_budget_state(const VolumeBudgetState &state)
+  {
+    volume_store_probability_ = state.store_probability;
+    volume_budget_paths_ = state.paths;
   }
 
   /* Take the photons of this pass and build the grid for gather radius `radius`. With

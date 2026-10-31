@@ -1199,6 +1199,32 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* The emitter arrays are uploaded before the work's first trace. */
   bool emitters_uploaded = false;
   PhotonPassGPUStats stats;
+  /* Cancel checks (M3.VPF): the loops below and the photon traces check for a cancel
+   * (PathTrace::cancel()) at least every PHOTON_CANCEL_CHUNK_PATHS paths, and stop: a pass whose
+   * trace stopped part way, or passes set up but not yet rendered, are abandoned. The longest span
+   * without a check is logged per work. The camera samples check on their own (restart()). */
+  photon_cancel_check_.begin(
+      &render_cancel_.is_requested, photon_caustics_params_.interactive, time_dt());
+  path_trace_work->photon_set_cancel_check(&photon_cancel_check_);
+  /* The volume budget's state before each pass of this work set its own (photon_last_volume_ and
+   * PhotonCausticsPass's), so that passes set up but not rendered give it back (below): a later
+   * work that goes on from the first of them sets the same budgets as without the cancel. */
+  struct PassBudgetState {
+    bool saved = false;
+    size_t last_volume = 0;
+    PhotonCausticsPass::VolumeBudgetState budget;
+  };
+  vector<PassBudgetState> pass_budget_states;
+  const auto save_pass_budget = [&](const int pass) {
+    const size_t k = size_t(pass - first_pass);
+    if (pass_budget_states.size() <= k) {
+      pass_budget_states.resize(k + 1);
+    }
+    if (!pass_budget_states[k].saved) {
+      pass_budget_states[k] = {
+          true, photon_last_volume_, photon_caustics_pass_.volume_budget_state()};
+    }
+  };
   /* The volume budget of a pass follows the volume photons its previous pass stored
    * (photon_last_volume_, one count for both devices, kept across works): each pass's map is built
    * (or a kept one added) before the next pass's budget is set, so a pass's volume photons don't
@@ -1206,7 +1232,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   for (int i = 0; map_on_device && i < num_samples;) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
-    if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
+    if (photon_cancel_check_.requested(time_dt(), "render call start") ||
+        path_trace_work->get_device()->have_error())
+    {
       break;
     }
     const double photon_start_time = time_dt();
@@ -1225,6 +1253,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         }
         else {
           pass_paths = photon_pass_paths(pass);
+          save_pass_budget(pass);
           photon_caustics_pass_.update_volume_budget(
               pass, pass_paths, max_volume_bounces, photon_last_volume_);
           emit = photon_caustics_pass_.emit_params(pass, sample, scene_seed, pass_paths);
@@ -1262,7 +1291,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             device_totals.accel_time += stats.accel_time;
             num_cached++;
             num_maps++;
-            if (render_cancel_.is_requested) {
+            if (photon_cancel_check_.requested(time_dt(), "kept map")) {
               break;
             }
             continue;
@@ -1295,6 +1324,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
           break;
         }
         emitters_uploaded = true;
+        if (stats.cancelled) {
+          /* Stopped part way for a cancel: abandoned (the render call ends below). */
+          break;
+        }
         traced_paths += trace_paths;
         if (first_auto) {
           /* The first radius from this pass's photons, for its map. */
@@ -1351,7 +1384,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         photon_caustics_dropped_logged_ = true;
       }
       num_maps++;
-      if (render_cancel_.is_requested) {
+      if (photon_cancel_check_.requested(time_dt(), "GPU pass end and grid")) {
         break;
       }
     }
@@ -1362,6 +1395,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     PhotonPassGPUStats fast_stats;
     const int num_good = path_trace_work->photon_finish_device_maps(fast_stats);
     if (path_trace_work->get_device()->have_error()) {
+      break;
+    }
+    /* finish_maps() waited for the passes traced without round trips: a check, and a cancel
+     * abandons the call's maps (not rendered). */
+    if (photon_cancel_check_.requested(time_dt(), "passes without round trips")) {
       break;
     }
     if (num_good < num_maps) {
@@ -1384,6 +1422,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     path_trace_work->photon_use_device_maps(
         start_sample + i, photon_footprint_per_radius(), photon_caustics_params_.interactive);
     path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
+    photon_cancel_check_.restart(time_dt());
     num_rendered += num_maps;
     num_calls++;
     i += num_maps;
@@ -1401,7 +1440,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
-    if (render_cancel_.is_requested || path_trace_work->get_device()->have_error()) {
+    if (photon_cancel_check_.requested(time_dt(), "pass start") ||
+        path_trace_work->get_device()->have_error())
+    {
       break;
     }
     const int sample = start_sample + i;
@@ -1409,6 +1450,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
 
     const double photon_start_time = time_dt();
     const int pass_paths = photon_pass_paths(pass);
+    save_pass_budget(pass);
     photon_caustics_pass_.update_volume_budget(
         pass, pass_paths, max_volume_bounces, photon_last_volume_);
     KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
@@ -1470,8 +1512,13 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       num_stored_volume += kept->map.volume_photons.size();
       num_cached++;
       photon_time += time_dt() - photon_start_time;
+      /* The kept map's grids built again: a check (a cancel abandons the pass, not rendered). */
+      if (photon_cancel_check_.requested(time_dt(), "kept map")) {
+        break;
+      }
       path_trace_work->photon_set_caustic_marking(count_pixels && pass <= mark_last_pass);
       path_trace_work->render_samples(statistics, sample, 1, sample_offset);
+      photon_cancel_check_.restart(time_dt());
       num_rendered++;
       continue;
     }
@@ -1493,11 +1540,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (emit.num_lights > 0) {
       num_capped_pass = path_trace_work->trace_photons(
           emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, paths_kept);
-      traced_paths += trace_paths;
     }
-    if (render_cancel_.is_requested) {
-      /* The photon trace stopped part way: no grid and no sample for this pass. */
+    if (photon_cancel_check_.requested(time_dt(), "CPU trace end")) {
+      /* The photon trace stopped part way: no grid and no sample for this pass, nothing of it
+       * counted. */
       break;
+    }
+    if (emit.num_lights > 0) {
+      traced_paths += trace_paths;
     }
     if (radius_auto && pass == 1) {
       /* The first radius from this pass's photons. */
@@ -1562,10 +1612,29 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       photon_cpu_cache_store(emit, trace_paths, radius, intensity_scale);
     }
     photon_time += time_dt() - photon_start_time;
+    /* The grid's build: a check (a cancel abandons the pass, not rendered; a map kept above is a
+     * whole pass, as good as tracing it again). */
+    if (photon_cancel_check_.requested(time_dt(), "CPU grid build")) {
+      break;
+    }
 
     path_trace_work->photon_set_caustic_marking(count_pixels && pass <= mark_last_pass);
     path_trace_work->render_samples(statistics, sample, 1, sample_offset);
+    photon_cancel_check_.restart(time_dt());
     num_rendered++;
+  }
+  /* Passes set up but not rendered (a cancel): the volume budget as after the last rendered pass
+   * (photon_last_volume_ and PhotonCausticsPass's state), so they count nowhere. */
+  if (size_t(num_rendered) < pass_budget_states.size() && pass_budget_states[num_rendered].saved) {
+    photon_last_volume_ = pass_budget_states[num_rendered].last_volume;
+    photon_caustics_pass_.set_volume_budget_state(pass_budget_states[num_rendered].budget);
+  }
+  path_trace_work->photon_set_cancel_check(nullptr);
+  if (photon_cancel_check_.num_checks > 0) {
+    LOG_INFO << "Caustic photons: longest span without a cancel check "
+             << string_printf("%.1f", 1000.0 * photon_cancel_check_.longest) << " ms ("
+             << photon_cancel_check_.longest_what << ") in the photon passes ("
+             << photon_cancel_check_.num_checks << " checks)";
   }
   path_trace_work->set_photon_map(nullptr);
   if (count_pixels) {

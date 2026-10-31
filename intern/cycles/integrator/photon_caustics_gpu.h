@@ -145,6 +145,13 @@ class PhotonCausticsGPU {
   {
     use_volume_ = use_volume;
   }
+  /* The photon loop's cancel checks (M3.VPF), or null: trace_pass() checks between its chunks of at
+   * most photon_cancel_chunk_paths() paths and abandons the pass on a cancel
+   * (PhotonPassGPUStats::cancelled). */
+  void set_cancel_check(PhotonCancelCheck *check)
+  {
+    cancel_check_ = check;
+  }
 
   /* Device memory in use, in bytes, with what the photon kernels' stack and local memory took. */
   size_t memory_size();
@@ -394,6 +401,9 @@ class PhotonCausticsGPU {
   bool pending_counted_ = false;
   KernelPhotonMap pending_map_;
   bool has_pending_ = false;
+  PhotonCancelCheck *cancel_check_ = nullptr;
+  /* trace_batch() stopped for a cancel between two launches of its batch. */
+  bool batch_cancelled_ = false;
   KernelPhotonEmit pending_emit_;
   int pending_num_paths_ = 0;
   int pending_max_batch_paths_ = 0;

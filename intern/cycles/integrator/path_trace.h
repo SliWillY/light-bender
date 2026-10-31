@@ -440,6 +440,8 @@ class PathTrace {
   size_t photon_cpu_cache_used_ = 0;
   KernelPhotonMap photon_cpu_cache_map_;
   size_t photon_last_volume_ = 0;
+  /* The photon loop's cancel checks in the current work (M3.VPF). */
+  PhotonCancelCheck photon_cancel_check_;
   /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;
    * the caustic pixels counted in interval 0 (-1: none counted yet); per interval the pixels active
    * after the filter that ended it (-1: no filter counted); the last pass of the last photon work;

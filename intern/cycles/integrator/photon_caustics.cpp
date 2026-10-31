@@ -1175,6 +1175,15 @@ void PhotonCausticsPass::set_map_radius(KernelPhotonMap &map, const float radius
   map.radius = radius;
 }
 
+int photon_cancel_chunk_paths()
+{
+  static const int chunk = [] {
+    const char *value = getenv("CYCLES_PHOTON_CANCEL_CHUNK");
+    return value ? std::max(atoi(value), 0) : PHOTON_CANCEL_CHUNK_PATHS;
+  }();
+  return chunk;
+}
+
 /* CYCLES_PHOTON_GATHER_CAP=K: at most K records per gather, 0 for no limit (debug setting, for
  * final renders and the viewport alike). -1 without it. */
 static int photon_gather_cap_override()

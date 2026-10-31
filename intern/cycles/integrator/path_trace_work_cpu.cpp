@@ -16,6 +16,7 @@
 
 #include "integrator/pass_accessor_cpu.h"
 #include "integrator/path_trace_display.h"
+#include "integrator/photon_caustics.h"
 
 #include "scene/scene.h"
 #include "session/buffers.h"
@@ -490,11 +491,19 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
   int wave = int(std::clamp(
       max_photons / (size_t(chunk_size) * max_photons_per_path), size_t(1), max_first_wave));
+  /* The photon loop's cancel checks (M3.VPF): each chunk checks before it starts, so a cancel waits
+   * for the chunks in flight, at most one per thread (noted, the longest); between waves the host
+   * work is a span of its own. */
+  PhotonCancelCheck *check = photon_cancel_check_;
   for (int first_chunk = 0; first_chunk < num_chunks;) {
+    if (check != nullptr && check->requested(time_dt(), "host work between CPU waves")) {
+      break;
+    }
     const int num_wave = min(wave, num_chunks - first_chunk);
     vector<vector<KernelPhoton>> chunk_photons(num_wave);
     /* Paths that the kernel ended with a full buffer and light left to store. */
     vector<int> chunk_num_capped(num_wave, 0);
+    vector<double> chunk_time(num_wave, 0.0);
 
     local_arena.execute([&]() {
       parallel_for(0, num_wave, [&](const int c) {
@@ -507,6 +516,7 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
         KernelPhoton path_photons[max_photons_per_path];
         vector<KernelPhoton> &out = chunk_photons[c];
 
+        const double chunk_start = time_dt();
         const int begin = (first_chunk + c) * chunk_size;
         const int end = min(begin + chunk_size, num_paths);
         for (int i = begin; i < end; i++) {
@@ -518,8 +528,13 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
             chunk_num_capped[c]++;
           }
         }
+        chunk_time[c] = time_dt() - chunk_start;
       });
     });
+    if (check != nullptr) {
+      check->note(*std::max_element(chunk_time.begin(), chunk_time.end()), "CPU trace chunk");
+      check->restart(time_dt());
+    }
     if (is_cancel_requested()) {
       break;
     }

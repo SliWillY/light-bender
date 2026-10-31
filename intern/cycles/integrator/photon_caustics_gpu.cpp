@@ -702,6 +702,14 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
 {
   r_num_stored = 0;
   r_output_full = false;
+  batch_cancelled_ = false;
+  /* A batch traced again (an image cache miss, a larger output): a cancel check between the two
+   * launches (M3.VPF); on a cancel the caller abandons the pass. */
+  const auto retry_cancelled = [&]() {
+    batch_cancelled_ = cancel_check_ != nullptr &&
+                       cancel_check_->requested(time_dt(), "GPU trace chunk, traced again");
+    return batch_cancelled_;
+  };
   KernelPhotonBatch &batch = *batch_.data();
   uint num_batch = 0;
   for (int attempt = 0;; attempt++) {
@@ -752,6 +760,9 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
                    "batch again";
       device_->image_load_requested_gpu(*queue_);
       stats.num_retraced++;
+      if (retry_cancelled()) {
+        return true;
+      }
       continue;
     }
     num_batch = counters[PHOTON_GPU_COUNTER_STORED];
@@ -772,6 +783,9 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       /* Larger batches may fit again from the next batch on. */
       batch_paths_limit_ = 0;
       stats.num_retraced++;
+      if (retry_cancelled()) {
+        return true;
+      }
       continue;
     }
     stats.num_capped += int(counters[PHOTON_GPU_COUNTER_CAPPED]);
@@ -975,8 +989,32 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   int batch_paths = min(min(num_paths, max_batch_paths),
                         (batch_paths_limit_ != 0) ? batch_paths_limit_ :
                                                     PHOTON_GPU_MAX_BATCH_PATHS);
+  /* At most a chunk's paths between two cancel checks (M3.VPF): a camera move in the viewport
+   * waits for one chunk, not for the whole pass. The batches' boundaries don't change the photons
+   * or their path order in the pass array, so neither the map nor the image. */
+  const int chunk = photon_cancel_chunk_paths();
+  if (chunk > 0) {
+    batch_paths = min(batch_paths, chunk);
+  }
 
   const double trace_start = time_dt();
+  /* What the span up to the next cancel check holds (PhotonCancelCheck). */
+  const char *span_what = "GPU pass setup";
+  /* A cancel check (M3.VPF). On a cancel the pass is abandoned: nothing of it is kept or used (no
+   * map is built from it, so it is neither cached nor counted), and nothing it would set for later
+   * passes is set (fast_ratio_, the pending map). */
+  const auto abandon = [&]() {
+    stats.cancelled = true;
+    has_pending_ = false;
+    pending_photons_ = 0;
+  };
+  const auto cancelled = [&](const char *what) {
+    if (cancel_check_ == nullptr || !cancel_check_->requested(time_dt(), what)) {
+      return false;
+    }
+    abandon();
+    return true;
+  };
   size_t num_stored = 0;
   for (bool done = false; !done;) {
     done = true;
@@ -985,17 +1023,28 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     stats.num_dropped = 0;
     stats.paths_kept = num_paths;
     for (int offset = 0; offset < num_paths;) {
+      /* A check before each batch, also before one traced again (the photon arrays or the
+       * batch output grown). */
+      if (cancelled(span_what)) {
+        return !device_->have_error();
+      }
+      span_what = "GPU trace chunk";
       const int work = min(num_paths - offset, batch_paths);
       size_t batch_stored = 0;
       bool output_full = false;
       if (!trace_batch(uint(offset), work, num_stored, stats, batch_stored, output_full)) {
         return false;
       }
+      if (batch_cancelled_) {
+        abandon();
+        return !device_->have_error();
+      }
       if (output_full) {
         /* The batch's output can't grow: fewer paths per batch from here on, also in the next
          * passes. */
         batch_paths = max(batch_paths / 2, PHOTON_GPU_MIN_BATCH_PATHS);
         batch_paths_limit_ = batch_paths;
+        span_what = "GPU trace chunk, batch output grown";
         stats.num_retraced++;
         continue;
       }
@@ -1019,6 +1068,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
       }
       if (max_stored == 0 && capacity > capacity_) {
+        /* The batch just traced, then the arrays grown: a check between them. */
+        if (cancelled("GPU trace chunk")) {
+          return !device_->have_error();
+        }
         LOG_INFO << "Caustic photons (GPU): pass " << emit.pass << " stores about "
                  << size_t(projected) << " photons, more than the " << capacity_
                  << " the photon memory holds: grown to " << capacity << ", tracing it again";
@@ -1026,6 +1079,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
           return false;
         }
         limit = capacity_;
+        span_what = "GPU trace chunk, photon arrays grown";
         stats.num_retraced++;
         done = false;
         break;
@@ -1086,6 +1140,14 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
                                                           PHOTON_GPU_MAX_BATCH_PATHS,
                               max_batch_paths,
                               PHOTON_GPU_FAST_MAX_PATHS});
+  /* In an interactive session a group holds at most a chunk's paths and is waited for when it is
+   * launched (flush_group()), so a cancel waits for at most one chunk (M3.VPF); a larger pass is
+   * traced synchronously in chunks. */
+  const bool bounded = cancel_check_ != nullptr && cancel_check_->interactive &&
+                       photon_cancel_chunk_paths() > 0;
+  if (bounded) {
+    batch_limit = std::min(batch_limit, photon_cancel_chunk_paths());
+  }
   const size_t want_counts = size_t(std::min(max_batch_paths, PHOTON_GPU_FAST_MAX_PATHS));
   if (path_counts_.data_size != 0 && path_counts_.data_size < want_counts && group_.empty() &&
       fast_maps_.empty() &&
@@ -1318,6 +1380,12 @@ void PhotonCausticsGPU::flush_group()
   num_groups_++;
   group_.clear();
   fast_enqueue_time_ += time_dt() - start;
+  if (cancel_check_ != nullptr && cancel_check_->interactive && photon_cancel_chunk_paths() > 0) {
+    /* Interactive (trace_pass_fast()): the group's kernels finish here, so the photon loop's next
+     * check comes after at most one chunk of GPU work, not after every group of the call
+     * (finish_maps()). */
+    queue_->synchronize();
+  }
 }
 
 int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
