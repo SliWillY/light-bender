@@ -1561,10 +1561,11 @@ int PathTraceWorkGPU::photon_max_device_maps() const
 }
 
 void PathTraceWorkGPU::photon_use_device_maps(const int first_sample,
-                                              const float footprint_per_radius)
+                                              const float footprint_per_radius,
+                                              const bool interactive)
 {
   if (photon_caustics_) {
-    photon_caustics_->use_maps(first_sample, footprint_per_radius);
+    photon_caustics_->use_maps(first_sample, footprint_per_radius, interactive);
   }
 }
 

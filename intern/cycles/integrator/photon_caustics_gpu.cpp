@@ -2700,7 +2700,9 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   return !device_->have_error();
 }
 
-void PhotonCausticsGPU::use_maps(const int first_sample, const float footprint_per_radius)
+void PhotonCausticsGPU::use_maps(const int first_sample,
+                                 const float footprint_per_radius,
+                                 const bool interactive)
 {
   /* The CUDA photon kernels' gather (debug settings: PhotonGatherMode, and the fewest records of a
    * query that its warp gathers together). */
@@ -2716,7 +2718,9 @@ void PhotonCausticsGPU::use_maps(const int first_sample, const float footprint_p
     maps_.data()[i].gather_mode = gather_mode;
     maps_.data()[i].gather_coop_min = gather_coop_min;
     /* The gather's subset (photon_gather_subset()), as the CPU's map has it. */
-    maps_.data()[i].gather_cap = PhotonCausticsPass::gather_cap(maps_.data()[i].num_photons);
+    maps_.data()[i].gather_cap = PhotonCausticsPass::gather_cap(maps_.data()[i].num_photons,
+                                                                interactive);
+    PhotonCausticsPass::log_gather_cap(maps_.data()[i], interactive);
     /* Radius per Pixel (M3.T8-B), from the map's gather radius, as the CPU's map has it. */
     PhotonCausticsPass::set_map_footprint_radius(maps_.data()[i], footprint_per_radius);
   }

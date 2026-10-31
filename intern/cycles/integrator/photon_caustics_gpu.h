@@ -105,7 +105,8 @@ class PhotonCausticsGPU {
    * KernelPhotonMap::footprint_radius_scale). */
   void begin_maps();
   bool build_map(PhotonPassGPUStats &stats);
-  void use_maps(int first_sample, float footprint_per_radius);
+  /* `interactive`: the maps' gather cap (PhotonCausticsPass::gather_cap()). */
+  void use_maps(int first_sample, float footprint_per_radius, bool interactive);
   /* Passes traced without host round trips (trace_pass()): their counters are read back once,
    * here, before use_maps(). Returns how many of the call's maps are good: from the first such pass
    * that needed the synchronous trace (its photons didn't fit the room estimated for them, or its

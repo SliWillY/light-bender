@@ -126,6 +126,10 @@ struct PhotonCausticsParams {
    * never renders a pass twice (a Persistent Data re-render re-syncs the scene: a new generation),
    * so it keeps no maps and takes no memory for them. */
   bool use_cache = true;
+  /* An interactive (viewport) session, not a final render (Session, !background): a gather then
+   * visits at most PHOTON_GATHER_CAP_MIN records whatever the map (PhotonCausticsPass::
+   * gather_cap(), M3.VPF), so a redraw's gathers cost a bounded time per pixel. */
+  bool interactive = false;
 };
 
 /* The photon map cache (M3 design §3): the maps of a scene state's first passes are kept, so a
@@ -154,7 +158,13 @@ int photon_caustics_cache_max_passes();
  * from 16 times its distance, against at most 1% in the usual view (records_per_query.py). A
  * gather then visits a stratified subset of at most the larger of PHOTON_GATHER_CAP_MIN records
  * and 1 / PHOTON_GATHER_CAP_SHARE of the pass's surface photons, unbiased, so that a pixel near
- * such a caustic costs about as much as one in a bright caustic seen up close. */
+ * such a caustic costs about as much as one in a bright caustic seen up close.
+ * In interactive sessions the cap is PHOTON_GATHER_CAP_MIN whatever the map (M3.VPF): a share of
+ * the map grows with Photons and with automatic aiming (5.6x the stored photons in the bottle
+ * room), so it bounded work per query relative to the map, not time per redraw (M3.VP: a far
+ * Principled floor at 10M visited up to 87k records per gather, 796 ms per redraw). A fixed number
+ * bounds a redraw by its gathering pixels whatever Photons, aiming, distance or divider; final
+ * renders keep the share (bit-identical). */
 static constexpr int PHOTON_GATHER_CAP_MIN = 4096;
 static constexpr size_t PHOTON_GATHER_CAP_SHARE = 32;
 
@@ -303,9 +313,13 @@ class PhotonCausticsPass {
    * (photon_grid_gather_corner()); on the CPU the volume grid's cells are larger still. */
   static void set_map_gather_radius(KernelPhotonMap &map, float radius);
   /* The most records a surface gather of a map with num_surface surface photons visits
-   * (KernelPhotonMap::gather_cap, photon_gather_subset()): PHOTON_GATHER_CAP_SHARE's share of the
-   * map, at least PHOTON_GATHER_CAP_MIN. */
-  static uint gather_cap(size_t num_surface);
+   * (KernelPhotonMap::gather_cap, photon_gather_subset()): in a final render
+   * PHOTON_GATHER_CAP_SHARE's share of the map, at least PHOTON_GATHER_CAP_MIN; in an interactive
+   * session PHOTON_GATHER_CAP_MIN whatever the map (M3.VPF). CYCLES_PHOTON_GATHER_CAP overrides
+   * both. */
+  static uint gather_cap(size_t num_surface, bool interactive);
+  /* Log the gather cap of a map a render call uses (one line per map, M3.VPF). */
+  static void log_gather_cap(const KernelPhotonMap &map, bool interactive);
 
   /* A copy of the map built last (build()), its pointers into `r_map`'s arrays. */
   void copy_map(PhotonCausticsHostMap &r_map) const;
@@ -339,6 +353,8 @@ class PhotonCausticsPass {
   bool casters_selected_ = false;
   /* Intensity (PhotonCausticsParams), before a pass's scale (build()). */
   float intensity_ = 1.0f;
+  /* PhotonCausticsParams::interactive: the gather cap of the maps build() builds. */
+  bool interactive_ = false;
   /* The world among the emitters, and its background light (KernelPhotonEmit). */
   int world_emitter_ = -1;
   int world_light_ = LAMP_NONE;

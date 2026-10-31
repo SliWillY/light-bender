@@ -1381,7 +1381,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (num_maps == 0) {
       continue;
     }
-    path_trace_work->photon_use_device_maps(start_sample + i, photon_footprint_per_radius());
+    path_trace_work->photon_use_device_maps(
+        start_sample + i, photon_footprint_per_radius(), photon_caustics_params_.interactive);
     path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
     num_rendered += num_maps;
     num_calls++;
@@ -1446,6 +1447,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         PhotonCausticsPass::set_map_footprint_radius(photon_cpu_cache_map_,
                                                      photon_footprint_per_radius());
         path_trace_work->set_photon_map(&photon_cpu_cache_map_);
+        PhotonCausticsPass::log_gather_cap(photon_cpu_cache_map_,
+                                           photon_caustics_params_.interactive);
       }
       else {
         photon_caustics_buffer_.clear();
@@ -1457,6 +1460,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         photon_caustics_pass_.build(photon_caustics_buffer_, radius, kept->intensity_scale);
         photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
         path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
+        PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
+                                           photon_caustics_params_.interactive);
       }
       photon_last_volume_ = kept->num_volume;
       min_volume_store_probability = min(min_volume_store_probability,
@@ -1544,6 +1549,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale);
     photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
+    PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
+                                       photon_caustics_params_.interactive);
     photon_last_volume_ = photon_caustics_pass_.kernel_map()->num_volume_photons;
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
     if (photon_last_volume_ != 0) {
