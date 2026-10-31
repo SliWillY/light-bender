@@ -145,9 +145,9 @@ class PhotonCausticsGPU {
   {
     use_volume_ = use_volume;
   }
-  /* The photon loop's cancel checks (M3.VPF), or null: trace_pass() checks between its chunks of at
-   * most photon_cancel_chunk_paths() paths and abandons the pass on a cancel
-   * (PhotonPassGPUStats::cancelled). */
+  /* The photon loop's cancel checks (M3.VPF), or null: trace_pass() checks between its batches, in
+   * an interactive session chunks of at most photon_cancel_chunk_paths() paths, and abandons the
+   * pass on a cancel (PhotonPassGPUStats::cancelled). */
   void set_cancel_check(PhotonCancelCheck *check)
   {
     cancel_check_ = check;

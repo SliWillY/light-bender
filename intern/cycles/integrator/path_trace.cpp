@@ -1200,7 +1200,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   bool emitters_uploaded = false;
   PhotonPassGPUStats stats;
   /* Cancel checks (M3.VPF): the loops below and the photon traces check for a cancel
-   * (PathTrace::cancel()) at least every PHOTON_CANCEL_CHUNK_PATHS paths, and stop: a pass whose
+   * (PathTrace::cancel()), in an interactive session at least every PHOTON_CANCEL_CHUNK_PATHS
+   * paths (final renders between their batches), and stop: a pass whose
    * trace stopped part way, or passes set up but not yet rendered, are abandoned. The longest span
    * without a check is logged per work. The camera samples check on their own (restart()). */
   photon_cancel_check_.begin(

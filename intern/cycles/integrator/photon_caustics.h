@@ -220,9 +220,11 @@ struct PhotonPassGPUStats {
   bool cancelled = false;
 };
 
-/* Most photon paths traced between two cancel checks (M3.VPF): a pass of more paths is traced in
- * chunks of at most this many and stops between them when a cancel is requested, so a camera move
- * in the viewport waits for at most one chunk, not for a whole pass (PathTraceWorkCPU::
+/* Most photon paths traced between two cancel checks in an interactive session (M3.VPF): a pass of
+ * more paths is traced in chunks of at most this many and stops between them when a cancel is
+ * requested, so a camera move in the viewport waits for at most one chunk, not for a whole pass.
+ * Final renders trace memory-sized batches (M3.VPF-B: a chunk costs its launch's tail and a round
+ * trip, and their cancel is bounded per work); the CPU's (PathTraceWorkCPU::
  * trace_photons() checks far more often, every 1024 paths of a thread). 2^19: aimed paths in the
  * bottle room with a Principled floor take about 62 ms per million on an RTX 4070 Ti, so a chunk
  * of 2^20 took 65 ms; 2^19 about 33 ms. */
@@ -239,9 +241,9 @@ int photon_cancel_chunk_paths();
  * wave of CPU photon chunks); note() a span measured elsewhere (a CPU chunk on its thread). */
 struct PhotonCancelCheck {
   const bool *flag = nullptr;
-  /* An interactive session (PhotonCausticsParams::interactive): the GPU's passes traced without
-   * round trips also stay within a chunk and wait for each group (PhotonCausticsGPU::
-   * trace_pass_fast()), so a cancel waits for at most one chunk there too. */
+  /* An interactive session (PhotonCausticsParams::interactive): the GPU traces a pass in chunks
+   * (PhotonCausticsGPU::trace_pass()), and its passes traced without round trips also stay within
+   * a chunk and wait for each group (trace_pass_fast()): a cancel waits for at most one chunk. */
   bool interactive = false;
   double last = 0.0;
   double longest = 0.0;

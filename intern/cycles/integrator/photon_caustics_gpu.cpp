@@ -989,10 +989,17 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   int batch_paths = min(min(num_paths, max_batch_paths),
                         (batch_paths_limit_ != 0) ? batch_paths_limit_ :
                                                     PHOTON_GPU_MAX_BATCH_PATHS);
-  /* At most a chunk's paths between two cancel checks (M3.VPF): a camera move in the viewport
-   * waits for one chunk, not for the whole pass. The batches' boundaries don't change the photons
-   * or their path order in the pass array, so neither the map nor the image. */
-  const int chunk = photon_cancel_chunk_paths();
+  /* In an interactive session at most a chunk's paths between two cancel checks (M3.VPF): a camera
+   * move in the viewport waits for one chunk, not for the whole pass. The batches' boundaries
+   * don't change the photons or their path order in the pass array, so neither the map nor the
+   * image.
+   * Final renders keep their memory-sized batches (M3.VPF-B): each batch costs a host round trip
+   * and the tail of its launch, where the GPU runs out of paths while the slowest ones finish
+   * (about 0.56 ms per 2^19-path chunk at 10M paths, 8% of the trace), which no queueing ahead
+   * hides on one in-order queue; their cancel is bounded per work (M4 core's GF). */
+  const int chunk = (cancel_check_ != nullptr && cancel_check_->interactive) ?
+                        photon_cancel_chunk_paths() :
+                        0;
   if (chunk > 0) {
     batch_paths = min(batch_paths, chunk);
   }
