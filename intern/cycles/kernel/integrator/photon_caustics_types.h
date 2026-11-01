@@ -113,6 +113,12 @@ struct KernelPhoton {
    * from (object ray visibility), as PHOTON_FLAG_NO_REFLECT_RECEIVER for a diffuse one. In what
    * was padding, so the record stays 60 bytes. */
   uint8_t no_glossy_receiver;
+  /* 1 if the power came straight from what the cut removes at the photon's last scattering
+   * vertex (M3.IQF): only such light counts in a rough reflection lobe's share of the gather,
+   * since a camera path that leaves a rough lobe finds the rest at that vertex or beyond
+   * (photon_trace.h, throughput_cont). 0 on receivers without a rough lobe, and for volume
+   * photons. In what was padding. */
+  uint8_t direct;
 };
 
 static_assert(sizeof(KernelPhoton) == 60, "CPU photon records are 60 bytes");
@@ -144,14 +150,21 @@ struct ccl_align(16) KernelPhotonGPU {
   uint power;
   uint light_flags;
   /* Diffuse, glossy, transmission, transparent and volume counts, 6 bits each from the bottom,
-   * and KernelPhoton::no_glossy_receiver in bit 30 (PHOTON_RECORD_NO_GLOSSY_RECEIVER). */
+   * KernelPhoton::no_glossy_receiver in bit 30 (PHOTON_RECORD_NO_GLOSSY_RECEIVER) and
+   * KernelPhoton::direct in bit 31 (PHOTON_RECORD_DIRECT). */
   uint bounces;
 };
 
 static_assert(sizeof(KernelPhotonGPU) == 32, "GPU photon records are 32 bytes");
 
-/* KernelPhotonGPU::bounces: KernelPhoton::no_glossy_receiver (M3.T8). */
+/* KernelPhotonGPU::bounces: KernelPhoton::no_glossy_receiver (M3.T8), KernelPhoton::direct
+ * (M3.IQF). */
 #define PHOTON_RECORD_NO_GLOSSY_RECEIVER (1u << 30)
+#define PHOTON_RECORD_DIRECT (1u << 31)
+
+/* A photon's direct or other part (KernelPhoton::direct) at most this share of its full
+ * throughput is rounding (contracted multiply-adds): it joins the other part, in one record. */
+#define PHOTON_DIRECT_RESIDUE 1e-5f
 
 #define PHOTON_RECORD_BOUNCE_BITS 6
 #define PHOTON_RECORD_BOUNCE_MAX ((1 << PHOTON_RECORD_BOUNCE_BITS) - 1)
@@ -230,7 +243,8 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
                    (uint(min(int(photon.transparent_bounce), PHOTON_RECORD_BOUNCE_MAX))
                     << (3 * bits)) |
                    (uint(min(int(photon.volume_bounce), PHOTON_RECORD_BOUNCE_MAX)) << (4 * bits)) |
-                   (photon.no_glossy_receiver ? PHOTON_RECORD_NO_GLOSSY_RECEIVER : 0u);
+                   (photon.no_glossy_receiver ? PHOTON_RECORD_NO_GLOSSY_RECEIVER : 0u) |
+                   (photon.direct ? PHOTON_RECORD_DIRECT : 0u);
   return record;
 }
 
@@ -279,8 +293,9 @@ struct PhotonRecordMeta {
   int transparent_bounce;
   int volume_bounce;
   uint light_flags;
-  /* KernelPhoton::no_glossy_receiver (M3.T8). */
+  /* KernelPhoton::no_glossy_receiver (M3.T8), KernelPhoton::direct (M3.IQF). */
   bool no_glossy_receiver;
+  bool direct;
 };
 
 ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPhoton &photon)
@@ -293,6 +308,7 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.volume_bounce = int(photon.volume_bounce);
   meta.light_flags = photon.light_flags;
   meta.no_glossy_receiver = photon.no_glossy_receiver != 0;
+  meta.direct = photon.direct != 0;
   return meta;
 }
 
@@ -308,6 +324,7 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.volume_bounce = int((record.bounces >> (4 * bits)) & mask);
   meta.light_flags = record.light_flags;
   meta.no_glossy_receiver = (record.bounces & PHOTON_RECORD_NO_GLOSSY_RECEIVER) != 0;
+  meta.direct = (record.bounces & PHOTON_RECORD_DIRECT) != 0;
   return meta;
 }
 

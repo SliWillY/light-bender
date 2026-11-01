@@ -48,10 +48,12 @@
  *
  * Rough reflection lobes act as diffuse closures (M3.T8, D67): a reflection lobe of roughness T
  * or more (photon_lobe_is_rough(), T = 0.2, KernelIntegrator::photon_rough_threshold) is kept by
- * the cut, a camera path that bounces off it is cut at its next surface and gathers no more
- * (PATH_RAY_PHOTON_CUT, PATH_RAY_PHOTON_ROUGH_ANCESTOR), and photons are stored on it and gathered
- * with it (photon_shader_gathers(), photon_gather()). Transmission lobes stay sharp at any
- * roughness, so caustics through frosted glass stay photons. On the light side nothing else
+ * the cut, a camera path that bounces off it is cut at its next surface (PATH_RAY_PHOTON_CUT) and
+ * goes on gathering, and photons are stored on it and gathered with it (photon_shader_gathers(),
+ * photon_gather()); its share of a gather takes only the photon light that came straight from
+ * what the cut removes at the previous vertex, the direct part (M3.IQF, throughput_cont).
+ * Transmission lobes stay sharp at any roughness, so caustics through frosted glass stay photons.
+ * On the light side nothing else
  * changes: the kept throughput already keeps a rough lobe (the cut does), so light that bounces
  * off one first is no caustic, and a camera path that leaves a vertex by a rough lobe goes on cut,
  * as after a diffuse one (photon_camera_side_glossy_share(), photon_cut_keeps_rough()). The class
@@ -99,13 +101,13 @@
  * Light Path tricks (decision D21; S1, M3.T8-B). While photons render the cut reads its own flag,
  * PATH_RAY_PHOTON_CUT (set after a diffuse bounce and after a rough reflection lobe), in place of
  * the ray's Diffuse bit (CAUSTICS_CUT_VISIBILITY()), while the Light Path node's Is Diffuse Ray
- * (OSL: raytype("diffuse")) reads the ray's own visibility. Both the full and the kept shading of a
- * photon's vertex are a diffuse ray's (Is Diffuse Ray 1, as the camera path's ray from the
+ * (OSL: raytype("diffuse")) reads the ray's own visibility. Both the full and the kept shading of
+ * a photon's vertex are a diffuse ray's (Is Diffuse Ray 1, as the camera path's ray from the
  * receiver), the kept one with the flag: a window that is Transparent for diffuse rays and Glass
  * otherwise is Transparent in both, so photons cross it as camera paths' diffuse rays do and store
- * nothing there. Where the kept closures still include a type the full ones lack, kept follows full
- * at that vertex (photon_kept_has_other_closures(), a guard now). Other uses of the ray type stay
- * approximate: shaders that only re-weight closures by it (where the kept sample weight of a
+ * nothing there. Where the kept closures still include a type the full ones lack, kept follows
+ * full at that vertex (photon_kept_has_other_closures(), a guard now). Other uses of the ray type
+ * stay approximate: shaders that only re-weight closures by it (where the kept sample weight of a
  * closure type, or of a delta, exceeds the full one by more than 4x, kept follows full for it:
  * PHOTON_LIGHT_PATH_MAX_KEPT_RATIO), the other Light Path outputs (on the camera side, vertices
  * beyond the first are reached by glossy or transmission rays, and a vertex reached by a rough
@@ -441,18 +443,18 @@
  * by a ray through an acceleration structure over them, built per pass, instead of the volume grid
  * (photon_beam_trace(), kernel_photon_volume.cu), and each photon counts once (checked against a
  * brute-force count with CYCLES_PHOTON_BEAM_CHECK, also in consecutive pieces of a segment as the
- * walk's chunks trace it). Through H the result is the CPU's: the segment's transmittance and phase
- * functions, the photon's scattering coefficient being the segment's own in one medium. Through X
- * the transmittance comes from the same walk, the phase functions are the camera's own, evaluated
- * once per chunk of the walk (photon_beam_chunk_phases()), or a photon's own Henyey-Greenstein g
- * where both are one such lobe, and each photon brings its own scattering coefficient, where the
- * CPU evaluates the camera's stack at each photon's projection. The two agree as the radius
- * shrinks; they also differ where other phase functions vary within a chunk (two volumes of
- * different anisotropy whose densities vary apart, a textured Fournier-Forand), and within r of a
- * boundary between volumes (on both kinds of segment). Where a volume shader has a Light Path node
- * (its coefficients for photons and for camera paths can differ) a photon that scattered in it
- * brings no coefficient, and the beam takes the camera's: the segment's through H, as the CPU,
- * and the chunk's point's through X (PHOTON_FLAG_VOLUME_CAMERA_SIGMA, M3.T5).
+ * walk's chunks trace it). Through H the result is the CPU's: the segment's transmittance and
+ * phase functions, the photon's scattering coefficient being the segment's own in one medium.
+ * Through X the transmittance comes from the same walk, the phase functions are the camera's own,
+ * evaluated once per chunk of the walk (photon_beam_chunk_phases()), or a photon's own
+ * Henyey-Greenstein g where both are one such lobe, and each photon brings its own scattering
+ * coefficient, where the CPU evaluates the camera's stack at each photon's projection. The two
+ * agree as the radius shrinks; they also differ where other phase functions vary within a chunk
+ * (two volumes of different anisotropy whose densities vary apart, a textured Fournier-Forand),
+ * and within r of a boundary between volumes (on both kinds of segment). Where a volume shader has
+ * a Light Path node (its coefficients for photons and for camera paths can differ) a photon that
+ * scattered in it brings no coefficient, and the beam takes the camera's: the segment's through H,
+ * as the CPU, and the chunk's point's through X (PHOTON_FLAG_VOLUME_CAMERA_SIGMA, M3.T5).
  *
  * Limits: at the boundary of a volume object hidden from some ray types, the kinds that see it
  * enter or leave its volume and the others pass, as at a surface; but a stock path keeps a volume
@@ -3300,7 +3302,8 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
                                                const int bounce,
                                                ccl_private Spectrum *throughput,
                                                ccl_private Spectrum *throughput_kept,
-                                               ccl_private Spectrum *throughput_uncut)
+                                               ccl_private Spectrum *throughput_uncut,
+                                               ccl_private Spectrum *throughput_cont)
 {
   if (bounce <= kernel_data.integrator.min_bounce) {
     return true;
@@ -3319,6 +3322,7 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
     *throughput /= continuation;
     *throughput_kept /= continuation;
     *throughput_uncut /= continuation;
+    *throughput_cont /= continuation;
   }
   return true;
 }
@@ -4206,9 +4210,8 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   /* A path that can't scatter here (PATH_RAY_TERMINATE) gets no light scattered in from path
    * tracing either, as a homogeneous segment's attenuation-only case. */
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  if (path_flag &
-      (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS | PATH_RAY_SHADOW_CATCHER_PASS |
-       PATH_RAY_TERMINATE | PATH_RAY_PHOTON_ROUGH_ANCESTOR))
+  if (path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS |
+                   PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_TERMINATE))
   {
     return;
   }
@@ -4681,6 +4684,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
    * reflection(), refraction() and phong_ramp()): a camera path that bounces off one goes on
    * without the cut, so path tracing keeps that light and photons must not store it. */
   Spectrum throughput_uncut = one_spectrum();
+  /* And what a camera path gets of it when it leaves the photon's next store by a rough
+   * reflection lobe (M3.IQF): it arrives at the photon's last scattering vertex with the cut, and
+   * finds there everything that vertex sends through its kept closures, by gathers there or
+   * beyond and by path tracing: the full throughput up to that vertex times its kept weight, then
+   * the kept weights of the transparent crossings after it. Before any scattering, and after a
+   * volume scatter (the camera's segment gathers and scatters all of that light), the full one.
+   * At a store throughput - throughput_cont is the direct part, gathered by a rough lobe too;
+   * throughput_cont - throughput_kept the rest (see the store). */
+  Spectrum throughput_cont = one_spectrum();
   const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
   bool spectral = false;
 
@@ -4753,6 +4765,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput *= volume_weight;
       throughput_kept *= volume_weight;
       throughput_uncut *= volume_weight;
+      throughput_cont *= volume_weight;
 
       if (event == PHOTON_VOLUME_SCATTER) {
         /* A camera path that scatters here reaches the photon's previous vertex by a Volume
@@ -4820,6 +4833,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.transparent_bounce = photon_count_saturate(record_transparent);
           photon.volume_bounce = photon_count_saturate(record_volume);
           photon.no_glossy_receiver = 0;
+          photon.direct = 0;
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
@@ -4875,6 +4889,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         throughput_uncut = scatter.weight * throughput_kept;
         throughput *= scatter.weight;
         throughput_kept *= scatter.weight;
+        throughput_cont = throughput;
         scattered = true;
         /* Every kind carries the next segment, from a point that every ray sees. */
         kinds = PHOTON_KINDS_BOUNCE | kind_volume;
@@ -4893,7 +4908,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                      bounce,
                                      &throughput,
                                      &throughput_kept,
-                                     &throughput_uncut))
+                                     &throughput_uncut,
+                                     &throughput_cont))
         {
           break;
         }
@@ -4939,6 +4955,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           throughput *= 2.0f;
           throughput_kept *= 2.0f;
           throughput_uncut *= 2.0f;
+          throughput_cont *= 2.0f;
         }
         if (cross) {
           kinds = seen;
@@ -4981,6 +4998,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput *= weight;
       throughput_kept *= weight;
       throughput_uncut *= weight;
+      throughput_cont *= weight;
       spectral = true;
     }
 #endif
@@ -5008,16 +5026,47 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                        (kernel_data_fetch(objects, sd.object).visibility &
                         PHOTON_RECEIVER_VISIBILITY);
     if (store && (has_rough || photon_shader_has_diffuse(&sd))) {
-      const Spectrum caustic = (throughput - throughput_kept) * power;
-      const float3 caustic_rgb = spectrum_to_rgb(caustic);
-      if (!is_zero(caustic) && isfinite_safe(caustic_rgb) && isfinite_safe(sd.P) &&
-          isfinite_safe(sd.Ng))
-      {
+      /* On a receiver with a rough reflection lobe the caustic is two parts (M3.IQF): the direct
+       * part, throughput - throughput_cont, which the rough lobe's share of the gather counts
+       * too, and the rest, throughput_cont - throughput_kept, which only the diffuse share does
+       * (KernelPhoton::direct). One record if one part carries the light, its bit set if that is
+       * the direct one; two at the same point if both do (a vertex before that both reflects
+       * light by what the cut removes and passes on a caustic by what it keeps). A part below
+       * the rounding residue goes with the other, so the sum stays exact. */
+      Spectrum part[2];
+      uint8_t part_direct[2] = {0, 0};
+      int num_parts = 1;
+      part[0] = (throughput - throughput_kept) * power;
+      if (has_rough) {
+        const Spectrum direct = throughput - throughput_cont;
+        const Spectrum rest = throughput_cont - throughput_kept;
+        const float residue = PHOTON_DIRECT_RESIDUE * reduce_max(fabs(throughput));
+        const bool has_direct = reduce_max(fabs(direct)) > residue;
+        if (has_direct && reduce_max(fabs(rest)) > residue) {
+          part[0] = direct * power;
+          part[1] = rest * power;
+          part_direct[0] = 1;
+          num_parts = 2;
+        }
+        else {
+          part_direct[0] = uint8_t(has_direct);
+        }
+      }
+      bool full = false;
+      for (int p = 0; p < num_parts; p++) {
+        const Spectrum caustic = part[p];
+        const float3 caustic_rgb = spectrum_to_rgb(caustic);
+        if (is_zero(caustic) || !isfinite_safe(caustic_rgb) || !isfinite_safe(sd.P) ||
+            !isfinite_safe(sd.Ng))
+        {
+          continue;
+        }
         if (num_stored - num_stored_volume == PHOTON_MAX_STORED_PER_PATH ||
             num_stored == max_photons)
         {
           /* The caller's buffer is full and this light can't be stored: stop tracing. */
           *r_capped = true;
+          full = true;
           break;
         }
 #ifdef __KERNEL_OPTIX__
@@ -5038,6 +5087,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.transparent_bounce = photon_count_saturate(record_transparent);
         photon.volume_bounce = photon_count_saturate(record_volume);
         photon.no_glossy_receiver = uint8_t(has_rough && !(kinds & PHOTON_KIND_GLOSSY));
+        photon.direct = part_direct[p];
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));
@@ -5046,6 +5096,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 #ifdef __KERNEL_OPTIX__
         photon_gpu_store(emit, photon_index, state, store_index, photon);
 #endif
+      }
+      if (full) {
+        break;
       }
     }
 
@@ -5073,6 +5126,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         throughput *= 2.0f;
         throughput_kept *= 2.0f;
         throughput_uncut *= 2.0f;
+        throughput_cont *= 2.0f;
       }
       if (pass) {
         /* Same segment and direction: not a bounce of any kind. */
@@ -5116,6 +5170,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput *= portal_weight;
       throughput_kept *= portal_weight;
       throughput_uncut *= portal_weight;
+      throughput_cont *= portal_weight;
 
       /* Only the kinds that see the surface take the portal. Light sampling's shadow ray doesn't:
        * it is blocked here, also on its way to a shadow-linked light. */
@@ -5522,6 +5577,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       throughput_uncut = weight *
                          (throughput_kept * (1.0f - glossy_share) + uncut_before * glossy_share);
     }
+    /* A camera path that leaves the next store by a rough lobe arrives here with the cut: across a
+     * transparent crossing it keeps what it had, at a scattering vertex it finds the full light
+     * through the kept closures (throughput_cont). */
+    if (transparent) {
+      throughput_cont *= weight_kept;
+    }
+    else {
+      throughput_cont = weight_kept * throughput;
+    }
     throughput *= weight;
     if (glossy_share_kept > 0.0f) {
       /* The cut left a closure that isn't sampled as diffuse (see throughput_uncut). */
@@ -5622,7 +5686,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                  bounce,
                                  &throughput,
                                  &throughput_kept,
-                                 &throughput_uncut))
+                                 &throughput_uncut,
+                                 &throughput_cont))
     {
       break;
     }

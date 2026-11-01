@@ -3085,6 +3085,7 @@ void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num
     photon.transparent_bounce = uint8_t(meta.transparent_bounce);
     photon.volume_bounce = uint8_t(meta.volume_bounce);
     photon.no_glossy_receiver = uint8_t(meta.no_glossy_receiver);
+    photon.direct = uint8_t(meta.direct);
     photon.light_flags = meta.light_flags;
     fwrite(&photon, sizeof(KernelPhoton), 1, f);
   }

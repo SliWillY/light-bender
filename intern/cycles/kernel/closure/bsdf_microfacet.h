@@ -21,12 +21,14 @@ CCL_NAMESPACE_BEGIN
  * leaves them) is rough, i.e. of roughness T or more: sat(ax) * sat(ay) >= T^4, ties counting as
  * rough (KernelIntegrator::photon_rough_threshold). A rough lobe acts as a diffuse closure for the
  * photon pass: the caustics cut keeps it, a camera path that bounces off it is cut at its next
- * surface and gathers no more, and photons are stored on it. Transmission lobes are always sharp
- * (variant B), so callers ask for reflection lobes only. False while photons don't render (the
- * threshold is 0 then), without the threshold, and in kernels without the photon pass. The three
- * readers (the cut at closure setup, the camera's bounce, the gather and the store) must classify
- * each lobe identically: the cut reads the alphas it sets up, the others the class frozen at the
- * end of shader evaluation (MicrofacetBsdf::photon_rough), before Filter Glossy raises alphas. */
+ * surface, and photons are stored on it; its share of a gather takes only the light straight from
+ * what the cut removes (M3.IQF), the path finds the rest beyond it. Transmission lobes are always
+ * sharp (variant B), so callers ask for reflection lobes only. False while photons don't render
+ * (the threshold is 0 then), without the threshold, and in kernels without the photon pass. The
+ * three readers (the cut at closure setup, the camera's bounce, the gather and the store) must
+ * classify each lobe identically: the cut reads the alphas it sets up, the others the class frozen
+ * at the end of shader evaluation (MicrofacetBsdf::photon_rough), before Filter Glossy raises
+ * alphas. */
 ccl_device_inline bool photon_lobe_is_rough(KernelGlobals kg, const float ax, const float ay)
 {
 #ifdef __PHOTON_CAUSTICS__

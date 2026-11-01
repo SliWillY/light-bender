@@ -512,8 +512,10 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           meta,
           receiver_transmits ? PHOTON_RECEIVER_TRANSMIT : PHOTON_RECEIVER_REFLECT);
       /* A rough reflection lobe's bounce is a glossy reflection, on the camera's side only (M3.T8:
-       * transmission lobes are sharp). */
-      const bool allow_rough = has_rough && !receiver_transmits &&
+       * transmission lobes are sharp). Its share takes only the photon's direct part (M3.IQF): a
+       * camera path that leaves by the lobe finds the rest at the photon's previous vertex or
+       * beyond, from the denser photon light there (KernelPhoton::direct). */
+      const bool allow_rough = has_rough && meta.direct && !receiver_transmits &&
                                photon_gather_bounces_allow(
                                    kg, map, camera, meta, PHOTON_RECEIVER_GLOSSY);
       if (!allow_diffuse && !allow_rough) {
@@ -1312,8 +1314,8 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
     return;
   }
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  if (path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS |
-                   PATH_RAY_SHADOW_CATCHER_PASS | PATH_RAY_PHOTON_ROUGH_ANCESTOR))
+  if (path_flag &
+      (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_VOLUME_CAUSTICS | PATH_RAY_SHADOW_CATCHER_PASS))
   {
     return;
   }

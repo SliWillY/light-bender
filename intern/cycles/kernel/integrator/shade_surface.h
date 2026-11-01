@@ -635,15 +635,16 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 #ifdef __PHOTON_CAUSTICS__
   /* Light Bender (D63), M3.T8 (SC2, SC3): a bounce off a rough reflection lobe
    * (photon_closure_is_rough(), the class frozen at shader evaluation) is a diffuse bounce for
-   * the photon pass: the cut applies at the next surface and the path gathers no more photons.
+   * the photon pass's cut: it applies at the next surface. The path goes on gathering (M3.IQF):
+   * a rough lobe's share of the gather here took only light straight from what the cut removes
+   * at the previous vertex (KernelPhoton::direct), the rest is found from there on.
    * Classified by the picked closure, whose sample gives the label (with path guiding's default
    * RIS too; its Product MIS modes take the label of a closure chosen by the guided direction, so
    * there the class can differ from the label's closure). */
   if ((label & LABEL_GLOSSY) && (label & LABEL_REFLECT) &&
       !(label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) && photon_closure_is_rough(kg, sc))
   {
-    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT |
-                                                 PATH_RAY_PHOTON_ROUGH_ANCESTOR;
+    INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT;
   }
   /* Light Bender (D63), S1 (M3.T8-B, SC3): a diffuse bounce cuts by the same flag
    * (CAUSTICS_CUT_VISIBILITY() reads it in place of the ray's Diffuse bit while photons render),
@@ -853,7 +854,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
        * vertex if no diffuse bounce came before the entry point. Gather with its diffuse closure;
        * the ray sampled from it is a diffuse ray, so the cut applies from here on. */
       photon_gather = kernel_data.integrator.use_photon_caustics &&
-                      !(path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_PHOTON_ROUGH_ANCESTOR));
+                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
 #  endif
     }
     else
@@ -892,10 +893,10 @@ ccl_device int integrate_surface(KernelGlobals kg,
 #endif
 
 #ifdef __PHOTON_CAUSTICS__
-      /* Caustic photon pass: gather at camera vertices with no diffuse bounce, nor a bounce off a
-       * rough reflection lobe (M3.T8), before them. */
+      /* Caustic photon pass: gather at camera vertices with no diffuse bounce before them (after a
+       * rough reflection lobe too, M3.IQF). */
       photon_gather = kernel_data.integrator.use_photon_caustics &&
-                      !(path_flag & (PATH_RAY_DIFFUSE_ANCESTOR | PATH_RAY_PHOTON_ROUGH_ANCESTOR));
+                      !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
 #endif
     }
 

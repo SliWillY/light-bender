@@ -312,9 +312,6 @@ enum PathRayFlag : uint32_t {
    * caustics cut applies at its next surface (CAUSTICS_CUT_VISIBILITY()). Cleared at every bounce
    * (path_state_next()); set only while photons render. */
   PATH_RAY_PHOTON_CUT = (1U << 29U),
-  /* Caustic photon pass (M3.T8): the path has bounced off a rough reflection lobe, so it gathers
-   * no more photons, on surfaces or in volumes. Kept for the rest of the path. */
-  PATH_RAY_PHOTON_ROUGH_ANCESTOR = (1U << 30U),
 };
 
 /* The visibility that closures read for the caustics cut. Light Bender (D63), M3.T8-B (S1): while

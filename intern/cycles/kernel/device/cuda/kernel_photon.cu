@@ -775,7 +775,8 @@ ccl_device_forceinline bool photon_general_test(KernelGlobals kg,
       &t.camera,
       meta,
       receiver_transmits ? PHOTON_RECEIVER_TRANSMIT : PHOTON_RECEIVER_REFLECT);
-  const bool allow_rough = t.has_rough && !receiver_transmits &&
+  /* The direct part only for rough lobes (M3.IQF), as photon_gather(). */
+  const bool allow_rough = t.has_rough && meta.direct && !receiver_transmits &&
                            photon_gather_bounces_allow(
                                kg, t.map, &t.camera, meta, PHOTON_RECEIVER_GLOSSY);
   *r_allow_diffuse = allow_diffuse;
