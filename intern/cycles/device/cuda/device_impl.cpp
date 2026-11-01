@@ -148,6 +148,13 @@ CUDADevice::~CUDADevice()
   if (cuModule) {
     cuda_assert(cuModuleUnload(cuModule));
   }
+  if (photon_general_pool_) {
+    cuda_assert(cuMemFree(photon_general_pool_));
+    stats.mem_free(photon_general_pool_bytes_);
+  }
+  if (cuPhotonCoopModule) {
+    cuda_assert(cuModuleUnload(cuPhotonCoopModule));
+  }
   if (cuPhotonModule) {
     cuda_assert(cuModuleUnload(cuPhotonModule));
   }
@@ -523,7 +530,95 @@ bool CUDADevice::load_photon_kernels(const uint64_t kernel_features)
   cuda_assert(
       cuModuleGetGlobal(&photon_kernel_maps_, &bytes, cuPhotonModule, "kernel_photon_maps"));
   cuda_assert(cuMemcpyDtoD(photon_kernel_params_, main_kernel_params, sizeof(KernelParamsCUDA)));
+  load_photon_coop_kernel(cubin, main_kernel_params);
   return !have_error();
+}
+
+void CUDADevice::load_photon_coop_kernel(const string &photon_cubin,
+                                         const CUdeviceptr main_kernel_params)
+{
+  /* The camera's surface shading with the general gather, for interactive sessions
+   * (kernel_photon_coop.cu, M3.IQF): the binary next to the photon binary, built with it. Without
+   * it (a runtime-compiled photon binary) every session gathers general receivers in place. */
+  string coop = photon_cubin;
+  const size_t at = coop.rfind("kernel_photon_");
+  string coop_data;
+  if (at == string::npos) {
+    return;
+  }
+  coop.replace(at, strlen("kernel_photon_"), "kernel_photon_coop_");
+  if (!path_exists(coop) || !path_read_compressed_text(coop, coop_data) ||
+      cuModuleLoadData(&cuPhotonCoopModule, coop_data.c_str()) != CUDA_SUCCESS)
+  {
+    cuPhotonCoopModule = nullptr;
+    LOG_INFO << "Caustic photons: no binary " << coop
+             << ", interactive sessions gather general receivers in place";
+    return;
+  }
+  size_t bytes = 0;
+  cuda_assert(
+      cuModuleGetGlobal(&photon_coop_kernel_params_, &bytes, cuPhotonCoopModule, "kernel_params"));
+  assert(bytes == sizeof(KernelParamsCUDA));
+  cuda_assert(cuModuleGetGlobal(
+      &photon_coop_kernel_maps_, &bytes, cuPhotonCoopModule, "kernel_photon_maps"));
+  cuda_assert(
+      cuMemcpyDtoD(photon_coop_kernel_params_, main_kernel_params, sizeof(KernelParamsCUDA)));
+  kernels.load_photon_coop(this, cuPhotonCoopModule);
+  photon_alloc_general_pool();
+}
+
+void CUDADevice::photon_alloc_general_pool()
+{
+  /* The general gather's per-warp slots in device memory (kernel_photon.cu, PhotonGeneralPool;
+   * M3.IQF): one per warp that can be resident running the coop binary's surface shading. Without
+   * them (no memory) that binary gathers general receivers by thread. */
+  struct {
+    CUdeviceptr slots;
+    CUdeviceptr used;
+    uint num_slots;
+  } pool = {0, 0, 0};
+  CUdeviceptr pool_global = 0, slot_bytes_global = 0;
+  size_t bytes = 0, slot_bytes_size = 0;
+  if (cuModuleGetGlobal(&pool_global, &bytes, cuPhotonCoopModule, "kernel_photon_general_pool") !=
+          CUDA_SUCCESS ||
+      bytes != sizeof(pool) ||
+      cuModuleGetGlobal(&slot_bytes_global,
+                        &slot_bytes_size,
+                        cuPhotonCoopModule,
+                        "kernel_photon_general_slot_bytes") != CUDA_SUCCESS ||
+      slot_bytes_size != sizeof(uint))
+  {
+    return;
+  }
+  uint slot_bytes = 0;
+  cuda_assert(cuMemcpyDtoH(&slot_bytes, slot_bytes_global, sizeof(uint)));
+  const CUDADeviceKernel &kernel = kernels.photon_coop_shade();
+  int blocks_per_sm = 0;
+  if (slot_bytes == 0 || kernel.function == nullptr ||
+      cuOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks_per_sm, kernel.function, kernel.num_threads_per_block, 0) != CUDA_SUCCESS)
+  {
+    return;
+  }
+  const size_t num_slots = size_t(max(get_num_multiprocessors(), 1)) * max(blocks_per_sm, 1) *
+                           max(kernel.num_threads_per_block / 32, 1);
+  const size_t slots_bytes = align_up(num_slots * slot_bytes, 256);
+  const size_t total = slots_bytes + num_slots * sizeof(uint);
+  if (cuMemAlloc(&photon_general_pool_, total) != CUDA_SUCCESS) {
+    photon_general_pool_ = 0;
+    LOG_WARNING
+        << "Caustic photons: no memory for the general gather's slots, gathering by thread";
+    return;
+  }
+  photon_general_pool_bytes_ = total;
+  stats.mem_alloc(total);
+  cuda_assert(cuMemsetD8(photon_general_pool_ + slots_bytes, 0, num_slots * sizeof(uint)));
+  pool.slots = photon_general_pool_;
+  pool.used = photon_general_pool_ + slots_bytes;
+  pool.num_slots = uint(num_slots);
+  cuda_assert(cuMemcpyHtoD(pool_global, &pool, sizeof(pool)));
+  LOG_INFO << "Caustic photons: " << num_slots << " general gather slots of " << slot_bytes
+           << " bytes (" << string_human_readable_size(total) << ")";
 }
 
 void CUDADevice::photon_set_maps(const void *host, const size_t size)
@@ -533,6 +628,9 @@ void CUDADevice::photon_set_maps(const void *host, const size_t size)
   }
   CUDAContextScope scope(this);
   cuda_assert(cuMemcpyHtoD(photon_kernel_maps_, host, size));
+  if (photon_coop_kernel_maps_) {
+    cuda_assert(cuMemcpyHtoD(photon_coop_kernel_maps_, host, size));
+  }
 }
 
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
@@ -819,6 +917,10 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
       if (photon_kernel_params_) { \
         cuda_assert(cuMemcpyHtoD( \
             photon_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
+      } \
+      if (photon_coop_kernel_params_) { \
+        cuda_assert(cuMemcpyHtoD( \
+            photon_coop_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
       } \
       return; \
     }

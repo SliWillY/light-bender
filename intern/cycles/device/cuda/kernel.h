@@ -33,11 +33,24 @@ class CUDADeviceKernels {
   void load(CUDADevice *device);
   /* The caustic photon pass's kernels, from their own module. */
   void load_photon(CUDADevice *device, CUmodule module);
+  /* The photon surface shading with the general gather, from the coop module (M3.IQF): get()
+   * returns it for DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON while set_photon_coop(true). */
+  void load_photon_coop(CUDADevice *device, CUmodule module);
+  void set_photon_coop(const bool use)
+  {
+    use_photon_coop_ = use;
+  }
+  const CUDADeviceKernel &photon_coop_shade() const
+  {
+    return photon_coop_shade_;
+  }
   const CUDADeviceKernel &get(DeviceKernel kernel) const;
   bool available(DeviceKernel kernel) const;
 
  protected:
   CUDADeviceKernel kernels_[DEVICE_KERNEL_NUM];
+  CUDADeviceKernel photon_coop_shade_;
+  bool use_photon_coop_ = false;
   bool loaded = false;
 };
 

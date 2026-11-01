@@ -34,6 +34,15 @@ class CUDADevice : public GPUDevice {
   CUmodule cuPhotonModule = nullptr;
   CUdeviceptr photon_kernel_params_ = 0;
   CUdeviceptr photon_kernel_maps_ = 0;
+  /* The camera's surface shading with the general gather, for interactive sessions
+   * (kernel_photon_coop.cu, load_photon_coop_kernel()), or null; its binary's copies of
+   * kernel_params and the maps' pointer, kept as the photon binary's; the general gather's
+   * per-warp slots (kernel_photon.cu, PhotonGeneralPool). */
+  CUmodule cuPhotonCoopModule = nullptr;
+  CUdeviceptr photon_coop_kernel_params_ = 0;
+  CUdeviceptr photon_coop_kernel_maps_ = 0;
+  CUdeviceptr photon_general_pool_ = 0;
+  size_t photon_general_pool_bytes_ = 0;
   bool integrated_gpu = false;
   int pitch_alignment;
   int max_shared_mem_bytes = 0;
@@ -70,6 +79,8 @@ class CUDADevice : public GPUDevice {
   bool load_photon_kernels(uint64_t kernel_features);
   /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
   void photon_set_maps(const void *host, size_t size);
+  void load_photon_coop_kernel(const string &photon_cubin, CUdeviceptr main_kernel_params);
+  void photon_alloc_general_pool();
   void reserve_local_memory(uint64_t kernel_features);
 
   /* All memory types. */

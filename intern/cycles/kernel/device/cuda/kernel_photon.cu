@@ -17,6 +17,15 @@
 
 /* Only this binary has the photon pass among the CUDA kernels (kernel/features.h). */
 #  define __KERNEL_CUDA_PHOTON__
+/* Two binaries are built from this file (M3.IQF). kernel_photon_sm_XX.cubin holds every photon
+ * kernel, its camera surface shading gathering general receivers (not Lambertian) in place with
+ * photon_gather(), as at the M3 gate. kernel_photon_coop_sm_XX.cubin (kernel_photon_coop.cu,
+ * __KERNEL_CUDA_PHOTON_COOP__) holds that surface shading alone, with the general gather of
+ * M3.VPF-B, whose warps gather queries of many records together: interactive sessions use it
+ * (PhotonCausticsGPU::use_maps()), for the viewport's far views. Not one binary: the general
+ * gather's code in the surface shading's call graph, even never run, made the compiler place the
+ * whole kernel's registers and spills worse, a cost of 3-6% of the camera part on every scene
+ * (M3.IQF item 1, the VPF-C regression). */
 
 #  include "kernel/device/cuda/compat.h"
 #  include "kernel/device/cuda/config.h"
@@ -117,6 +126,7 @@ struct PhotonGatherDeferred {
   /* The random number of the query's subset (photon_gather_subset()), if its cells hold more than
    * the map's gather_cap records. */
   float subset_rand;
+#  ifdef __KERNEL_CUDA_PHOTON_COOP__
   /* A general query (pending 2): what photon_general_term() reads of the receiver's ShaderData
    * besides P and Ng, its BSDF closures in their order, then their Fresnel data; extra[i] is the
    * slot of closure i's Fresnel data, -1 for none. */
@@ -130,6 +140,7 @@ struct PhotonGatherDeferred {
   int num_slots;
   signed char extra[PHOTON_GENERAL_MAX_SLOTS];
   ShaderClosure closure[PHOTON_GENERAL_MAX_SLOTS];
+#  endif
 };
 
 /* The slot travels as the KernelGlobals pointer from integrator_shade_surface_photon() through the
@@ -586,8 +597,9 @@ ccl_device_forceinline void photon_gather_deferred_write(const ccl_private Photo
                     d->buffer);
 }
 
+#  ifdef __KERNEL_CUDA_PHOTON_COOP__
 /* --------------------------------------------------------------------------------------------
- * The general gather (M3.VPF-B; see the top of this file). */
+ * The general gather (M3.VPF-B; see the top of this file), in the coop binary only. */
 
 /* What photon_gather()'s tests of a record read of its query: passed by value. */
 struct PhotonGeneralTests {
@@ -610,17 +622,64 @@ struct PhotonGeneralQuery {
   uint offset;
 };
 
-/* The warp's copy of the general query it gathers, in shared memory: the query, a ShaderData
- * holding what photon_general_term() reads of it (N, Ng, wi, type, object, shader_flag,
- * num_closure; the other members are left unset) with its closures, the candidates' queue. */
-#  define PHOTON_GENERAL_VIEW_BYTES \
-    (offsetof(ShaderData, closure) + PHOTON_GENERAL_MAX_SLOTS * sizeof(ShaderClosure))
-#  define PHOTON_GENERAL_QUEUE 64
+/* The warp's copy of the general query it gathers, in its slot (PhotonGeneralPool): the query,
+ * a ShaderData holding what photon_general_term() reads of it (N, Ng, wi, type, object,
+ * shader_flag, num_closure; the other members are left unset) with its closures, the candidates'
+ * queue. */
+#    define PHOTON_GENERAL_VIEW_BYTES \
+      (offsetof(ShaderData, closure) + PHOTON_GENERAL_MAX_SLOTS * sizeof(ShaderClosure))
+#    define PHOTON_GENERAL_QUEUE 64
 struct PhotonGeneralShared {
   PhotonGeneralQuery q;
   int4 view[(PHOTON_GENERAL_VIEW_BYTES + 15) / 16];
   uint queue[PHOTON_GENERAL_QUEUE];
 };
+
+/* The warps' copies of their general queries live in device memory, num_slots of them, each
+ * claimed by one warp for its photon_general_finish() and given back after (M3.IQF). Not in
+ * shared memory: a static __shared__ array in integrator_shade_surface_photon() makes the driver
+ * set aside shared memory on every SM for every launch of the camera's surface shading, general
+ * receivers or not, and that space comes out of the L1 cache holding the kernel's large
+ * per-thread stack (16 KB per block cost the camera part 13% on the 4070 Ti). Set by the host
+ * (CUDADevice::load_photon_kernels()) with one slot per warp that can be resident running that
+ * kernel, so a warp never waits for one; with fewer, warps would wait for each other but never
+ * deadlock (a warp holding a slot waits for nothing). */
+struct PhotonGeneralPool {
+  ccl_global PhotonGeneralShared *slots;
+  ccl_global uint *used;
+  uint num_slots;
+};
+__constant__ PhotonGeneralPool kernel_photon_general_pool;
+/* The size of a slot, read by the host. */
+__device__ const uint kernel_photon_general_slot_bytes = sizeof(PhotonGeneralShared);
+
+/* A free slot for the warp (lane 0 claims it; every lane of the converged warp calls this). */
+ccl_device_forceinline uint photon_general_claim(const uint lane)
+{
+  const uint n = kernel_photon_general_pool.num_slots;
+  uint slot = 0u;
+  if (lane == 0u) {
+    slot = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) % n;
+    while (atomicCAS(kernel_photon_general_pool.used + slot, 0u, 1u) != 0u) {
+      slot = (slot + 1u == n) ? 0u : slot + 1u;
+    }
+    /* The previous holder's writes come before this warp's. */
+    __threadfence();
+  }
+  slot = __shfl_sync(0xffffffffu, slot, 0);
+  __syncwarp();
+  return slot;
+}
+
+/* The warp's slot back to the pool, after every lane's last access to it. */
+ccl_device_forceinline void photon_general_release(const uint slot, const uint lane)
+{
+  __threadfence();
+  __syncwarp();
+  if (lane == 0u) {
+    atomicExch(kernel_photon_general_pool.used + slot, 0u);
+  }
+}
 
 /* Slots of sc's Fresnel data (closure_alloc_extra()), -1 for data the copy can't carry. */
 ccl_device_forceinline int photon_general_extra_slots(const ccl_private ShaderClosure *sc)
@@ -885,7 +944,7 @@ ccl_device_forceinline float3 photon_general_sum_warp(KernelGlobals kg,
   return photon_warp_pairwise_sum(photon_gather_sum_get(&partial));
 }
 
-/* Lane src's deferred general query into the warp's shared copy (by lane src alone). */
+/* Lane src's deferred general query into the warp's slot (by lane src alone). */
 ccl_device_forceinline void photon_general_publish(const ccl_private PhotonGatherDeferred *d,
                                                    ccl_private PhotonGeneralShared *sh)
 {
@@ -921,12 +980,16 @@ ccl_device_forceinline void photon_general_publish(const ccl_private PhotonGathe
   }
 }
 
-/* The warp's deferred general queries, one after another (the whole warp, converged). */
-ccl_device_forceinline void photon_general_finish(const ccl_private PhotonGatherDeferred *d,
-                                                  ccl_private PhotonGeneralShared *sh,
-                                                  const uint lane,
-                                                  const uint mask)
+/* The warp's deferred general queries, one after another (the whole warp, converged), in a slot
+ * of the pool. Not inlined, as photon_gather_general_cuda(): the camera's surface shading inlines
+ * everything else, and this code, run only for general receivers, inlined into it, made the
+ * compiler place that kernel's registers and spills worse for every path (M3.IQF). */
+ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDeferred *d,
+                                               const uint lane,
+                                               const uint mask)
 {
+  const uint slot = photon_general_claim(lane);
+  ccl_global PhotonGeneralShared *sh = kernel_photon_general_pool.slots + slot;
   KernelGlobals kg = photon_gather_deferred_globals((ccl_private PhotonGatherDeferred *)d);
   float3 S = zero_float3();
   uint stride = 1u;
@@ -943,6 +1006,7 @@ ccl_device_forceinline void photon_general_finish(const ccl_private PhotonGather
     }
     __syncwarp();
   }
+  photon_general_release(slot, lane);
   if (d->pending == 2) {
     /* The subset's weight (exactly the sum without a subset). */
     photon_fast_write(d->map,
@@ -958,8 +1022,8 @@ ccl_device_forceinline void photon_general_finish(const ccl_private PhotonGather
   }
 }
 
-/* A general receiver's gather (photon_gather_cuda()): false where photon_gather() is to gather. */
-ccl_device_forceinline bool photon_gather_general_cuda(
+/* A general receiver's gather by the general path: false where photon_gather() is to gather. */
+ccl_device_forceinline bool photon_gather_general_try(
     KernelGlobals kg,
     ConstIntegratorState state,
     ccl_private ShaderData *sd,
@@ -1002,8 +1066,9 @@ ccl_device_forceinline bool photon_gather_general_cuda(
       num_records, map->gather_cap, subset_rand);
   q.stride = subset.stride;
   q.offset = subset.offset;
-  /* The warp gathers deferred queries only in whole warps (photon_gather_deferred_finish()). */
-  if ((blockDim.x & 31u) == 0u &&
+  /* The warp gathers deferred queries only in whole warps (photon_gather_deferred_finish()), in a
+   * slot of the pool (none if the host couldn't allocate it). */
+  if ((blockDim.x & 31u) == 0u && kernel_photon_general_pool.num_slots > 0u &&
       (mode == PHOTON_GATHER_MODE_WARP ||
        (mode == PHOTON_GATHER_MODE_AUTO && num_records > map->gather_coop_min)))
   {
@@ -1075,6 +1140,35 @@ ccl_device_forceinline bool photon_gather_general_cuda(
   return true;
 }
 
+/* A general receiver's whole gather (photon_gather_cuda()): by the general path, or by
+ * photon_gather() where that can't take it, as integrate_surface_photon_gather() would (a general
+ * query has no light passes). Out of line and the caller's last call, so that nothing of the
+ * gather's hot path (the occupancy early-out, Lambertian receivers) has to live across it: with
+ * this code inlined, or called with values live after it, the compiler placed that path's
+ * registers and spills worse, a cost every camera path paid, general receivers or not (M3.IQF). */
+ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
+                                                    ConstIntegratorState state,
+                                                    ccl_private ShaderData *sd,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const ccl_private PhotonGatherBounces *camera,
+                                                    ccl_global float *buffer,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag)
+{
+  if (photon_gather_general_try(
+          kg, state, sd, map, camera, buffer, throughput, path_flag, map->gather_mode))
+  {
+    return;
+  }
+  PhotonGatherPasses passes;
+  photon_gather_passes_init(kg, map, path_flag, buffer, throughput, &passes);
+  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
+  passes.inv_kernel_area = kern.inv_kernel_area;
+  const Spectrum L = photon_gather<false>(kg, state, sd, map, &kern, camera, nullptr);
+  photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
+}
+#  endif /* __KERNEL_CUDA_PHOTON_COOP__ */
+
 ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    ConstIntegratorState state,
                                    ccl_private ShaderData *sd,
@@ -1099,8 +1193,16 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return false;
   }
   if (!photon_gather_lambertian(kg, sd, &weight, &lambert_N)) {
-    return !general_old && photon_gather_general_cuda(
-                               kg, state, sd, map, camera, buffer, throughput, path_flag, mode);
+#  ifdef __KERNEL_CUDA_PHOTON_COOP__
+    if (general_old) {
+      return false;
+    }
+    photon_gather_general_cuda(kg, state, sd, map, camera, buffer, throughput, path_flag);
+    return true;
+#  else
+    /* Here by photon_gather() (the general gather is the coop binary's). */
+    return false;
+#  endif
   }
   PhotonFastQuery q;
   q.P = sd->P;
@@ -1170,17 +1272,19 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
 /* The deferred Lambertian gathers of the warp, at the end of the kernel (every thread of the block
  * calls it). */
 ccl_device_forceinline void photon_gather_deferred_finish(
-    const ccl_private PhotonGatherDeferred *d, ccl_private PhotonGeneralShared *shared)
+    const ccl_private PhotonGatherDeferred *d)
 {
   const uint lane = threadIdx.x & 31u;
   const uint first = threadIdx.x - lane;
   const uint lanes = min(blockDim.x - first, 32u);
   const uint warp_mask = (lanes == 32u) ? 0xffffffffu : ((1u << lanes) - 1u);
-  /* General queries, deferred only in whole warps (photon_gather_general_cuda()). */
+#  ifdef __KERNEL_CUDA_PHOTON_COOP__
+  /* General queries, deferred only in whole warps (photon_gather_general_try()). */
   const uint general_mask = __ballot_sync(warp_mask, d->pending == 2);
   if (general_mask != 0u) {
-    photon_general_finish(d, shared + (threadIdx.x >> 5), lane, general_mask);
+    photon_general_finish(d, lane, general_mask);
   }
+#  endif
   /* Lambertian queries. */
   const bool pending = d->pending == 1;
   if (__ballot_sync(warp_mask, pending) == 0u) {
@@ -1254,7 +1358,10 @@ ccl_device_forceinline void photon_gather_deferred_finish(
  * Surface shading of camera paths with the photon gather: integrator_shade_surface() as the main
  * binary's kernel of the same name compiles it (kernel/device/gpu/kernel.h), with the photon pass.
  * OptiXDeviceQueue::enqueue() runs it instead of that kernel while the photon pass is on. Each
- * thread's deferred gather (photon_gather_cuda()) is done at the end, by its warp. */
+ * thread's deferred gather (photon_gather_cuda()) is done at the end, by its warp. Keep its
+ * launch resources those of the main binary's kernel: no shared memory (PhotonGeneralPool), the
+ * same registers, and a stack no larger than the main binary's largest (which sizes the context's
+ * local memory); the validation suite's speed stage checks them (M3.IQF). */
 
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_shade_surface_photon,
@@ -1263,10 +1370,6 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int work_size)
 {
   const int global_index = ccl_gpu_global_id_x();
-  /* Each warp's copy of the general query it gathers (photon_general_finish()). */
-  __shared__ int4
-      general_shared[GPU_KERNEL_BLOCK_NUM_THREADS / 32][(sizeof(PhotonGeneralShared) + 15) / 16];
-
   PhotonGatherDeferred deferred;
   deferred.pending = 0;
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
@@ -1274,23 +1377,26 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_call(
         integrator_shade_surface(photon_gather_deferred_globals(&deferred), state, render_buffer));
   }
-  photon_gather_deferred_finish(&deferred, (ccl_private PhotonGeneralShared *)general_shared);
+  photon_gather_deferred_finish(&deferred);
 }
 ccl_gpu_kernel_postfix
 
-/* Threads per block of every kernel here (CUDADeviceKernels::load_photon() launches them so). */
-#  define PHOTON_GPU_BLOCK_SIZE 256
-/* Elements per block of the scan: 8 per thread. */
-#  define PHOTON_GPU_SCAN_ITEMS 8
-#  define PHOTON_GPU_SCAN_TILE (PHOTON_GPU_BLOCK_SIZE * PHOTON_GPU_SCAN_ITEMS)
-/* Radix sort: 8-bit digits, tiles of 16 rounds of a block's threads. */
-#  define PHOTON_GPU_SORT_RADIX 256
-#  define PHOTON_GPU_SORT_ROUNDS 16
-#  define PHOTON_GPU_SORT_TILE (PHOTON_GPU_BLOCK_SIZE * PHOTON_GPU_SORT_ROUNDS)
-#  define PHOTON_GPU_NUM_WARPS (PHOTON_GPU_BLOCK_SIZE / 32)
+/* The other photon kernels, in the main photon binary only. */
+#  ifndef __KERNEL_CUDA_PHOTON_COOP__
 
-#  define PHOTON_GPU_KERNEL(name) \
-    extern "C" __global__ void __launch_bounds__(PHOTON_GPU_BLOCK_SIZE) kernel_gpu_##name
+/* Threads per block of every kernel here (CUDADeviceKernels::load_photon() launches them so). */
+#    define PHOTON_GPU_BLOCK_SIZE 256
+/* Elements per block of the scan: 8 per thread. */
+#    define PHOTON_GPU_SCAN_ITEMS 8
+#    define PHOTON_GPU_SCAN_TILE (PHOTON_GPU_BLOCK_SIZE * PHOTON_GPU_SCAN_ITEMS)
+/* Radix sort: 8-bit digits, tiles of 16 rounds of a block's threads. */
+#    define PHOTON_GPU_SORT_RADIX 256
+#    define PHOTON_GPU_SORT_ROUNDS 16
+#    define PHOTON_GPU_SORT_TILE (PHOTON_GPU_BLOCK_SIZE * PHOTON_GPU_SORT_ROUNDS)
+#    define PHOTON_GPU_NUM_WARPS (PHOTON_GPU_BLOCK_SIZE / 32)
+
+#    define PHOTON_GPU_KERNEL(name) \
+      extern "C" __global__ void __launch_bounds__(PHOTON_GPU_BLOCK_SIZE) kernel_gpu_##name
 
 /* --------------------------------------------------------------------------------------------
  * Exclusive scan of n uints, out[i] = in[0] + ... + in[i - 1] (in place allowed): each block scans
@@ -1927,5 +2033,7 @@ PHOTON_GPU_KERNEL(photon_beam_check_brute)(const KernelPhotonBeamCheck *check,
     }
   }
 }
+
+#  endif /* !__KERNEL_CUDA_PHOTON_COOP__ */
 
 #endif /* __CUDA_ARCH__ */

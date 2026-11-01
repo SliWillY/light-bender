@@ -13,6 +13,7 @@ set(INC_SYS
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
   kernel_photon.cu
+  kernel_photon_coop.cu
 )
 
 set(SRC_KERNEL_DEVICE_CUDA_HEADERS
@@ -240,6 +241,9 @@ if(WITH_CYCLES_CUDA_BINARIES)
     ${SRC_KERNEL_DEVICE_CUDA_HEADERS}
     $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
   )
+  # The camera's surface shading with the general photon gather (kernel_photon_coop.cu, M3.IQF):
+  # a binary of its own, for interactive sessions.
+  set(cuda_photon_coop_sources kernel_photon_coop.cu ${cuda_photon_sources})
   set(cuda_cubins "")
 
   # Modifies in parent scope:
@@ -324,8 +328,30 @@ if(WITH_CYCLES_CUDA_BINARIES)
       # render without the photon pass (OptiXDevice::has_photon_caustics_kernels()).
       string(REGEX REPLACE "^(sm|compute)_([0-9]+).*$" "\\2" _photon_arch_version "${arch}")
       if(_photon_arch_version GREATER_EQUAL 75)
+        # With split compile (one or two architectures, cuda_add_common_flags()) every ptxas runs
+        # a thread per core, and two at once took over 8 times as long each (M3.IQF): so here the
+        # photon binaries follow the main binary of their architecture, one after the other.
+        set(_photon_sources ${cuda_photon_sources})
+        set(_photon_coop_sources ${cuda_photon_coop_sources})
+        list(LENGTH CYCLES_CUDA_BINARIES_ARCH _photon_num_binaries)
+        if(NOT WITH_CYCLES_CUDA_BUILD_SERIAL AND "${cuda_version}" VERSION_GREATER_EQUAL 12.9 AND
+           _photon_num_binaries LESS_EQUAL 2)
+          if(${arch} MATCHES "compute_.*")
+            set(_photon_format "ptx")
+          else()
+            set(_photon_format "cubin")
+          endif()
+          list(APPEND _photon_sources kernel_${arch}.${_photon_format})
+          list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
+          unset(_photon_format)
+        endif()
         cycles_cuda_kernel_add(
-          ${arch} ${prev_photon_arch} kernel_photon "" "${cuda_photon_sources}" FALSE)
+          ${arch} ${prev_photon_arch} kernel_photon "" "${_photon_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_coop "" "${_photon_coop_sources}" FALSE)
+        unset(_photon_sources)
+        unset(_photon_coop_sources)
+        unset(_photon_num_binaries)
         if(WITH_CYCLES_CUDA_BUILD_SERIAL)
           set(prev_photon_arch ${arch})
         endif()

@@ -2477,6 +2477,12 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
     return;
   }
 
+  /* Caustic photon pass: which binary's surface shading the render call's camera paths use, an
+   * int (PhotonCausticsGPU::use_maps(), M3.IQF): 1 the coop binary's, with the general gather. */
+  if (strcmp(name, "photon_coop") == 0) {
+    kernels.set_photon_coop(size == sizeof(int) && *static_cast<const int *>(host) != 0);
+    return;
+  }
   /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA
    * photon kernels' surface shading. */
   if (strcmp(name, "photon_map") == 0) {

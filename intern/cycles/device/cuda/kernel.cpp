@@ -76,8 +76,31 @@ void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
   }
 }
 
+void CUDADeviceKernels::load_photon_coop(CUDADevice *device, CUmodule module)
+{
+  CUDADeviceKernel &kernel = photon_coop_shade_;
+  const std::string function_name = std::string("kernel_gpu_") +
+                                    device_kernel_as_string(
+                                        DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON);
+  if (cuModuleGetFunction(&kernel.function, module, function_name.c_str()) != CUDA_SUCCESS) {
+    kernel.function = nullptr;
+    return;
+  }
+  /* As the photon binary's (load_photon()). */
+  cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
+  cuda_device_assert(
+      device,
+      cuOccupancyMaxPotentialBlockSize(
+          &kernel.min_blocks, &kernel.num_threads_per_block, kernel.function, nullptr, 0, 0));
+}
+
 const CUDADeviceKernel &CUDADeviceKernels::get(DeviceKernel kernel) const
 {
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON && use_photon_coop_ &&
+      photon_coop_shade_.function)
+  {
+    return photon_coop_shade_;
+  }
   return kernels_[(int)kernel];
 }
 

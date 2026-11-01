@@ -2799,6 +2799,17 @@ void PhotonCausticsGPU::use_maps(const int first_sample,
     /* Radius per Pixel (M3.T8-B), from the map's gather radius, as the CPU's map has it. */
     PhotonCausticsPass::set_map_footprint_radius(maps_.data()[i], footprint_per_radius);
   }
+  /* The camera's surface shading (M3.IQF): interactive sessions take the coop binary's, whose
+   * warps gather general receivers' queries of many records together (a far view gathers
+   * thousands per query, M3.VPF-B); final renders the photon binary's, as at the M3 gate, since the
+   * general gather's code in the kernel slows every camera path 3-6% (kernel_photon.cu, top).
+   * Debug setting CYCLES_PHOTON_COOP_BINARY: 0 or 1 forces one. */
+  static const int coop_binary = [] {
+    const char *value = getenv("CYCLES_PHOTON_COOP_BINARY");
+    return value ? atoi(value) : -1;
+  }();
+  int use_coop = (coop_binary >= 0) ? int(coop_binary != 0) : int(interactive);
+  device_->const_copy_to("photon_coop", &use_coop, sizeof(use_coop));
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);
   KernelPhotonMapsGPU &table = *maps_table_.data();
