@@ -121,7 +121,9 @@ ccl_device bool integrator_init_from_bake(KernelGlobals kg,
 
 #ifdef __PHOTON_NT__
   /* Light Bender (D63), M3.STF: the probe test under Noise Threshold with caustic photons, as at a
-   * camera sample's start (bakes run Noise Threshold too). */
+   * camera sample's start (bakes run Noise Threshold too). A documented limit (M3.STF-B): the stop
+   * test's pool runs over the bake buffer's neighbours, which can cross UV seams and mix unrelated
+   * surface points: stop-test quality only, no bias. */
   if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
     photon_nt_init_sample(kg, state, tile, render_buffer, sample);
   }

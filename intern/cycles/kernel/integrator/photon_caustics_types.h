@@ -457,7 +457,11 @@ struct KernelPhotonMap {
  * (C / n + P / W, kernel/film/read.h). The stop test reads the probes pooled over 5 x 5 pixels,
  * never the photon light a pixel keeps (film_adaptive_sampling_convergence_check()). PASS_PHOTON_NT
  * holds W, then the probes' sums. Passes that keep equal weights (the Shadow Catcher Matte, the
- * volume guiding passes) take a kept sample's light x PHOTON_NT_KEPT_SCALE. */
+ * volume guiding passes) take a kept sample's light x PHOTON_NT_KEPT_SCALE, as does the light
+ * groups' fallback when their layout check fails. A documented limit (M3.STF-B): that is exact only
+ * when n is a multiple of PHOTON_NT_PERIOD; the matte's photon light reads +6.7% at n <= 8, 0.8% at
+ * 64, 0.2% at 256. An exact form would keep a weighted matte part, read as n Pm / W, at the cost of
+ * more passes. */
 #define PHOTON_NT_PERIOD 16u
 #define PHOTON_NT_PHASE 8u
 #define PHOTON_NT_KEPT_SCALE (16.0f / 15.0f)
