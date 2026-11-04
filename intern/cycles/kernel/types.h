@@ -312,6 +312,11 @@ enum PathRayFlag : uint32_t {
    * caustics cut applies at its next surface (CAUSTICS_CUT_VISIBILITY()). Cleared at every bounce
    * (path_state_next()); set only while photons render. */
   PATH_RAY_PHOTON_CUT = (1U << 29U),
+
+  /* Light Bender (D63), M3.STF-B: Noise Threshold's probe test with caustic photons: this camera
+   * sample is a probe, which keeps no photon light (photon_nt_init_sample(), photon_nt_write()).
+   * Holds for the whole path; set only under PASS_PHOTON_NT. */
+  PATH_RAY_PHOTON_NT_PROBE = (1U << 30U),
 };
 
 /* The visibility that closures read for the caustics cut. Light Bender (D63), M3.T8-B (S1): while

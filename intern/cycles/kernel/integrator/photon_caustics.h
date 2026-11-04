@@ -695,7 +695,7 @@ ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
      * none to the light passes and light groups either. A kept sample's light goes to the light
      * groups' photon light weighted by w, as Combined's, or with equal weights where they have none
      * (item 2, Film::device_update()). */
-    if (INTEGRATOR_STATE(state, path, photon_probe) >= 0.0f) {
+    if (path_flag & PATH_RAY_PHOTON_NT_PROBE) {
       any_pass = false;
     }
     else if (kernel_data.film.pass_photon_nt_lightgroup != PASS_UNUSED) {
@@ -768,10 +768,11 @@ ccl_device_inline void photon_film_write_combined(KernelGlobals kg,
 
 /* Light Bender (D63), M3.STF: Noise Threshold's probe test while caustic photons render
  * (PASS_PHOTON_NT; PHOTON_NT_* in photon_caustics_types.h). The light `light` of one gather
- * (throughput x L x the map's Intensity) of a sample whose running probe value is *probe
- * (photon_nt_init_sample()). A probe sample keeps none: its running total t grows by the light's
- * RGB sum x, and the stop test's sums get w x and w ((t + x)^2 - t^2), so over all its gathers they
- * hold w X and w X^2 of the sample's total X; returns false. A kept sample writes w x light to
+ * (throughput x L x the map's Intensity) of a sample marked in path_flag or not
+ * (PATH_RAY_PHOTON_NT_PROBE, never read from a value: x has any sign under dispersion, M3.STF-B).
+ * A probe sample keeps none: its running total t, *probe, grows by the light's RGB sum x, and the
+ * stop test's sums get w x and w ((t + x)^2 - t^2), so over all its gathers they hold w X and w X^2
+ * of the sample's total X; returns false. A kept sample writes w x light to
  * Combined's photon light (the Caustics pass, or PASS_PHOTON_NT_COMBINED: the same light, so
  * with the Caustics pass on it is written once) instead of Combined and the aux buffer; the matte
  * and volume guiding passes keep equal weights (x PHOTON_NT_KEPT_SCALE); returns true. A photon
@@ -787,7 +788,7 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
                                            ccl_global float *ccl_restrict buffer)
 {
   const float w = map->nt_weight;
-  if (*probe >= 0.0f) {
+  if (path_flag & PATH_RAY_PHOTON_NT_PROBE) {
     const float3 rgb = spectrum_to_rgb(ensure_finite(light));
     const float x = rgb.x + rgb.y + rgb.z;
     const float t = *probe;
@@ -855,7 +856,9 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     /* Noise Threshold's probe test (M3.STF): Combined's and the Caustics pass's photon light
      * weighted by photon counts, or a probe's sums. A kept sample's light goes to the Indirect
      * light passes' photon light weighted by w too (item 2), so they add up to Combined. */
-    float probe = INTEGRATOR_STATE(state, path, photon_probe);
+    float probe = (path_flag & PATH_RAY_PHOTON_NT_PROBE) ?
+                      INTEGRATOR_STATE(state, path, photon_probe) :
+                      0.0f;
     if (!photon_nt_write(
             kg, map, path_visibility, path_flag, &probe, throughput * L * intensity, buffer))
     {

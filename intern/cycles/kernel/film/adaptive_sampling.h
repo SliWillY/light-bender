@@ -32,10 +32,11 @@ ccl_device_forceinline bool film_need_sample_pixel(KernelGlobals kg,
 /* Light Bender (D63), M3.STF: a camera sample's start while caustic photons render with Noise
  * Threshold (PASS_PHOTON_NT; PHOTON_NT_* in photon_caustics_types.h). `sample` is the effective
  * sample (film_write_sample()), whose index from the render's sample offset is the pixel's own
- * count: a probe's photon light starts at 0; any other sample keeps its photon light (-1) and adds
- * its photon map's weight to the pixel's W, whether its path gathers or not. The map is the one
- * its gathers read: on the CPU the pass's, on the GPU that of the sample in the call's table, by
- * the same index (photon_gpu_map()). */
+ * count: a probe is marked on its path (PATH_RAY_PHOTON_NT_PROBE, kept by
+ * path_state_init_integrator()) and its photon light starts at 0; any other sample keeps its photon
+ * light and adds its photon map's weight to the pixel's W, whether its path gathers or not. The map
+ * is the one its gathers read: on the CPU the pass's, on the GPU that of the sample in the call's
+ * table, by the same index (photon_gpu_map()). */
 ccl_photon_nt_outline void photon_nt_init_sample(KernelGlobals kg,
                                                  IntegratorState state,
                                                  const ccl_global KernelWorkTile *ccl_restrict
@@ -44,10 +45,11 @@ ccl_photon_nt_outline void photon_nt_init_sample(KernelGlobals kg,
                                                  const int sample)
 {
   if (photon_nt_is_probe(uint(sample - int(tile->sample_offset)))) {
+    INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_PHOTON_NT_PROBE;
     INTEGRATOR_STATE_WRITE(state, path, photon_probe) = 0.0f;
     return;
   }
-  INTEGRATOR_STATE_WRITE(state, path, photon_probe) = -1.0f;
+  INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_FLAG_NONE;
 #ifdef __KERNEL_GPU__
   const ccl_global KernelPhotonMap *map = photon_gpu_map(
       (const ccl_global KernelPhotonMapsGPU *)tile->photon_maps, uint(sample));

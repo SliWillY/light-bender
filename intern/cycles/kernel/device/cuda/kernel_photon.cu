@@ -575,7 +575,9 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
   }
   /* Noise Threshold's probe test (M3.STF), as photon_gather_write(): no light passes here. */
   if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
-    float probe = INTEGRATOR_STATE(state, path, photon_probe);
+    float probe = (path_flag & PATH_RAY_PHOTON_NT_PROBE) ?
+                      INTEGRATOR_STATE(state, path, photon_probe) :
+                      0.0f;
     if (!photon_nt_write(nullptr,
                          map,
                          PathRayVisibility(visibility),
