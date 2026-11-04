@@ -19,6 +19,7 @@
 #include "util/math_cdf.h"
 #include "util/time.h"
 
+/* Light Bender (D63), M3.STF (Film::update_passes(), device_update()). */
 #include <algorithm>
 #include <cstring>
 

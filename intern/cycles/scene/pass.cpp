@@ -99,6 +99,7 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("volume_majorant", PASS_VOLUME_MAJORANT);
     pass_type_enum.insert("volume_majorant_sample_count", PASS_VOLUME_MAJORANT_SAMPLE_COUNT);
     pass_type_enum.insert("photon_adaptive", PASS_PHOTON_ADAPTIVE);
+    /* Light Bender (D63), M3.STF: the probe test's internal passes. */
     pass_type_enum.insert("photon_nt", PASS_PHOTON_NT);
     pass_type_enum.insert("photon_nt_combined", PASS_PHOTON_NT_COMBINED);
     pass_type_enum.insert("photon_nt_light", PASS_PHOTON_NT_LIGHT);
@@ -323,8 +324,8 @@ PassInfo Pass::get_info(const PassType type,
       break;
     case PASS_PHOTON_NT_LIGHT:
     case PASS_PHOTON_NT_COMBINED:
-      /* Combined's photon light under the probe test, or a light pass's or light group's
-       * (PASS_PHOTON_NT_LIGHT), weighted by photon counts. */
+      /* Light Bender (D63), M3.STF: Combined's photon light under the probe test, or a light
+       * pass's or light group's (PASS_PHOTON_NT_LIGHT), weighted by photon counts. */
       pass_info.num_components = 3;
       pass_info.use_filter = false;
       break;
@@ -498,6 +499,7 @@ std::ostream &operator<<(std::ostream &os, const Pass &pass)
   return os;
 }
 
+/* Light Bender (D63), M3.STF item 2 (scene/pass.h). */
 string photon_nt_light_pass_name(const PassType type)
 {
   return string("Photon NT ") + pass_type_as_string(type);

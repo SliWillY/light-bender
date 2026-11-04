@@ -111,6 +111,7 @@ bool WorkTileScheduler::get_work(KernelWorkTile *work_tile_, const int max_work_
   work_tile.start_sample = sample_start_ + start_sample;
   work_tile.num_samples = min(tile_size_.num_samples, samples_num_ - start_sample);
   work_tile.sample_offset = sample_offset_;
+  /* Light Bender (D63), M3.STF: the photon map table of the samples (photon_nt_init_sample()). */
   work_tile.photon_maps = photon_maps_;
   work_tile.offset = offset_;
   work_tile.stride = stride_;
