@@ -124,7 +124,8 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
      * Var(X_k) = s^2 / w_k, m = S1 / SW is the photon light per sample and
      * s^2 = S2 / sn - (SW / sn) m^2. The pixel's photon light in I's units is n P / W, of variance
      * n^2 s^2 / W: the test adds n m to the intensity, and n s / sqrt(W) x |N(0, 1)|, drawn from a
-     * hash of the pixel and its samples, to the difference, in quadrature. Without probe photons
+     * hash of the pixel, its samples and the seed (so seed sets stop independently, D18, M3.STF-B;
+     * the same inputs on the CPU and the GPU), to the difference, in quadrature. Without probe photons
      * nearby it is the photon-blind test (D75). The hold: a pixel whose pooled probes give n m at
      * least its path-traced I (photon light at least half of it) doesn't converge before
      * photon_nt_hold samples. The decision never reads the photon light the pixel keeps. */
@@ -169,8 +170,9 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
       }
     }
     const uint pix = uint(render_pixel_index);
-    const float u1 = fmaxf(hash_uint3_to_float(pix, n_own, 0x53545a31u), 1e-12f);
-    const float u2 = hash_uint3_to_float(pix, n_own, 0x53545a32u);
+    const uint seed = uint(kernel_data.integrator.seed);
+    const float u1 = fmaxf(hash_uint3_to_float(pix, n_own, 0x53545a31u ^ seed), 1e-12f);
+    const float u2 = hash_uint3_to_float(pix, n_own, 0x53545a32u ^ seed);
     const float d_photon = sd * sqrtf(-2.0f * logf(u1)) * fabsf(cosf(M_2PI_F * u2)) *
                            intensity_scale;
     error_difference = sqrtf(error_difference * error_difference + d_photon * d_photon);
