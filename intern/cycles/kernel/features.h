@@ -190,6 +190,14 @@ CCL_NAMESPACE_BEGIN
     (defined(__KERNEL_CUDA__) && defined(__KERNEL_CUDA_PHOTON__))
 #  define __PHOTON_CAUSTICS__
 #endif
+/* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera
+ * sample and tests convergence. On the GPU that code runs in the main CUDA binary, for photon
+ * renders on OptiX too, so this isn't __PHOTON_CAUSTICS__: the CPU and CUDA have it, and backends
+ * without caustic photons (HIP, Metal, oneAPI) compile that code as stock. OptiX's modules don't
+ * start samples. */
+#if !defined(__KERNEL_GPU__) || defined(__KERNEL_CUDA__)
+#  define __PHOTON_NT__
+#endif
 
 /* Scene-based selective features compilation. */
 

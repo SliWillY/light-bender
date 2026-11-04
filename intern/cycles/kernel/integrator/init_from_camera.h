@@ -88,10 +88,12 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
     /* Count the sample and get an effective sample for this pixel. */
     sample = film_write_sample(kg, state, render_buffer, scheduled_sample, tile->sample_offset);
 
+#ifdef __PHOTON_NT__
     /* Light Bender (D63), M3.STF: the probe test under Noise Threshold with caustic photons. */
     if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
       photon_nt_init_sample(kg, state, tile, render_buffer, sample);
     }
+#endif
   }
 
   /* Initialize random number seed for path. */

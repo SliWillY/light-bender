@@ -7,9 +7,11 @@
 #include "kernel/film/write.h"
 
 /* Light Bender (D63), M3.STF: the probe test's constants and the photon map table. */
-#include "kernel/integrator/photon_caustics_types.h"
+#ifdef __PHOTON_NT__
+#  include "kernel/integrator/photon_caustics_types.h"
 
-#include "util/hash.h"
+#  include "util/hash.h"
+#endif
 
 CCL_NAMESPACE_BEGIN
 
@@ -29,6 +31,7 @@ ccl_device_forceinline bool film_need_sample_pixel(KernelGlobals kg,
   return buffer[aux_w_offset] == 0.0f;
 }
 
+#ifdef __PHOTON_NT__
 /* Light Bender (D63), M3.STF: a camera sample's start while caustic photons render with Noise
  * Threshold (PASS_PHOTON_NT; PHOTON_NT_* in photon_caustics_types.h). `sample` is the effective
  * sample (film_write_sample()), whose index from the render's sample offset is the pixel's own
@@ -50,18 +53,19 @@ ccl_photon_nt_outline void photon_nt_init_sample(KernelGlobals kg,
     return;
   }
   INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_FLAG_NONE;
-#ifdef __KERNEL_GPU__
+#  ifdef __KERNEL_GPU__
   const ccl_global KernelPhotonMap *map = photon_gpu_map(
       (const ccl_global KernelPhotonMapsGPU *)tile->photon_maps, uint(sample));
-#else
+#  else
   const KernelPhotonMap *map = kg->photon_map;
-#endif
+#  endif
   if (map != nullptr) {
     film_write_pass_float(film_pass_pixel_render_buffer(kg, state, render_buffer) +
                               kernel_data.film.pass_photon_nt + PHOTON_NT_W,
                           map->nt_weight);
   }
 }
+#endif /* __PHOTON_NT__ */
 
 /* Determines whether to continue sampling a given pixel or if it has sufficiently converged.
  * Light Bender (D63), M3.STF: x0, y0, x1, y1 are the bounds of the render's pixels (the work's
@@ -75,10 +79,10 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          const int reset,
                                                          const int offset,
                                                          const int stride,
-                                                         const int x0 = 0,
-                                                         const int y0 = 0,
-                                                         const int x1 = 0,
-                                                         const int y1 = 0)
+                                                         const int x0,
+                                                         const int y0,
+                                                         const int x1,
+                                                         const int y1)
 {
   kernel_assert(kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED);
   kernel_assert(kernel_data.film.pass_sample_count != PASS_UNUSED);
@@ -108,6 +112,7 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
   float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
                            intensity_scale;
   float intensity = (I.x + I.y + I.z) * intensity_scale;
+#ifdef __PHOTON_NT__
   bool photon_hold = false;
 
   if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
@@ -179,6 +184,7 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
     const float photon = kernel_read_pass_float(buffer + kernel_data.film.pass_photon_adaptive);
     intensity = fmaxf((I.x + I.y + I.z - photon) * intensity_scale, 0.0f);
   }
+#endif /* __PHOTON_NT__ */
 
   /* Anything with R+G+B > 1 is highly exposed - even in sRGB it's a range that
    * some displays aren't even able to display without significant losses in
@@ -197,7 +203,11 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
 
   /* A small epsilon is added to the divisor to prevent division by zero. */
   const float error = error_difference / (0.0001f + error_normalize);
+#ifdef __PHOTON_NT__
   const bool did_converge = (error < threshold) && !photon_hold;
+#else
+  const bool did_converge = (error < threshold);
+#endif
 
   const uint aux_w_offset = kernel_data.film.pass_adaptive_aux_buffer + 3;
   buffer[aux_w_offset] = did_converge;

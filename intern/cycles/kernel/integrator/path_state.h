@@ -59,6 +59,7 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = rng_pixel;
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM;
   INTEGRATOR_STATE_WRITE(state, path, visibility) = PATH_RAY_VISIBILITY_CAMERA;
+#ifdef __PHOTON_NT__
   /* Light Bender (D63), M3.STF-B: the probe mark set at the sample's start stays on the path
    * (photon_nt_init_sample(), also across a restart after a texture cache miss). */
   const uint32_t photon_nt_mark = (kernel_data.film.pass_photon_nt != PASS_UNUSED) ?
@@ -67,6 +68,9 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
                                       PATH_RAY_FLAG_NONE;
   INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND |
                                               photon_nt_mark;
+#else
+  INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND;
+#endif
   INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = 0.0f;
   INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = FLT_MAX;
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
