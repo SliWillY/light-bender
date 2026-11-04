@@ -103,6 +103,8 @@ void PathTraceWorkCPU::render_samples(RenderStatistics &statistics,
       work_tile.num_samples = 1;
       work_tile.offset = effective_buffer_params_.offset;
       work_tile.stride = effective_buffer_params_.stride;
+      /* Light Bender (D63), M3.STF: unused on the CPU (the kernel globals' photon map). */
+      work_tile.photon_maps = 0;
 
       ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*kernel_thread_globals_);
 
@@ -264,6 +266,14 @@ int PathTraceWorkCPU::adaptive_sampling_converge_filter_count_active(const float
   float *render_buffer = buffers_->buffer.data();
 
   uint num_active_pixels = 0;
+
+  /* Light Bender (D63), M3.STF: the bounds of the probe test's pool. */
+  for (ThreadKernelGlobalsCPU &kernel_globals : *kernel_thread_globals_) {
+    kernel_globals.photon_nt_bounds[0] = full_x;
+    kernel_globals.photon_nt_bounds[1] = full_y;
+    kernel_globals.photon_nt_bounds[2] = full_x + width;
+    kernel_globals.photon_nt_bounds[3] = full_y + height;
+  }
 
   tbb::task_arena local_arena = local_tbb_arena_create(device_);
 

@@ -205,8 +205,19 @@ bool KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
   (void)stride;
   return false;
 #else
-  return film_adaptive_sampling_convergence_check(
-      kg, render_buffer, x, y, threshold, reset, offset, stride);
+  /* Light Bender (D63), M3.STF: with the bounds of the probe test's pool. */
+  return film_adaptive_sampling_convergence_check(kg,
+                                                  render_buffer,
+                                                  x,
+                                                  y,
+                                                  threshold,
+                                                  reset,
+                                                  offset,
+                                                  stride,
+                                                  kg->photon_nt_bounds[0],
+                                                  kg->photon_nt_bounds[1],
+                                                  kg->photon_nt_bounds[2],
+                                                  kg->photon_nt_bounds[3]);
 #endif
 }
 

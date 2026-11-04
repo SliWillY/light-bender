@@ -404,6 +404,10 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
                              samples_num,
                              sample_offset,
                              device_scene_->data.integrator.scrambling_distance);
+  /* Light Bender (D63), M3.STF: the samples' start reads their photon maps' weights under Noise
+   * Threshold (photon_nt_init_sample()). */
+  work_tile_scheduler_.set_photon_maps(photon_caustics_ ? photon_caustics_->maps_table_device_pointer() :
+                                                          0);
 
   enqueue_reset();
 

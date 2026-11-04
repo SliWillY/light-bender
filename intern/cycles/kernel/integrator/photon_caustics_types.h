@@ -440,7 +440,56 @@ struct KernelPhotonMap {
    * resolution divider as the pass radius has it. 0: the map's radius for every gather. The beam
    * estimate and the volume gathers keep the map's radius. */
   float footprint_radius_scale = 0.0f;
+  /* Noise Threshold's probe test (M3.STF, PHOTON_NT_*): the map's weight w, its traced photon
+   * paths / Photons, from the photon schedule only (a pass's budget, the navigation divider's
+   * paths), never from photon values. A kept sample's photon light counts w times, divided by the
+   * pixel's sum of w (photon_nt_write()). Set by the host for every map; 1 at Photons paths. */
+  float nt_weight = 1.0f;
 };
+
+/* Noise Threshold with caustic photons, the probe test (Light Bender (D63), M3.STF; design
+ * M3.ST to M3.ST-D, docs/progress.md). One sample in PHOTON_NT_PERIOD, the one whose index from the
+ * render's sample offset is PHOTON_NT_PHASE modulo the period, is a probe: it keeps no photon
+ * light, and its total photon light x (RGB sum over all its gathers: surface, continued, fog
+ * segments) goes to the stop test's sums, w x and w x^2, w its map's weight. Every other sample
+ * keeps its photon light X weighted by w, apart from path-traced light (in the Caustics pass, or
+ * PASS_PHOTON_NT_COMBINED), and adds w to the pixel's W; the read-out divides that light by W
+ * (C / n + P / W, kernel/film/read.h). The stop test reads the probes pooled over 5 x 5 pixels,
+ * never the photon light a pixel keeps (film_adaptive_sampling_convergence_check()). PASS_PHOTON_NT
+ * holds W, then the probes' sums. Passes that keep equal weights (the Shadow Catcher Matte, the
+ * volume guiding passes) take a kept sample's light x PHOTON_NT_KEPT_SCALE. */
+#define PHOTON_NT_PERIOD 16u
+#define PHOTON_NT_PHASE 8u
+#define PHOTON_NT_KEPT_SCALE (16.0f / 15.0f)
+#define PHOTON_NT_W 0
+#define PHOTON_NT_PROBE 1
+#define PHOTON_NT_PROBE_SQUARE 2
+/* The stop test's pool: (2 x PHOTON_NT_POOL + 1)^2 pixels, clipped at the render's bounds. */
+#define PHOTON_NT_POOL 2
+/* The hold (KernelIntegrator::photon_nt_hold): photon-lit pixels sample at least this many
+ * samples, since the denoisers clean photon noise poorly below it (M3.ST-C). */
+#define PHOTON_NT_HOLD_SAMPLES 256
+
+/* Of a pixel's n samples, the probes. */
+ccl_device_inline uint photon_nt_probe_count(const uint n)
+{
+  return (n + (PHOTON_NT_PERIOD - 1u - PHOTON_NT_PHASE)) / PHOTON_NT_PERIOD;
+}
+
+/* Whether a pixel's sample of index n (from the render's sample offset) is a probe. */
+ccl_device_inline bool photon_nt_is_probe(const uint n)
+{
+  return (n % PHOTON_NT_PERIOD) == PHOTON_NT_PHASE;
+}
+
+/* The NT writers and the stop test's photon terms: inline on the GPU, out of line on the CPU,
+ * whose inlining (and with /fp:fast its rounding) follows function sizes, so that renders without
+ * Noise Threshold keep their bits (as ccl_photon_outline). */
+#ifdef __KERNEL_GPU__
+#  define ccl_photon_nt_outline ccl_device_inline
+#else
+#  define ccl_photon_nt_outline static ccl_never_inline
+#endif
 
 /* The records a surface gather visits when its cells hold num_records > cap of them: every
  * stride-th from `offset` in the query's record order (its cells' records in slot order), with

@@ -701,8 +701,19 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   bool converged = true;
 
   if (x < sw && y < sh) {
-    converged = ccl_gpu_kernel_call(film_adaptive_sampling_convergence_check(
-        nullptr, render_buffer, sx + x, sy + y, threshold, reset, offset, stride));
+    /* Light Bender (D63), M3.STF: with the bounds of the probe test's pool. */
+    converged = ccl_gpu_kernel_call(film_adaptive_sampling_convergence_check(nullptr,
+                                                                             render_buffer,
+                                                                             sx + x,
+                                                                             sy + y,
+                                                                             threshold,
+                                                                             reset,
+                                                                             offset,
+                                                                             stride,
+                                                                             sx,
+                                                                             sy,
+                                                                             sx + sw,
+                                                                             sy + sh));
   }
 
 #ifdef __KERNEL_ONEAPI__

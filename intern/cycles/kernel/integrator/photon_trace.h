@@ -4277,7 +4277,7 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   const PhotonGatherBounces camera = photon_gather_camera_bounces(state);
   PhotonGatherPasses passes;
   const bool use_passes = photon_gather_passes_init(
-      kg, map, path_flag, buffer, throughput, &passes);
+      kg, state, map, path_flag, buffer, throughput, &passes);
   passes.split = false;
 
 #  ifdef __KERNEL_OPTIX__

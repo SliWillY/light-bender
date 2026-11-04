@@ -5,6 +5,8 @@
 #include "integrator/pass_accessor.h"
 
 #include "kernel/types.h"
+/* Light Bender (D63), M3.STF: the probe test's pass layout (PHOTON_NT_*). */
+#include "kernel/integrator/photon_caustics_types.h"
 #include "session/buffers.h"
 
 #include "util/log.h"
@@ -295,6 +297,36 @@ void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
                                                            destination.num_components;
 
   kfilm_convert->is_denoised = (mode == PassMode::DENOISED);
+
+  /* Light Bender (D63), M3.STF: under Noise Threshold with caustic photons their light is kept
+   * apart, weighted by photon counts (PASS_PHOTON_NT, PHOTON_NT_* in photon_caustics_types.h):
+   * the noisy Combined (the display, the denoisers' input, the Noisy Image, saved results) reads
+   * C / n + P / W, the Caustics pass Caustics / W, and the shadow catcher's division takes
+   * Combined's photon light (film_get_pass_pixel_combined(), _float3(),
+   * film_calculate_shadow_catcher()). Denoised passes hold their final pixels. */
+  kfilm_convert->pass_photon_nt_part = PASS_UNUSED;
+  kfilm_convert->pass_photon_nt_w = PASS_UNUSED;
+  kfilm_convert->photon_nt_only = 0;
+  kfilm_convert->pass_photon_nt_combined = PASS_UNUSED;
+  kfilm_convert->photon_nt_pad = 0;
+  const int pass_nt = buffer_params.get_pass_offset(PASS_PHOTON_NT);
+  if (pass_nt != PASS_UNUSED && mode == PassMode::NOISY) {
+    const int pass_caustics = buffer_params.get_pass_offset(PASS_CAUSTICS);
+    const int pass_nt_combined = buffer_params.get_pass_offset(PASS_PHOTON_NT_COMBINED);
+    const int combined_photon = (pass_nt_combined != PASS_UNUSED) ? pass_nt_combined :
+                                                                    pass_caustics;
+    kfilm_convert->pass_photon_nt_w = pass_nt + PHOTON_NT_W;
+    kfilm_convert->pass_photon_nt_combined = combined_photon;
+    if (type == PASS_COMBINED && !pass_access_info_.is_lightgroup &&
+        pass_access_info_.offset == buffer_params.get_pass_offset(PASS_COMBINED))
+    {
+      kfilm_convert->pass_photon_nt_part = combined_photon;
+    }
+    else if (type == PASS_CAUSTICS && pass_access_info_.offset == pass_caustics) {
+      kfilm_convert->pass_photon_nt_part = pass_caustics;
+      kfilm_convert->photon_nt_only = 1;
+    }
+  }
 }
 
 bool PassAccessor::set_render_tile_pixels(RenderBuffers *render_buffers, const Source &source)

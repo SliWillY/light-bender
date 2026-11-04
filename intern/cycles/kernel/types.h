@@ -483,6 +483,13 @@ enum PassType {
    * written to Combined, summed over RGB, which the stop test leaves out
    * (photon_film_write_combined()). */
   PASS_PHOTON_ADAPTIVE,
+  /* Light Bender (D63), M3.STF: caustic photons under Noise Threshold with the probe test
+   * (internal; kernel/integrator/photon_caustics_types.h, PHOTON_NT_*): per pixel the weights' sum
+   * W of the samples that keep their photon light, and the probe samples' sums. */
+  PASS_PHOTON_NT,
+  /* Combined's photon light (RGB, weighted by photon counts) when the Caustics pass, which holds
+   * the same light, is off (internal). */
+  PASS_PHOTON_NT_COMBINED,
   PASS_CATEGORY_DATA_END = 63,
 
   /* Denoising passes */
@@ -1376,8 +1383,18 @@ struct KernelFilmConvert {
 
   int is_denoised;
 
-  /* Padding. */
-  int pad1;
+  /* Light Bender (D63), M3.STF (took the place of a padding member): while caustic photons render
+   * with Noise Threshold, their light stays apart from path-traced light, weighted by photon counts
+   * (kernel/integrator/photon_caustics_types.h, PHOTON_NT_*). The read of a noisy pass adds
+   * its photon part divided by the pixel's weights' sum W: pass_photon_nt_part is that part's
+   * offset (the noisy Combined: Combined's photon light; the Caustics pass: itself, with
+   * photon_nt_only, as photon light only), else PASS_UNUSED; pass_photon_nt_w is W's offset;
+   * pass_photon_nt_combined Combined's photon light, for the shadow catcher's division. */
+  int pass_photon_nt_part;
+  int pass_photon_nt_w;
+  int photon_nt_only;
+  int pass_photon_nt_combined;
+  int photon_nt_pad;
 };
 static_assert_align(KernelFilmConvert, 16);
 
@@ -1811,6 +1828,11 @@ struct KernelWorkTile {
   /* Precalculated parameters used by init_from_camera kernel on GPU. */
   int path_index_offset;
   int work_size;
+
+  /* Light Bender (D63), M3.STF: on the GPU, the device address of the render call's photon map
+   * table (KernelPhotonMapsGPU) while caustic photons render with Noise Threshold, so that a
+   * sample's start finds its map's weight (photon_nt_init_sample()); 0 otherwise. */
+  uint64_t photon_maps;
 };
 
 /* Shader Evaluation.

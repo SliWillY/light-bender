@@ -360,7 +360,18 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     LOG_INFO << "Caustic photons: Path Guiding is on, so the roughness threshold is off: rough "
                 "reflection lobes are cut as sharp ones and lit by photons (the rule before M3.T8)";
   }
-  kintegrator->photon_rough_pad = 0;
+  /* Light Bender (D63), M3.STF: Noise Threshold's probe test holds photon-lit pixels to 256
+   * samples, at most the render's own (its sample subset's). */
+  {
+    const int render_samples = (aa_samples > 0) ? min(aa_samples, MAX_SAMPLES) : MAX_SAMPLES;
+    const int subset_samples = use_sample_subset ?
+                                   max(min(sample_subset_offset + sample_subset_length,
+                                           render_samples) -
+                                           sample_subset_offset,
+                                       0) :
+                                   render_samples;
+    kintegrator->photon_nt_hold = use_photons ? min(PHOTON_NT_HOLD_SAMPLES, subset_samples) : 0;
+  }
   kintegrator->caustics_reflective = caustics_reflective && !use_photons;
   kintegrator->caustics_refractive = caustics_refractive && !use_photons;
   kintegrator->filter_glossy = (filter_glossy == 0.0f) ? FLT_MAX : 1.0f / filter_glossy;

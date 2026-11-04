@@ -100,6 +100,10 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
    * caustic_pixels on the GPU), owned by the work (PathTraceWorkCPU) and shared by all threads (a
    * pixel's sample runs on one thread); null when not marked. */
   uchar *photon_caustic_pixels = nullptr;
+  /* Light Bender (D63), M3.STF: the bounds (x0, y0, x1, y1) of the work's pixels, which the
+   * probe test pools over (film_adaptive_sampling_convergence_check()); set by the work before its
+   * checks. */
+  int photon_nt_bounds[4] = {0, 0, 0, 0};
 
  protected:
   Profiler &cpu_profiler_;

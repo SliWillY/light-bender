@@ -6,6 +6,11 @@
 
 #include "kernel/film/write.h"
 
+/* Light Bender (D63), M3.STF: the probe test's constants and the photon map table. */
+#include "kernel/integrator/photon_caustics_types.h"
+
+#include "util/hash.h"
+
 CCL_NAMESPACE_BEGIN
 
 /* Check whether the pixel has converged and should not be sampled anymore. */
@@ -24,7 +29,41 @@ ccl_device_forceinline bool film_need_sample_pixel(KernelGlobals kg,
   return buffer[aux_w_offset] == 0.0f;
 }
 
-/* Determines whether to continue sampling a given pixel or if it has sufficiently converged. */
+/* Light Bender (D63), M3.STF: a camera sample's start while caustic photons render with Noise
+ * Threshold (PASS_PHOTON_NT; PHOTON_NT_* in photon_caustics_types.h). `sample` is the effective
+ * sample (film_write_sample()), whose index from the render's sample offset is the pixel's own
+ * count: a probe's photon light starts at 0; any other sample keeps its photon light (-1) and adds
+ * its photon map's weight to the pixel's W, whether its path gathers or not. The map is the one
+ * its gathers read: on the CPU the pass's, on the GPU that of the sample in the call's table, by
+ * the same index (photon_gpu_map()). */
+ccl_photon_nt_outline void photon_nt_init_sample(KernelGlobals kg,
+                                                 IntegratorState state,
+                                                 const ccl_global KernelWorkTile *ccl_restrict
+                                                     tile,
+                                                 ccl_global float *render_buffer,
+                                                 const int sample)
+{
+  if (photon_nt_is_probe(uint(sample - int(tile->sample_offset)))) {
+    INTEGRATOR_STATE_WRITE(state, path, photon_probe) = 0.0f;
+    return;
+  }
+  INTEGRATOR_STATE_WRITE(state, path, photon_probe) = -1.0f;
+#ifdef __KERNEL_GPU__
+  const ccl_global KernelPhotonMap *map = photon_gpu_map(
+      (const ccl_global KernelPhotonMapsGPU *)tile->photon_maps, uint(sample));
+#else
+  const KernelPhotonMap *map = kg->photon_map;
+#endif
+  if (map != nullptr) {
+    film_write_pass_float(film_pass_pixel_render_buffer(kg, state, render_buffer) +
+                              kernel_data.film.pass_photon_nt + PHOTON_NT_W,
+                          map->nt_weight);
+  }
+}
+
+/* Determines whether to continue sampling a given pixel or if it has sufficiently converged.
+ * Light Bender (D63), M3.STF: x0, y0, x1, y1 are the bounds of the render's pixels (the work's
+ * buffer: a tile, a border region) that the probe test pools over. */
 
 ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          ccl_global float *render_buffer,
@@ -33,7 +72,11 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          const float threshold,
                                                          const int reset,
                                                          const int offset,
-                                                         const int stride)
+                                                         const int stride,
+                                                         const int x0 = 0,
+                                                         const int y0 = 0,
+                                                         const int x1 = 0,
+                                                         const int y1 = 0)
 {
   kernel_assert(kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED);
   kernel_assert(kernel_data.film.pass_sample_count != PASS_UNUSED);
@@ -60,16 +103,77 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
 
   /* The per pixel error as seen in section 2.1 of
    * "A hierarchical automatic stopping condition for Monte Carlo global illumination" */
-  const float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
-                                 intensity_scale;
+  float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
+                           intensity_scale;
   float intensity = (I.x + I.y + I.z) * intensity_scale;
+  bool photon_hold = false;
 
-  /* Light Bender (D63), M3.GF item 10 (D74, method (a)): while caustic photons render, their light
-   * cancels in I - A (photon_film_write_combined()) and the pass holds it, summed over RGB, so it
-   * leaves the intensity too: the test sees the path-traced light and its noise only. The stopping
-   * time then doesn't follow the photon values; with stock's test a pixel whose gathers had found
-   * no photon yet looked converged and stopped, and dim photon light read dark. */
-  if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+  if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
+    /* Light Bender (D63), M3.STF: the probe test while caustic photons render (PHOTON_NT_* in
+     * photon_caustics_types.h). I and A hold path-traced light only; a kept sample's photon light is
+     * apart, weighted by w. The probes, pooled over the neighbourhood within the render's bounds,
+     * give S1 = sum w x, S2 = sum w x^2, sn probes and SW their weights' sum, estimated per pixel as
+     * probes_q W_q / kept_q (a pixel's probes and kept samples share its passes). With
+     * Var(X_k) = s^2 / w_k, m = S1 / SW is the photon light per sample and
+     * s^2 = S2 / sn - (SW / sn) m^2. The pixel's photon light in I's units is n P / W, of variance
+     * n^2 s^2 / W: the test adds n m to the intensity, and n s / sqrt(W) x |N(0, 1)|, drawn from a
+     * hash of the pixel and its samples, to the difference, in quadrature. Without probe photons
+     * nearby it is the photon-blind test (D75). The hold: a pixel whose pooled probes give n m at
+     * least its path-traced I (photon light at least half of it) doesn't converge before
+     * photon_nt_hold samples. The decision never reads the photon light the pixel keeps. */
+    const int pass_nt = kernel_data.film.pass_photon_nt;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    float sn = 0.0f;
+    float sw = 0.0f;
+    for (int dy = -PHOTON_NT_POOL; dy <= PHOTON_NT_POOL; dy++) {
+      for (int dx = -PHOTON_NT_POOL; dx <= PHOTON_NT_POOL; dx++) {
+        const int nx = x + dx;
+        const int ny = y + dy;
+        if ((dx != 0 || dy != 0) && (x1 <= x0 || nx < x0 || nx >= x1 || ny < y0 || ny >= y1)) {
+          continue;
+        }
+        const ccl_global float *b = render_buffer + (uint64_t)(offset + nx + ny * stride) *
+                                                        kernel_data.film.pass_stride;
+        const uint nq = __float_as_uint(b[kernel_data.film.pass_sample_count]);
+        const uint pq = photon_nt_probe_count(nq);
+        const uint kq = nq - pq;
+        s1 += b[pass_nt + PHOTON_NT_PROBE];
+        s2 += b[pass_nt + PHOTON_NT_PROBE_SQUARE];
+        sn += float(pq);
+        sw += (kq > 0) ? float(pq) * b[pass_nt + PHOTON_NT_W] / float(kq) : float(pq);
+      }
+    }
+    const uint n_own = __float_as_uint(buffer[kernel_data.film.pass_sample_count]);
+    const float w_own = buffer[pass_nt + PHOTON_NT_W];
+    float U = 0.0f;
+    float sd = 0.0f;
+    if (sn > 0.0f && sw > 0.0f) {
+      const float m = s1 / sw;
+      const float s_sq = fmaxf(s2 / sn - (sw / sn) * m * m, 0.0f);
+      U = float(n_own) * m;
+      if (w_own > 0.0f) {
+        sd = float(n_own) * sqrtf(s_sq / w_own);
+      }
+      if (int(n_own) < kernel_data.integrator.photon_nt_hold && m > 0.0f &&
+          m * float(n_own) >= (I.x + I.y + I.z))
+      {
+        photon_hold = true;
+      }
+    }
+    const uint pix = uint(render_pixel_index);
+    const float u1 = fmaxf(hash_uint3_to_float(pix, n_own, 0x53545a31u), 1e-12f);
+    const float u2 = hash_uint3_to_float(pix, n_own, 0x53545a32u);
+    const float d_photon = sd * sqrtf(-2.0f * logf(u1)) * fabsf(cosf(M_2PI_F * u2)) *
+                           intensity_scale;
+    error_difference = sqrtf(error_difference * error_difference + d_photon * d_photon);
+    intensity = fmaxf((I.x + I.y + I.z + U) * intensity_scale, 0.0f);
+  }
+  else if (kernel_data.film.pass_photon_adaptive != PASS_UNUSED) {
+    /* Light Bender (D63), M3.GF item 10 (D74, method (a)), the debug setting
+     * CYCLES_PHOTON_NT_BLIND=1 since M3.STF: while caustic photons render, their light cancels in
+     * I - A (photon_film_write_combined()) and the pass holds it, summed over RGB, so it leaves the
+     * intensity too: the test sees the path-traced light and its noise only. */
     const float photon = kernel_read_pass_float(buffer + kernel_data.film.pass_photon_adaptive);
     intensity = fmaxf((I.x + I.y + I.z - photon) * intensity_scale, 0.0f);
   }
@@ -91,7 +195,7 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
 
   /* A small epsilon is added to the divisor to prevent division by zero. */
   const float error = error_difference / (0.0001f + error_normalize);
-  const bool did_converge = (error < threshold);
+  const bool did_converge = (error < threshold) && !photon_hold;
 
   const uint aux_w_offset = kernel_data.film.pass_adaptive_aux_buffer + 3;
   buffer[aux_w_offset] = did_converge;

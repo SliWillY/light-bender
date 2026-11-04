@@ -23,6 +23,13 @@ class WorkTileScheduler {
   /* To indicate if there is accelerated RT support. */
   void set_accelerated_rt(bool accelerated_rt);
 
+  /* Light Bender (D63), M3.STF: the device address of the photon map table of the scheduled
+   * samples (KernelWorkTile::photon_maps), 0 for none. */
+  void set_photon_maps(const uint64_t photon_maps)
+  {
+    photon_maps_ = photon_maps;
+  }
+
   /* MAximum path states which are allowed to be used by a single scheduled work tile.
    *
    * Affects the scheduled work size: the work size will be as big as possible, but will not exceed
@@ -69,6 +76,9 @@ class WorkTileScheduler {
 
   /* Scrambling Distance requires adapted tile size */
   float scrambling_distance_;
+
+  /* Light Bender (D63), M3.STF (set_photon_maps()). */
+  uint64_t photon_maps_ = 0;
 
   /* Start sample of index and number of samples which are to be rendered.
    * The scheduler will cover samples range of [start, start + num] over the entire image

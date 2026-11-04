@@ -633,14 +633,27 @@ ccl_device_inline void photon_gather_write_light_passes(KernelGlobals kg,
  * film_write_direct_light() puts the light of camera paths: not on a path that has hit a shadow
  * catcher. Returns whether there are any. */
 ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
+                                                 ConstIntegratorState state,
                                                  const ccl_global KernelPhotonMap *map,
                                                  const uint32_t path_flag,
                                                  ccl_global float *buffer,
                                                  const Spectrum throughput,
                                                  ccl_private PhotonGatherPasses *passes)
 {
-  const bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
-                        !(path_flag & PATH_RAY_SHADOW_CATCHER_HIT);
+  bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
+                  !(path_flag & PATH_RAY_SHADOW_CATCHER_HIT);
+  passes->intensity = map->intensity;
+  if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
+    /* Noise Threshold's probe test (M3.STF): a probe sample keeps no photon light, so it writes
+     * none to the light passes and light groups either; a kept sample's light goes there with equal
+     * weights (photon_gather_write()). */
+    if (INTEGRATOR_STATE(state, path, photon_probe) >= 0.0f) {
+      any_pass = false;
+    }
+    else {
+      passes->intensity *= PHOTON_NT_KEPT_SCALE;
+    }
+  }
   passes->light_passes = any_pass && (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES);
   passes->lightgroups = any_pass && kernel_data.film.pass_lightgroup != PASS_UNUSED;
   passes->split = passes->light_passes && !(path_flag & PATH_RAY_ANY_PASS);
@@ -649,7 +662,6 @@ ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
   passes->num_lightgroups = 0;
   passes->buffer = buffer;
   passes->throughput = throughput;
-  passes->intensity = map->intensity;
   passes->inv_kernel_area = map->inv_kernel_area;
   return passes->light_passes || passes->lightgroups;
 }
@@ -702,10 +714,61 @@ ccl_device_inline void photon_film_write_combined(KernelGlobals kg,
   film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, contribution);
 }
 
+/* Light Bender (D63), M3.STF: Noise Threshold's probe test while caustic photons render
+ * (PASS_PHOTON_NT; PHOTON_NT_* in photon_caustics_types.h). The light `light` of one gather
+ * (throughput x L x the map's Intensity) of a sample whose running probe value is *probe
+ * (photon_nt_init_sample()). A probe sample keeps none: its running total t grows by the light's
+ * RGB sum x, and the stop test's sums get w x and w ((t + x)^2 - t^2), so over all its gathers they
+ * hold w X and w X^2 of the sample's total X; returns false. A kept sample writes w x light to
+ * Combined's photon light (the Caustics pass, or PASS_PHOTON_NT_COMBINED: the same light, so
+ * with the Caustics pass on it is written once) instead of Combined and the aux buffer; the matte
+ * and volume guiding passes keep equal weights (x PHOTON_NT_KEPT_SCALE); returns true. A photon
+ * gather never runs on a path that renders the Shadow Catcher pass
+ * (integrate_surface_photon_gather()), so film_write_shadow_catcher() returns false for its light
+ * and Combined gets the light exactly as the Caustics pass does. */
+ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
+                                           const ccl_global KernelPhotonMap *map,
+                                           const PathRayVisibility path_visibility,
+                                           const uint32_t path_flag,
+                                           ccl_private float *probe,
+                                           const Spectrum light,
+                                           ccl_global float *ccl_restrict buffer)
+{
+  const float w = map->nt_weight;
+  if (*probe >= 0.0f) {
+    const float3 rgb = spectrum_to_rgb(ensure_finite(light));
+    const float x = rgb.x + rgb.y + rgb.z;
+    const float t = *probe;
+    const float wx = w * x;
+    ccl_global float *nt = buffer + kernel_data.film.pass_photon_nt;
+    film_write_pass_float(nt + PHOTON_NT_PROBE, wx);
+    film_write_pass_float(nt + PHOTON_NT_PROBE_SQUARE, wx * (x + 2.0f * t));
+    *probe = t + x;
+    return false;
+  }
+  const Spectrum weighted = ensure_finite(light * w);
+  const Spectrum equal = ensure_finite(light * PHOTON_NT_KEPT_SCALE);
+#ifdef __SHADOW_CATCHER__
+  if (!film_write_shadow_catcher(kg, path_flag, equal, buffer))
+#endif
+  {
+    if ((kernel_data.film.light_pass_flag & PASSMASK(COMBINED)) &&
+        kernel_data.film.pass_photon_nt_combined != kernel_data.film.pass_caustics)
+    {
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_photon_nt_combined, weighted);
+    }
+    film_write_volume_scattering_guiding_pass(kg, buffer, path_visibility, path_flag, equal);
+  }
+  if (kernel_data.film.pass_caustics != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, weighted);
+  }
+  return true;
+}
+
 /* Write gathered light L to the combined and Caustics passes, and to the light passes (as
  * pass_flag files it) and light groups set up in passes. */
 ccl_device_inline void photon_gather_write(KernelGlobals kg,
-                                           ConstIntegratorState state,
+                                           IntegratorState state,
                                            const ccl_global KernelPhotonMap *map,
                                            const uint32_t path_flag,
                                            const uint32_t pass_flag,
@@ -732,22 +795,40 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     caustic_pixels[INTEGRATOR_STATE(state, path, render_pixel_index)] = 1;
   }
 
+  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+  /* The Intensity of the light passes and light groups. */
+  float intensity = map->intensity;
+  const bool use_nt = kernel_data.film.pass_photon_nt != PASS_UNUSED;
+  if (use_nt) {
+    /* Noise Threshold's probe test (M3.STF): Combined's and the Caustics pass's photon light
+     * weighted by photon counts, or a probe's sums; the light passes and light groups below keep
+     * equal weights (photon_gather_passes_init()). */
+    float probe = INTEGRATOR_STATE(state, path, photon_probe);
+    if (!photon_nt_write(
+            kg, map, path_visibility, path_flag, &probe, throughput * L * intensity, buffer))
+    {
+      INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
+      return;
+    }
+    intensity *= PHOTON_NT_KEPT_SCALE;
+  }
+
   Spectrum contribution = throughput * L;
-  if (map->intensity != 1.0f) {
+  if (intensity != 1.0f) {
     /* Intensity, an artistic choice: skipped at 1, so the default is exactly the estimate. */
-    contribution *= map->intensity;
+    contribution *= intensity;
   }
   /* Not clamped (decision D26): photon light is a smooth density estimate, not a firefly, and
    * Clamp Indirect would flatten every bright caustic. As for camera path samples, non-finite
    * values are removed. */
   contribution = ensure_finite(contribution);
 
-  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
-  const int sample = INTEGRATOR_STATE(state, path, sample);
-
-  photon_film_write_combined(kg, path_visibility, path_flag, sample, contribution, buffer);
-  if (kernel_data.film.pass_caustics != PASS_UNUSED) {
-    film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
+  if (!use_nt) {
+    const int sample = INTEGRATOR_STATE(state, path, sample);
+    photon_film_write_combined(kg, path_visibility, path_flag, sample, contribution, buffer);
+    if (kernel_data.film.pass_caustics != PASS_UNUSED) {
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
+    }
   }
 
   if (passes->light_passes) {
@@ -757,11 +838,11 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
       diffuse = photon_gather_contribution(throughput,
                                            photon_gather_sum_get(&passes->diffuse),
                                            passes->inv_kernel_area,
-                                           map->intensity);
+                                           intensity);
       glossy = photon_gather_contribution(throughput,
                                           photon_gather_sum_get(&passes->glossy),
                                           passes->inv_kernel_area,
-                                          map->intensity);
+                                          intensity);
     }
     photon_gather_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
   }
@@ -772,7 +853,7 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
           photon_gather_contribution(throughput,
                                      photon_gather_sum_get(&passes->lightgroup_light[i]),
                                      passes->inv_kernel_area,
-                                     map->intensity));
+                                     intensity));
     }
   }
 }
@@ -796,7 +877,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
  * combined and Caustics passes, and to the light passes and light groups if the scene has them.
  * Kept out of line so the surface kernel is unchanged when the photon pass is off. */
 ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
-                                                         ConstIntegratorState state,
+                                                         IntegratorState state,
                                                          ccl_private ShaderData *sd,
                                                          ccl_global float *ccl_restrict
                                                              render_buffer)
@@ -826,7 +907,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
 
   PhotonGatherPasses passes;
   const bool use_passes = photon_gather_passes_init(
-      kg, map, path_flag, buffer, throughput, &passes);
+      kg, state, map, path_flag, buffer, throughput, &passes);
 #if defined(__KERNEL_CUDA_PHOTON__)
   if (photon_gather_cuda(
           kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes))
@@ -1296,7 +1377,7 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
  * brings: Volume Indirect, or by the pass weights after a surface bounce. Out of line, so the
  * volume kernel is unchanged when the photon pass is off. */
 ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
-                                                        ConstIntegratorState state,
+                                                        IntegratorState state,
                                                         const ccl_private Ray *ray,
                                                         const ccl_private ShaderData *sd,
                                                         const Spectrum sigma_s,
@@ -1332,7 +1413,7 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
 
   PhotonGatherPasses passes;
   const bool use_passes = photon_gather_passes_init(
-      kg, map, path_flag, buffer, throughput, &passes);
+      kg, state, map, path_flag, buffer, throughput, &passes);
   passes.split = false;
   const Spectrum L = use_passes ? photon_volume_gather<true>(
                                       kg, ray, sd, sigma_s, sigma_t, map, &camera, &passes) :

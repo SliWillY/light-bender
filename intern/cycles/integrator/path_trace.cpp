@@ -907,6 +907,14 @@ int64_t PathTrace::photon_cumulative_paths(const int pass, const bool frame) con
   return before[interval] + int64_t(k - first + 1) * interval_paths(interval);
 }
 
+float PathTrace::photon_nt_map_weight(const int paths) const
+{
+  /* A pass of P paths estimates the same light as a full one, with about Photons / P times its
+   * variance: weighted by P / Photons, low-photon passes (the budget's, the navigation divider's)
+   * cost no extra variance (M3.ST-B). 1 at Photons paths. */
+  return float(paths) / float(max(photon_caustics_params_.num_photons, 1));
+}
+
 /* Radius Mode Auto: the positions of a CPU pass's first surface photons, as the GPU reads them
  * back (PathTraceWork::photon_device_surface_positions()). */
 static void photon_caustics_first_surface_positions(const vector<KernelPhoton> &photons,
@@ -1312,14 +1320,13 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                            path_trace_work->photon_cache_wants(pass);
         /* With Radius Mode Auto pass 1 is traced before its radius is known: a placeholder. */
         const bool first_auto = radius_auto && pass == 1;
+        KernelPhotonMap map_params = photon_caustics_pass_.map_params(
+            first_auto ? 1.0f : photon_caustics_pass_radius(pass) * radius_scale);
+        /* Noise Threshold's probe test (M3.STF): the map's weight by its paths (a kept map's is
+         * the one it was traced with). */
+        map_params.nt_weight = photon_nt_map_weight(trace_paths);
         if (!path_trace_work->photon_pass_device(
-                emit,
-                !emitters_uploaded,
-                trace_paths,
-                photon_caustics_pass_.map_params(
-                    first_auto ? 1.0f : photon_caustics_pass_radius(pass) * radius_scale),
-                stats,
-                cache))
+                emit, !emitters_uploaded, trace_paths, map_params, stats, cache))
         {
           failed = true;
           break;
@@ -1486,6 +1493,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       }
       if (radius <= kept->radius) {
         photon_cpu_cache_map_ = kept->map.map;
+        /* Noise Threshold's probe test (M3.STF): the map's weight by its paths. */
+        photon_cpu_cache_map_.nt_weight = photon_nt_map_weight(pass_paths);
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
         PhotonCausticsPass::set_map_footprint_radius(photon_cpu_cache_map_,
                                                      photon_footprint_per_radius());
@@ -1502,6 +1511,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                        kept->map.volume_photons.end());
         photon_caustics_pass_.build(photon_caustics_buffer_, radius, kept->intensity_scale);
         photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
+        photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(pass_paths));
         path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
         PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                            photon_caustics_params_.interactive);
@@ -1599,6 +1609,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     const float radius = photon_caustics_pass_radius(pass) * radius_scale;
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale);
     photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
+    /* Noise Threshold's probe test (M3.STF): the map's weight by its traced paths. */
+    photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(trace_paths));
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                        photon_caustics_params_.interactive);

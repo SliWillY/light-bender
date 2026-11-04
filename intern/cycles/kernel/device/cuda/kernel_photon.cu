@@ -122,6 +122,8 @@ struct PhotonGatherDeferred {
   uint32_t visibility;
   int sample;
   int pixel_index;
+  /* The camera path's state, for Noise Threshold's probe test (photon_nt_write(), M3.STF). */
+  int state;
   PhotonGatherBounces camera;
   /* The random number of the query's subset (photon_gather_subset()), if its cells hold more than
    * the map's gather_cap records. */
@@ -560,6 +562,7 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
                                               const uint32_t path_flag,
                                               const int sample,
                                               const int pixel_index,
+                                              const int state,
                                               ccl_global float *buffer)
 {
   const Spectrum L = rgb_to_spectrum(S) * weight * inv_kernel_area;
@@ -569,6 +572,21 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
   /* The photon budget's caustic pixels, as photon_gather_write(). */
   if (map->caustic_pixels != nullptr) {
     map->caustic_pixels[pixel_index] = 1;
+  }
+  /* Noise Threshold's probe test (M3.STF), as photon_gather_write(): no light passes here. */
+  if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
+    float probe = INTEGRATOR_STATE(state, path, photon_probe);
+    if (!photon_nt_write(nullptr,
+                         map,
+                         PathRayVisibility(visibility),
+                         path_flag,
+                         &probe,
+                         throughput * L * map->intensity,
+                         buffer))
+    {
+      INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
+    }
+    return;
   }
   Spectrum contribution = throughput * L;
   if (map->intensity != 1.0f) {
@@ -594,6 +612,7 @@ ccl_device_forceinline void photon_gather_deferred_write(const ccl_private Photo
                     d->path_flag,
                     d->sample,
                     d->pixel_index,
+                    d->state,
                     d->buffer);
 }
 
@@ -1019,6 +1038,7 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
                       d->path_flag,
                       d->sample,
                       d->pixel_index,
+                      d->state,
                       d->buffer);
   }
 }
@@ -1089,6 +1109,7 @@ ccl_device_forceinline bool photon_gather_general_try(
     d->visibility = uint32_t(INTEGRATOR_STATE(state, path, visibility));
     d->sample = INTEGRATOR_STATE(state, path, sample);
     d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
+    d->state = state;
     d->camera = *camera;
     d->subset_rand = subset_rand;
     d->wi = sd->wi;
@@ -1137,6 +1158,7 @@ ccl_device_forceinline bool photon_gather_general_try(
                     path_flag,
                     INTEGRATOR_STATE(state, path, sample),
                     INTEGRATOR_STATE(state, path, render_pixel_index),
+                    state,
                     buffer);
   return true;
 }
@@ -1162,7 +1184,7 @@ ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
     return;
   }
   PhotonGatherPasses passes;
-  photon_gather_passes_init(kg, map, path_flag, buffer, throughput, &passes);
+  photon_gather_passes_init(kg, state, map, path_flag, buffer, throughput, &passes);
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
   const Spectrum L = photon_gather<false>(kg, state, sd, map, &kern, camera, nullptr);
@@ -1249,6 +1271,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     d->visibility = uint32_t(INTEGRATOR_STATE(state, path, visibility));
     d->sample = INTEGRATOR_STATE(state, path, sample);
     d->pixel_index = INTEGRATOR_STATE(state, path, render_pixel_index);
+    d->state = state;
     d->camera = *camera;
     d->subset_rand = subset_rand;
     return true;
@@ -1266,6 +1289,7 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                     path_flag,
                     INTEGRATOR_STATE(state, path, sample),
                     INTEGRATOR_STATE(state, path, render_pixel_index),
+                    state,
                     buffer);
   return true;
 }

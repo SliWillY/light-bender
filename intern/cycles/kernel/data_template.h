@@ -157,8 +157,11 @@ KERNEL_STRUCT_MEMBER(film, int, pass_guiding_avg_roughness)
 KERNEL_STRUCT_MEMBER(film, int, pass_caustics)
 /* Photon caustics under Noise Threshold (M3.GF, PASS_PHOTON_ADAPTIVE), padded to 16 bytes. */
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_adaptive)
-KERNEL_STRUCT_MEMBER(film, int, photon_pad1)
-KERNEL_STRUCT_MEMBER(film, int, photon_pad2)
+/* Light Bender (D63), M3.STF (in the place of padding members): the probe test under Noise
+ * Threshold with caustic photons (PASS_PHOTON_NT), and Combined's photon light (the Caustics pass,
+ * or PASS_PHOTON_NT_COMBINED when it is off); PASS_UNUSED otherwise. */
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt)
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_combined)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad3)
 KERNEL_STRUCT_END(KernelFilm)
 
@@ -246,7 +249,11 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_photon_caustics)
 /* Photon caustics (M3.T8, D67): the roughness threshold T as T^4 times 0.9999 (so that ties count
  * as rough), 0 for the rule without it; set only while photons render (photon_lobe_is_rough()). */
 KERNEL_STRUCT_MEMBER(integrator, float, photon_rough_threshold)
-KERNEL_STRUCT_MEMBER(integrator, int, photon_rough_pad)
+/* Light Bender (D63), M3.STF (took the place of a padding member): under Noise Threshold with
+ * caustic photons, a pixel whose probe samples show photon light at least as bright as its
+ * path-traced light doesn't converge before this many samples (256, at most the render's samples;
+ * film_adaptive_sampling_convergence_check()). */
+KERNEL_STRUCT_MEMBER(integrator, int, photon_nt_hold)
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)

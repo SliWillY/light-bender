@@ -97,6 +97,22 @@ ccl_device_inline bool film_get_scale_and_scale_exposure(
   return true;
 }
 
+/* Light Bender (D63), M3.STF: a pass's photon light kept apart under Noise Threshold with caustic
+ * photons (KernelFilmConvert::pass_photon_nt_part), weighted by photon counts: its sum over the
+ * pixel's kept samples divided by their weights' sum W, with the pass's exposure. */
+ccl_device_inline float3 film_get_photon_nt_part(const ccl_global KernelFilmConvert *ccl_restrict
+                                                     kfilm_convert,
+                                                 const ccl_global float *ccl_restrict buffer,
+                                                 const int part_offset)
+{
+  const float w = buffer[kfilm_convert->pass_photon_nt_w];
+  if (!(w > 0.0f)) {
+    return zero_float3();
+  }
+  const ccl_global float *photon = buffer + part_offset;
+  return make_float3(photon[0], photon[1], photon[2]) * (kfilm_convert->scale_exposure / w);
+}
+
 /* --------------------------------------------------------------------
  * Float (scalar) passes.
  */
@@ -273,7 +289,18 @@ ccl_device_inline void film_get_pass_pixel_float3(const ccl_global KernelFilmCon
 
   const ccl_global float *in = buffer + kfilm_convert->pass_offset;
 
-  const float3 f = make_float3(in[0], in[1], in[2]) * scale_exposure;
+  float3 f = make_float3(in[0], in[1], in[2]) * scale_exposure;
+  /* Light Bender (D63), M3.STF: photon light kept apart under Noise Threshold. The Caustics pass
+   * holds photon light only: Caustics / W. A pass read as RGB that also holds path-traced light
+   * (the noisy Combined as the denoisers read it) adds its photon part: C / n + P / W. */
+  if (kfilm_convert->pass_photon_nt_part != PASS_UNUSED) {
+    if (kfilm_convert->photon_nt_only) {
+      f = film_get_photon_nt_part(kfilm_convert, buffer, kfilm_convert->pass_offset);
+    }
+    else {
+      f += film_get_photon_nt_part(kfilm_convert, buffer, kfilm_convert->pass_photon_nt_part);
+    }
+  }
 
   pixel[0] = f.x;
   pixel[1] = f.y;
@@ -392,8 +419,14 @@ ccl_device_inline void film_get_pass_pixel_combined(
 
   const ccl_global float *in = buffer + kfilm_convert->pass_offset;
 
-  const float3 color = make_float3(in[0], in[1], in[2]) * scale_exposure;
+  float3 color = make_float3(in[0], in[1], in[2]) * scale_exposure;
   const float alpha = in[3] * scale;
+
+  /* Light Bender (D63), M3.STF: Combined's photon light kept apart under Noise Threshold,
+   * C / n + P / W. */
+  if (kfilm_convert->pass_photon_nt_part != PASS_UNUSED) {
+    color += film_get_photon_nt_part(kfilm_convert, buffer, kfilm_convert->pass_photon_nt_part);
+  }
 
   pixel[0] = color.x;
   pixel[1] = color.y;
@@ -475,8 +508,22 @@ film_calculate_shadow_catcher(const ccl_global KernelFilmConvert *ccl_restrict k
   /* No scaling needed. The integration works in way that number of samples in the combined and
    * shadow catcher passes are the same, and exposure is canceled during the division. */
   const float3 color_catcher = make_float3(in_catcher[0], in_catcher[1], in_catcher[2]);
-  const float3 color_combined = make_float3(in_combined[0], in_combined[1], in_combined[2]);
+  float3 color_combined = make_float3(in_combined[0], in_combined[1], in_combined[2]);
   const float3 color_matte = make_float3(in_matte[0], in_matte[1], in_matte[2]);
+
+  /* Light Bender (D63), M3.STF: under Noise Threshold with caustic photons Combined's photon light
+   * is kept apart (P, weighted by photon counts), while the matte pass takes it with equal weights:
+   * Combined in the matte's units, the sums over the pixel's n samples, is C + n P / W. */
+  if (kfilm_convert->pass_photon_nt_combined != PASS_UNUSED &&
+      kfilm_convert->pass_sample_count != PASS_UNUSED)
+  {
+    const float w = buffer[kfilm_convert->pass_photon_nt_w];
+    if (w > 0.0f) {
+      const uint n = *((const ccl_global uint *)(buffer + kfilm_convert->pass_sample_count));
+      const ccl_global float *photon = buffer + kfilm_convert->pass_photon_nt_combined;
+      color_combined += make_float3(photon[0], photon[1], photon[2]) * (float(n) / w);
+    }
+  }
 
   /* Need to ignore contribution of the matte object when doing division (otherwise there will be
    * artifacts caused by anti-aliasing). Since combined pass is used for adaptive sampling and need

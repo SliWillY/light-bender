@@ -421,6 +421,12 @@ class PhotonCausticsPass {
   {
     set_map_footprint_radius(kernel_map_, per_radius);
   }
+  /* Noise Threshold's probe test (M3.STF): the map's weight, its traced photon paths / Photons
+   * (KernelPhotonMap::nt_weight). */
+  void set_nt_weight(const float weight)
+  {
+    kernel_map_.nt_weight = weight;
+  }
 
  private:
   vector<int> light_ids_;

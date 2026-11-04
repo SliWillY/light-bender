@@ -127,6 +127,13 @@ class PhotonCausticsGPU {
   }
   /* Most maps, so passes, in one render call. */
   int max_maps() const;
+  /* Light Bender (D63), M3.STF: the device address of the render call's map table
+   * (KernelPhotonMapsGPU), which the camera samples' start reads (KernelWorkTile::photon_maps); 0
+   * before the first use_maps(). */
+  uint64_t maps_table_device_pointer() const
+  {
+    return uint64_t(maps_table_.device_pointer);
+  }
 
   /* No photon map for the next samples. */
   void clear_map();

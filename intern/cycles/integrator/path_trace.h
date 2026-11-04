@@ -333,6 +333,9 @@ class PathTrace {
   /* C_k: the photon paths of passes 1 to `pass`, by this render's N_j, or with `frame` by the
    * frame's schedule (photon_budget_frame_paths_). */
   int64_t photon_cumulative_paths(int pass, bool frame = false) const;
+  /* Noise Threshold's probe test (M3.STF): a photon map's weight, its traced photon paths /
+   * Photons (KernelPhotonMap::nt_weight), from the photon schedule only. */
+  float photon_nt_map_weight(int paths) const;
 
   /* Get number of samples in the current state of the render buffers. */
   int get_num_samples_in_buffer();

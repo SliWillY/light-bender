@@ -200,6 +200,9 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_volume_majorant = PASS_UNUSED;
   kfilm->pass_caustics = PASS_UNUSED;
   kfilm->pass_photon_adaptive = PASS_UNUSED;
+  kfilm->pass_photon_nt = PASS_UNUSED;
+  kfilm->pass_photon_nt_combined = PASS_UNUSED;
+  kfilm->photon_pad3 = 0;
   kfilm->pass_lightgroup = PASS_UNUSED;
 
   /* Mark passes as unused so that the kernel knows the pass is inaccessible. */
@@ -371,6 +374,13 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       case PASS_PHOTON_ADAPTIVE:
         kfilm->pass_photon_adaptive = kfilm->pass_stride;
         break;
+      /* Light Bender (D63), M3.STF: the probe test under Noise Threshold with caustic photons. */
+      case PASS_PHOTON_NT:
+        kfilm->pass_photon_nt = kfilm->pass_stride;
+        break;
+      case PASS_PHOTON_NT_COMBINED:
+        kfilm->pass_photon_nt_combined = kfilm->pass_stride;
+        break;
       case PASS_VOLUME_MAJORANT:
         kfilm->pass_volume_majorant = kfilm->pass_stride;
         break;
@@ -464,6 +474,12 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
     }
 
     kfilm->pass_stride += pass->get_info().num_components;
+  }
+
+  /* Light Bender (D63), M3.STF: with the Caustics pass on, it is Combined's photon light under the
+   * probe test (photon_nt_write() writes both the same light). */
+  if (kfilm->pass_photon_nt != PASS_UNUSED && kfilm->pass_photon_nt_combined == PASS_UNUSED) {
+    kfilm->pass_photon_nt_combined = kfilm->pass_caustics;
   }
 
   /* update filter table */
@@ -577,14 +593,30 @@ void Film::update_passes(Scene *scene)
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
-    /* Light Bender (D63), M3.GF item 10 (D74): while caustic photons render, the photon light that
-     * the stop test leaves out (PASS_PHOTON_ADAPTIVE, film_adaptive_sampling_convergence_check()).
-     * CYCLES_PHOTON_NT_STOCK=1, a debug setting for measurements, keeps stock's test. */
-    const char *nt_stock = getenv("CYCLES_PHOTON_NT_STOCK");
-    if (integrator->get_photon_caustics_params(scene->device).use &&
-        !(nt_stock && atoi(nt_stock) != 0))
-    {
-      add_auto_pass(scene, PASS_PHOTON_ADAPTIVE);
+    /* Light Bender (D63), M3.STF: while caustic photons render, the probe test's passes
+     * (PASS_PHOTON_NT, film_adaptive_sampling_convergence_check()), and Combined's photon light
+     * apart from its path-traced light when the Caustics pass, which holds the same light, is off
+     * (PASS_PHOTON_NT_COMBINED). Debug settings for measurements: CYCLES_PHOTON_NT_BLIND=1 takes
+     * M3.GF's photon-blind test instead (D75, method (a): the photon light the stop test leaves
+     * out, PASS_PHOTON_ADAPTIVE), CYCLES_PHOTON_NT_STOCK=1 stock's test (over both). */
+    static const int nt_debug = []() {
+      const char *nt_stock = getenv("CYCLES_PHOTON_NT_STOCK");
+      const char *nt_blind = getenv("CYCLES_PHOTON_NT_BLIND");
+      if (nt_stock && atoi(nt_stock) != 0) {
+        return 2;
+      }
+      return (nt_blind && atoi(nt_blind) != 0) ? 1 : 0;
+    }();
+    if (integrator->get_photon_caustics_params(scene->device).use && nt_debug != 2) {
+      if (nt_debug == 1) {
+        add_auto_pass(scene, PASS_PHOTON_ADAPTIVE);
+      }
+      else {
+        add_auto_pass(scene, PASS_PHOTON_NT);
+        if (!Pass::contains(scene->passes, PASS_CAUSTICS)) {
+          add_auto_pass(scene, PASS_PHOTON_NT_COMBINED);
+        }
+      }
     }
   }
 
