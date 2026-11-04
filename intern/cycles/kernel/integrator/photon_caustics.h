@@ -288,6 +288,9 @@ struct PhotonGatherPasses {
   ccl_global float *buffer;
   Spectrum throughput;
   float intensity;
+  /* The light groups' first pass (KernelFilm::pass_lightgroup), or under Noise Threshold's probe test
+   * their photon light (pass_photon_nt_lightgroup, M3.STF), for every light group write. */
+  int lightgroup_base;
   /* The gather's 1 / (pi r^2): the map's, or the surface gather's own with Radius per Pixel
    * (photon_gather_kernel()). */
   float inv_kernel_area;
@@ -374,7 +377,7 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
     return;
   }
   film_write_pass_spectrum(
-      passes->buffer + kernel_data.film.pass_lightgroup + 3 * group,
+      passes->buffer + passes->lightgroup_base + 3 * group,
       photon_gather_contribution(
           passes->throughput, light, passes->inv_kernel_area, passes->intensity));
 }
@@ -629,6 +632,49 @@ ccl_device_inline void photon_gather_write_light_passes(KernelGlobals kg,
   }
 }
 
+/* photon_gather_write_light_passes() under Noise Threshold's probe test (M3.STF item 2): the
+ * light passes' photon light, kept apart from their path-traced light (PASS_PHOTON_NT_LIGHT),
+ * weighted by photon counts (the light carries the map's weight), so that the read-out divides
+ * it by W as Combined's (kernel/film/read.h) and the passes still add up to Combined. */
+ccl_photon_nt_outline void photon_nt_write_light_passes(KernelGlobals kg,
+                                                        ConstIntegratorState state,
+                                                        const uint32_t path_flag,
+                                                        const Spectrum contribution,
+                                                        const Spectrum diffuse,
+                                                        const Spectrum glossy,
+                                                        ccl_global float *ccl_restrict buffer)
+{
+  Spectrum diffuse_part;
+  Spectrum glossy_part;
+  if (path_flag & PATH_RAY_SURFACE_PASS) {
+    const Spectrum diffuse_weight = INTEGRATOR_STATE(state, path, pass_diffuse_weight);
+    const Spectrum glossy_weight = INTEGRATOR_STATE(state, path, pass_glossy_weight);
+    diffuse_part = diffuse_weight * contribution;
+    glossy_part = glossy_weight * contribution;
+  }
+  else if (path_flag & PATH_RAY_VOLUME_PASS) {
+    if (kernel_data.film.pass_photon_nt_volume != PASS_UNUSED) {
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_photon_nt_volume, contribution);
+    }
+    return;
+  }
+  else {
+    diffuse_part = diffuse;
+    glossy_part = glossy;
+  }
+
+  if (kernel_data.film.pass_photon_nt_glossy != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_photon_nt_glossy, glossy_part);
+  }
+  if (kernel_data.film.pass_photon_nt_transmission != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_photon_nt_transmission,
+                             contribution - diffuse_part - glossy_part);
+  }
+  if (kernel_data.film.pass_photon_nt_diffuse != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_photon_nt_diffuse, diffuse_part);
+  }
+}
+
 /* Set up the light passes and light groups that gathered light goes to, as
  * film_write_direct_light() puts the light of camera paths: not on a path that has hit a shadow
  * catcher. Returns whether there are any. */
@@ -643,12 +689,18 @@ ccl_device_inline bool photon_gather_passes_init(KernelGlobals kg,
   bool any_pass = (kernel_data.film.light_pass_flag & PASS_ANY) &&
                   !(path_flag & PATH_RAY_SHADOW_CATCHER_HIT);
   passes->intensity = map->intensity;
+  passes->lightgroup_base = kernel_data.film.pass_lightgroup;
   if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
     /* Noise Threshold's probe test (M3.STF): a probe sample keeps no photon light, so it writes
-     * none to the light passes and light groups either; a kept sample's light goes there with equal
-     * weights (photon_gather_write()). */
+     * none to the light passes and light groups either. A kept sample's light goes to the light
+     * groups' photon light weighted by w, as Combined's, or with equal weights where they have none
+     * (item 2, Film::device_update()). */
     if (INTEGRATOR_STATE(state, path, photon_probe) >= 0.0f) {
       any_pass = false;
+    }
+    else if (kernel_data.film.pass_photon_nt_lightgroup != PASS_UNUSED) {
+      passes->intensity *= map->nt_weight;
+      passes->lightgroup_base = kernel_data.film.pass_photon_nt_lightgroup;
     }
     else {
       passes->intensity *= PHOTON_NT_KEPT_SCALE;
@@ -796,13 +848,13 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
   }
 
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
-  /* The Intensity of the light passes and light groups. */
+  /* The Intensity of the light passes. */
   float intensity = map->intensity;
   const bool use_nt = kernel_data.film.pass_photon_nt != PASS_UNUSED;
   if (use_nt) {
     /* Noise Threshold's probe test (M3.STF): Combined's and the Caustics pass's photon light
-     * weighted by photon counts, or a probe's sums; the light passes and light groups below keep
-     * equal weights (photon_gather_passes_init()). */
+     * weighted by photon counts, or a probe's sums. A kept sample's light goes to the Indirect
+     * light passes' photon light weighted by w too (item 2), so they add up to Combined. */
     float probe = INTEGRATOR_STATE(state, path, photon_probe);
     if (!photon_nt_write(
             kg, map, path_visibility, path_flag, &probe, throughput * L * intensity, buffer))
@@ -810,7 +862,7 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
       INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
       return;
     }
-    intensity *= PHOTON_NT_KEPT_SCALE;
+    intensity *= map->nt_weight;
   }
 
   Spectrum contribution = throughput * L;
@@ -844,16 +896,24 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
                                           passes->inv_kernel_area,
                                           intensity);
     }
-    photon_gather_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
+    if (use_nt) {
+      photon_nt_write_light_passes(kg, state, pass_flag, contribution, diffuse, glossy, buffer);
+    }
+    else {
+      photon_gather_write_light_passes(
+          kg, state, pass_flag, contribution, diffuse, glossy, buffer);
+    }
   }
   if (passes->lightgroups) {
+    /* The light groups' passes, or under the probe test their photon light
+     * (photon_gather_passes_init()). */
     for (int i = 0; i < passes->num_lightgroups; i++) {
       film_write_pass_spectrum(
-          buffer + kernel_data.film.pass_lightgroup + 3 * passes->lightgroup[i],
+          buffer + passes->lightgroup_base + 3 * passes->lightgroup[i],
           photon_gather_contribution(throughput,
                                      photon_gather_sum_get(&passes->lightgroup_light[i]),
                                      passes->inv_kernel_area,
-                                     intensity));
+                                     passes->intensity));
     }
   }
 }

@@ -99,4 +99,11 @@ std::ostream &operator<<(std::ostream &os, const Pass &pass);
 
 bool is_volume_guiding_pass(const PassType pass_type);
 
+/* Light Bender (D63), M3.STF item 2: under Noise Threshold's probe test with caustic photons, the
+ * internal passes (PASS_PHOTON_NT_LIGHT) that keep the photon light of an Indirect light pass
+ * (named by photon_nt_light_pass_name()) or of a light group (PHOTON_NT_LIGHTGROUP_PREFIX and the
+ * group's name) apart, weighted by photon counts. */
+#define PHOTON_NT_LIGHTGROUP_PREFIX "Photon NT lightgroup "
+string photon_nt_light_pass_name(PassType type);
+
 CCL_NAMESPACE_END

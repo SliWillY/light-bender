@@ -490,6 +490,10 @@ enum PassType {
   /* Combined's photon light (RGB, weighted by photon counts) when the Caustics pass, which holds
    * the same light, is off (internal). */
   PASS_PHOTON_NT_COMBINED,
+  /* The photon light of one light pass or light group under the probe test, weighted by photon
+   * counts (internal, one pass each, named by Film::update_passes()), so that light passes and
+   * light groups still add up to Combined pixel by pixel. */
+  PASS_PHOTON_NT_LIGHT,
   PASS_CATEGORY_DATA_END = 63,
 
   /* Denoising passes */

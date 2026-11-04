@@ -101,6 +101,7 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("photon_adaptive", PASS_PHOTON_ADAPTIVE);
     pass_type_enum.insert("photon_nt", PASS_PHOTON_NT);
     pass_type_enum.insert("photon_nt_combined", PASS_PHOTON_NT_COMBINED);
+    pass_type_enum.insert("photon_nt_light", PASS_PHOTON_NT_LIGHT);
     pass_type_enum.insert("render_time", PASS_RENDER_TIME);
 
     pass_type_enum.insert("shadow_catcher", PASS_SHADOW_CATCHER);
@@ -320,8 +321,10 @@ PassInfo Pass::get_info(const PassType type,
       pass_info.num_components = 3;
       pass_info.use_filter = false;
       break;
+    case PASS_PHOTON_NT_LIGHT:
     case PASS_PHOTON_NT_COMBINED:
-      /* Combined's photon light under the probe test, weighted by photon counts. */
+      /* Combined's photon light under the probe test, or a light pass's or light group's
+       * (PASS_PHOTON_NT_LIGHT), weighted by photon counts. */
       pass_info.num_components = 3;
       pass_info.use_filter = false;
       break;
@@ -493,6 +496,11 @@ std::ostream &operator<<(std::ostream &os, const Pass &pass)
   os << ", is_written: " << string_from_bool(pass.is_written());
 
   return os;
+}
+
+string photon_nt_light_pass_name(const PassType type)
+{
+  return string("Photon NT ") + pass_type_as_string(type);
 }
 
 bool is_volume_guiding_pass(const PassType pass_type)

@@ -326,6 +326,42 @@ void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
       kfilm_convert->pass_photon_nt_part = pass_caustics;
       kfilm_convert->photon_nt_only = 1;
     }
+    else if (pass_access_info_.is_lightgroup) {
+      /* Item 2: a light group's photon light, by the group's name. Where the groups have none
+       * (Film::device_update() logs why), the kernel wrote their photon light with equal weights. */
+      for (const BufferPass &pass : buffer_params.passes) {
+        if (pass.offset == pass_access_info_.offset && !pass.lightgroup.empty()) {
+          const BufferPass *part = buffer_params.find_pass(PHOTON_NT_LIGHTGROUP_PREFIX +
+                                                           pass.lightgroup.string());
+          if (part && part->offset != PASS_UNUSED) {
+            kfilm_convert->pass_photon_nt_part = part->offset;
+          }
+          break;
+        }
+      }
+    }
+    else {
+      /* Item 2: an Indirect light pass, alone or with its Direct one (Diffuse, Glossy, ...). */
+      PassType indirect = PASS_NONE;
+      if (type == PASS_DIFFUSE || type == PASS_DIFFUSE_INDIRECT) {
+        indirect = PASS_DIFFUSE_INDIRECT;
+      }
+      else if (type == PASS_GLOSSY || type == PASS_GLOSSY_INDIRECT) {
+        indirect = PASS_GLOSSY_INDIRECT;
+      }
+      else if (type == PASS_TRANSMISSION || type == PASS_TRANSMISSION_INDIRECT) {
+        indirect = PASS_TRANSMISSION_INDIRECT;
+      }
+      else if (type == PASS_VOLUME || type == PASS_VOLUME_INDIRECT) {
+        indirect = PASS_VOLUME_INDIRECT;
+      }
+      if (indirect != PASS_NONE) {
+        const BufferPass *part = buffer_params.find_pass(photon_nt_light_pass_name(indirect));
+        if (part && part->offset != PASS_UNUSED) {
+          kfilm_convert->pass_photon_nt_part = part->offset;
+        }
+      }
+    }
   }
 }
 

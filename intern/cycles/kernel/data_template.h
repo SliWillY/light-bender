@@ -163,6 +163,17 @@ KERNEL_STRUCT_MEMBER(film, int, pass_photon_adaptive)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_combined)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad3)
+/* Light Bender (D63), M3.STF item 2: under the probe test the photon light of the Indirect light
+ * passes and of the light groups (group g at pass_photon_nt_lightgroup + 3 g), kept apart
+ * (PASS_PHOTON_NT_LIGHT); PASS_UNUSED otherwise. Padded to 16 bytes. */
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_diffuse)
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_glossy)
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_transmission)
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_volume)
+KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_lightgroup)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad4)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad5)
+KERNEL_STRUCT_MEMBER(film, int, photon_pad6)
 KERNEL_STRUCT_END(KernelFilm)
 
 /* Integrator. */

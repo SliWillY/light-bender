@@ -242,6 +242,20 @@ ccl_device_inline void film_get_pass_pixel_light_path(
     f += f_indirect;
   }
 
+  /* Light Bender (D63), M3.STF item 2: the Indirect pass's photon light kept apart under Noise
+   * Threshold, weighted by photon counts: in the sums' units over the pixel's n samples, n P / W,
+   * before the color is divided out or the samples scaled. */
+  if (kfilm_convert->pass_photon_nt_part != PASS_UNUSED &&
+      kfilm_convert->pass_sample_count != PASS_UNUSED)
+  {
+    const float w = buffer[kfilm_convert->pass_photon_nt_w];
+    if (w > 0.0f) {
+      const uint n = *((const ccl_global uint *)(buffer + kfilm_convert->pass_sample_count));
+      const ccl_global float *photon = buffer + kfilm_convert->pass_photon_nt_part;
+      f += make_float3(photon[0], photon[1], photon[2]) * (float(n) / w);
+    }
+  }
+
   /* Optionally divide out color. */
   if (kfilm_convert->pass_divide != PASS_UNUSED) {
     const ccl_global float *in_divide = buffer + kfilm_convert->pass_divide;

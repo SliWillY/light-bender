@@ -119,6 +119,12 @@ ccl_device bool integrator_init_from_bake(KernelGlobals kg,
   const int sample = film_write_sample(
       kg, state, render_buffer, scheduled_sample, tile->sample_offset);
 
+  /* Light Bender (D63), M3.STF: the probe test under Noise Threshold with caustic photons, as at a
+   * camera sample's start (bakes run Noise Threshold too). */
+  if (kernel_data.film.pass_photon_nt != PASS_UNUSED) {
+    photon_nt_init_sample(kg, state, tile, render_buffer, sample);
+  }
+
   /* Setup render buffers. */
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
 

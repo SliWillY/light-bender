@@ -19,6 +19,9 @@
 #include "util/math_cdf.h"
 #include "util/time.h"
 
+#include <algorithm>
+#include <cstring>
+
 CCL_NAMESPACE_BEGIN
 
 /* Pixel Filter */
@@ -203,6 +206,19 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_photon_nt = PASS_UNUSED;
   kfilm->pass_photon_nt_combined = PASS_UNUSED;
   kfilm->photon_pad3 = 0;
+  kfilm->pass_photon_nt_diffuse = PASS_UNUSED;
+  kfilm->pass_photon_nt_glossy = PASS_UNUSED;
+  kfilm->pass_photon_nt_transmission = PASS_UNUSED;
+  kfilm->pass_photon_nt_volume = PASS_UNUSED;
+  kfilm->pass_photon_nt_lightgroup = PASS_UNUSED;
+  kfilm->photon_pad4 = 0;
+  kfilm->photon_pad5 = 0;
+  kfilm->photon_pad6 = 0;
+  /* Light Bender (D63), M3.STF item 2: the light groups' photon light (PASS_PHOTON_NT_LIGHT): group g at
+   * a base + 3 g, checked for every group. */
+  int photon_nt_lightgroup_base = PASS_UNUSED;
+  int photon_nt_lightgroups = 0;
+  bool photon_nt_lightgroups_ok = true;
   kfilm->pass_lightgroup = PASS_UNUSED;
 
   /* Mark passes as unused so that the kernel knows the pass is inaccessible. */
@@ -381,6 +397,33 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       case PASS_PHOTON_NT_COMBINED:
         kfilm->pass_photon_nt_combined = kfilm->pass_stride;
         break;
+      case PASS_PHOTON_NT_LIGHT: {
+        const string name = pass->get_name().string();
+        if (name == photon_nt_light_pass_name(PASS_DIFFUSE_INDIRECT)) {
+          kfilm->pass_photon_nt_diffuse = kfilm->pass_stride;
+        }
+        else if (name == photon_nt_light_pass_name(PASS_GLOSSY_INDIRECT)) {
+          kfilm->pass_photon_nt_glossy = kfilm->pass_stride;
+        }
+        else if (name == photon_nt_light_pass_name(PASS_TRANSMISSION_INDIRECT)) {
+          kfilm->pass_photon_nt_transmission = kfilm->pass_stride;
+        }
+        else if (name == photon_nt_light_pass_name(PASS_VOLUME_INDIRECT)) {
+          kfilm->pass_photon_nt_volume = kfilm->pass_stride;
+        }
+        else if (string_startswith(name, PHOTON_NT_LIGHTGROUP_PREFIX)) {
+          const ustring lightgroup(name.substr(strlen(PHOTON_NT_LIGHTGROUP_PREFIX)));
+          const auto it = scene->lightgroups.find(lightgroup);
+          const int base = (it != scene->lightgroups.end()) ? kfilm->pass_stride - 3 * it->second :
+                                                              PASS_UNUSED;
+          if (photon_nt_lightgroups == 0) {
+            photon_nt_lightgroup_base = base;
+          }
+          photon_nt_lightgroups_ok &= (base != PASS_UNUSED && base == photon_nt_lightgroup_base);
+          photon_nt_lightgroups++;
+        }
+        break;
+      }
       case PASS_VOLUME_MAJORANT:
         kfilm->pass_volume_majorant = kfilm->pass_stride;
         break;
@@ -480,6 +523,30 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
    * probe test (photon_nt_write() writes both the same light). */
   if (kfilm->pass_photon_nt != PASS_UNUSED && kfilm->pass_photon_nt_combined == PASS_UNUSED) {
     kfilm->pass_photon_nt_combined = kfilm->pass_caustics;
+  }
+  /* Item 2: the light groups' photon light, one block in the groups' order (update_passes() adds
+   * it so). Without it a kept sample's photon light goes to the light groups with equal weights
+   * (photon_gather_write()); a light pass always has its photon part. */
+  if (kfilm->pass_photon_nt != PASS_UNUSED && have_lightgroup) {
+    if (photon_nt_lightgroups_ok && photon_nt_lightgroups == int(scene->lightgroups.size())) {
+      kfilm->pass_photon_nt_lightgroup = photon_nt_lightgroup_base;
+    }
+    else {
+      LOG_ERROR << "Caustic photons: the light groups' photon light under Noise Threshold isn't "
+                   "laid out by group ("
+                << photon_nt_lightgroups << " of " << scene->lightgroups.size()
+                << "): light groups take it with equal weights";
+    }
+  }
+  if (kfilm->pass_photon_nt != PASS_UNUSED &&
+      ((kfilm->pass_diffuse_indirect != PASS_UNUSED &&
+        kfilm->pass_photon_nt_diffuse == PASS_UNUSED) ||
+       (kfilm->pass_glossy_indirect != PASS_UNUSED && kfilm->pass_photon_nt_glossy == PASS_UNUSED) ||
+       (kfilm->pass_transmission_indirect != PASS_UNUSED &&
+        kfilm->pass_photon_nt_transmission == PASS_UNUSED) ||
+       (kfilm->pass_volume_indirect != PASS_UNUSED && kfilm->pass_photon_nt_volume == PASS_UNUSED)))
+  {
+    LOG_ERROR << "Caustic photons: a light pass has no photon part under Noise Threshold";
   }
 
   /* update filter table */
@@ -590,6 +657,7 @@ void Film::update_passes(Scene *scene)
 
   /* Create passes needed for adaptive sampling. */
   const AdaptiveSampling adaptive_sampling = integrator->get_adaptive_sampling();
+  bool use_photon_nt = false;
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
@@ -613,9 +681,7 @@ void Film::update_passes(Scene *scene)
       }
       else {
         add_auto_pass(scene, PASS_PHOTON_NT);
-        if (!Pass::contains(scene->passes, PASS_CAUSTICS)) {
-          add_auto_pass(scene, PASS_PHOTON_NT_COMBINED);
-        }
+        use_photon_nt = true;
       }
     }
   }
@@ -713,6 +779,38 @@ void Film::update_passes(Scene *scene)
       add_auto_pass(scene, PASS_VOLUME_MAJORANT, "Volume Majorant");
     }
     add_auto_pass(scene, PASS_VOLUME_MAJORANT_SAMPLE_COUNT);
+  }
+
+  /* Light Bender (D63), M3.STF: under the probe test the photon light stays apart from path-traced
+   * light, weighted by photon counts, in every pass that mixes the two: Combined (its photon light
+   * is the Caustics pass's when that is on), the Indirect light passes and the light groups (item
+   * 2), so that they still add up to Combined pixel by pixel. Here, after the passes added above. */
+  if (use_photon_nt) {
+    if (!Pass::contains(scene->passes, PASS_CAUSTICS)) {
+      add_auto_pass(scene, PASS_PHOTON_NT_COMBINED);
+    }
+    for (const PassType type : {PASS_DIFFUSE_INDIRECT,
+                                PASS_GLOSSY_INDIRECT,
+                                PASS_TRANSMISSION_INDIRECT,
+                                PASS_VOLUME_INDIRECT})
+    {
+      if (Pass::contains(scene->passes, type)) {
+        add_auto_pass(scene, PASS_PHOTON_NT_LIGHT, photon_nt_light_pass_name(type).c_str());
+      }
+    }
+    vector<ustring> lightgroups;
+    for (const Pass *pass : scene->passes) {
+      const ustring lightgroup = pass->get_lightgroup();
+      if (!lightgroup.empty() &&
+          std::find(lightgroups.begin(), lightgroups.end(), lightgroup) == lightgroups.end())
+      {
+        lightgroups.push_back(lightgroup);
+      }
+    }
+    for (const ustring &lightgroup : lightgroups) {
+      add_auto_pass(
+          scene, PASS_PHOTON_NT_LIGHT, (PHOTON_NT_LIGHTGROUP_PREFIX + lightgroup.string()).c_str());
+    }
   }
 
   /* Remove duplicates and initialize internal pass info. */
