@@ -521,6 +521,11 @@ enum PassType {
   PASS_NUM,
 };
 
+/* Light Bender (D63), M3.STF-B: the data-pass category is full with our passes in it: a data pass
+ * added upstream before them would put PASS_PHOTON_NT_LIGHT on the category's end, with no other
+ * compile error (the version move, M1 guide section 10). */
+static_assert(PASS_PHOTON_NT_LIGHT < PASS_CATEGORY_DATA_END);
+
 #define PASS_ANY (~0)  // NOLINT
 
 enum CryptomatteType {
