@@ -433,6 +433,7 @@ ccl_device_inline void film_get_pass_pixel_combined(
 
   const ccl_global float *in = buffer + kfilm_convert->pass_offset;
 
+  /* Light Bender (D63), M3.STF: not const, the photon light below adds to it. */
   float3 color = make_float3(in[0], in[1], in[2]) * scale_exposure;
   const float alpha = in[3] * scale;
 
@@ -522,6 +523,7 @@ film_calculate_shadow_catcher(const ccl_global KernelFilmConvert *ccl_restrict k
   /* No scaling needed. The integration works in way that number of samples in the combined and
    * shadow catcher passes are the same, and exposure is canceled during the division. */
   const float3 color_catcher = make_float3(in_catcher[0], in_catcher[1], in_catcher[2]);
+  /* Light Bender (D63), M3.STF: not const, the photon light below adds to it. */
   float3 color_combined = make_float3(in_combined[0], in_combined[1], in_combined[2]);
   const float3 color_matte = make_float3(in_matte[0], in_matte[1], in_matte[2]);
 

@@ -79,6 +79,7 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
                                                          const int reset,
                                                          const int offset,
                                                          const int stride,
+                                                         /* Light Bender (D63), M3.STF. */
                                                          const int x0,
                                                          const int y0,
                                                          const int x1,
@@ -108,7 +109,8 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
   const float intensity_scale = kernel_data.film.exposure / sample;
 
   /* The per pixel error as seen in section 2.1 of
-   * "A hierarchical automatic stopping condition for Monte Carlo global illumination" */
+   * "A hierarchical automatic stopping condition for Monte Carlo global illumination"
+   * Light Bender (D63), M3.STF: not const, the probe test below adds to both. */
   float error_difference = (fabsf(I.x - A.x) + fabsf(I.y - A.y) + fabsf(I.z - A.z)) *
                            intensity_scale;
   float intensity = (I.x + I.y + I.z) * intensity_scale;
@@ -206,6 +208,7 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
   /* A small epsilon is added to the divisor to prevent division by zero. */
   const float error = error_difference / (0.0001f + error_normalize);
 #ifdef __PHOTON_NT__
+  /* Light Bender (D63), M3.STF: the probe test's hold. */
   const bool did_converge = (error < threshold) && !photon_hold;
 #else
   const bool did_converge = (error < threshold);

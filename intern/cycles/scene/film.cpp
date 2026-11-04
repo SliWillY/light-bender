@@ -658,7 +658,7 @@ void Film::update_passes(Scene *scene)
 
   /* Create passes needed for adaptive sampling. */
   const AdaptiveSampling adaptive_sampling = integrator->get_adaptive_sampling();
-  bool use_photon_nt = false;
+  bool use_photon_nt = false; /* Light Bender (D63), M3.STF: the probe test's passes, below. */
   if (adaptive_sampling.use) {
     add_auto_pass(scene, PASS_SAMPLE_COUNT);
     add_auto_pass(scene, PASS_ADAPTIVE_AUX_BUFFER);
