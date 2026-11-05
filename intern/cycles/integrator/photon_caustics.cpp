@@ -65,16 +65,24 @@ static void photon_caustics_box_sphere(const BoundBox &bounds, float3 &center, f
  * a background light: camera paths get the light of a world that light sampling doesn't serve (a
  * plain colour, or Multiple Importance off) by rays that leave the scene. The estimate of its
  * average radiance, for the emitter pick, is the background light's (from the importance map,
- * LightManager::device_update_background()) or, without one, the shader's emission estimate. */
+ * LightManager::device_update_background()) or, without one, the shader's emission estimate.
+ *
+ * Whether that estimate can be far wrong (the emitter pick, update_lights()). The importance map
+ * evaluates the shader itself, with the flags the photons use (PATH_RAY_EMISSION and no ray type,
+ * bake.h and photon_emit_world()), so textures, Sky and a Light Path mix are all in it. Without a map
+ * a constant shader's estimate is exact, but a linked Color or Strength reads as 1
+ * (output_estimate_emission()), whatever the texture holds: that one can be far wrong. */
 static void photon_caustics_world(const Scene *scene, PhotonCausticsSceneData &data)
 {
   data.world_radiance = 0.0f;
+  data.world_radiance_exact = false;
   data.world_cast = scene->background->get_photon_caustics_cast();
   const Shader *shader = scene->background->get_shader(scene);
   if (!shader || is_zero(shader->emission_estimate)) {
     return;
   }
   float radiance = average(fabs(shader->emission_estimate));
+  data.world_radiance_exact = shader->emission_is_constant;
   for (const Object *object : scene->objects) {
     const Geometry *geometry = object->get_geometry();
     if (!geometry || !geometry->is_light()) {
@@ -86,6 +94,7 @@ static void photon_caustics_world(const Scene *scene, PhotonCausticsSceneData &d
           static_cast<const BackgroundLight *>(light)->get_average_radiance();
       if (average_radiance > 0.0f && isfinite_safe(average_radiance)) {
         radiance = average_radiance;
+        data.world_radiance_exact = true;
       }
     }
   }
@@ -180,6 +189,25 @@ static bool photon_caustics_auto_aim_enabled()
     return on;
   }();
   return enabled;
+}
+
+/* M3.5.T0F: the smallest pick of an emitter without the floor: 2^-20, 16 steps of the float CDF just
+ * below 1 (2^-24), where the last emitter (the world) sits. */
+static constexpr double PHOTON_PICK_MINIMUM = 1.0 / 1048576.0;
+
+/* The emitter pick before M3.5.T0F (the floor on every emitter, a lamp's estimate white whatever its
+ * constant shader) under the test variable CYCLES_PHOTON_PICK_OLD=1. */
+static bool photon_caustics_pick_old()
+{
+  static const bool old = []() {
+    const char *value = getenv("CYCLES_PHOTON_PICK_OLD");
+    const bool on = value && *value && atoi(value) != 0;
+    if (on) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_PICK_OLD=1, the floor on every emitter";
+    }
+    return on;
+  }();
+  return old;
 }
 
 /* The photon-pass skip (M3.T8-B): on unless the test variable CYCLES_PHOTON_PASS_SKIP is 0. */
@@ -413,6 +441,7 @@ static bool photon_caustics_lights(const Scene *scene,
                                 dscene.lights.size());
   data.light_cast.assign(num_lights, false);
   data.light_reaches.assign(num_lights, false);
+  data.light_constant_emission.assign(num_lights, -1.0f);
   bool any = false;
   any_reaching = false;
   for (size_t i = 0; i < num_lights; i++) {
@@ -424,7 +453,13 @@ static bool photon_caustics_lights(const Scene *scene,
     }
     const Geometry *geometry = scene->objects[object_id]->get_geometry();
     if (geometry && geometry->is_light()) {
-      data.light_cast[i] = static_cast<const Light *>(geometry)->get_photon_caustics_cast();
+      const Light *light = static_cast<const Light *>(geometry);
+      data.light_cast[i] = light->get_photon_caustics_cast();
+      /* As Light::has_contribution(). */
+      const Shader *shader = light->get_shader() ? light->get_shader() : scene->default_light;
+      if (shader->emission_is_constant) {
+        data.light_constant_emission[i] = average(fabs(shader->emission_estimate));
+      }
       if (klight.type == LIGHT_AREA || klight.type == LIGHT_POINT || klight.type == LIGHT_SPOT ||
           klight.type == LIGHT_SUN)
       {
@@ -454,6 +489,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
   data.mesh_prims.clear();
   data.mesh_cdf.clear();
   data.mesh_flux.clear();
+  data.mesh_flux_exact.clear();
 
   vector<float> shader_emission;
   vector<double> weights;
@@ -469,6 +505,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
     const array<Node *> &used_shaders = mesh->get_used_shaders();
     shader_emission.assign(used_shaders.size(), 0.0f);
     bool any_emission = false;
+    bool flux_exact = true;
     for (size_t i = 0; i < used_shaders.size(); i++) {
       const Shader *shader = static_cast<const Shader *>(used_shaders[i]);
       if (!shader->get_photon_caustics_emit()) {
@@ -476,6 +513,9 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
       }
       shader_emission[i] = average(fabs(shader->emission_estimate));
       any_emission |= shader_emission[i] > 0.0f;
+      /* A linked Color or Strength reads as 1 in the estimate, and Principled's emission isn't a
+       * constant either (output_estimate_emission()). */
+      flux_exact &= !(shader_emission[i] > 0.0f) || shader->emission_is_constant;
     }
     if (!any_emission) {
       continue;
@@ -532,6 +572,7 @@ static void photon_caustics_mesh_emitters(const Scene *scene,
     data.mesh_emitters.push_back(emitter);
     /* The flux of one side, as for an area light of that area and radiance. */
     data.mesh_flux.push_back(float(M_PI * total));
+    data.mesh_flux_exact.push_back(flux_exact);
 
     /* Float CDF. The step of a small triangle can round to zero: the kernel mixes a uniform pick
      * into it (PHOTON_MESH_TRIANGLE_UNIFORM), so every triangle still emits. */
@@ -887,8 +928,13 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    *
    * A light that can't reach any caster (photon_caustics_light_reaches()) doesn't aim: every
    * aimed photon would leave it in a direction it doesn't emit in. With Casters: All its photons
-   * sample the light as without casters, with Selected it emits none. */
+   * sample the light as without casters, with Selected it emits none.
+   *
+   * A shader whose emission is a constant scales the estimate by that constant (M3.5.T0F), so that
+   * the estimate can't be far wrong; `exact` says so for the pick below. */
   vector<float> power;
+  vector<bool> exact;
+  const bool pick_old = photon_caustics_pick_old();
   /* The area that the photons of a distant emitter (a sun, the world) cover: the scene's disk,
    * or with casters to aim at the casters' disks, where most of them go
    * (photon_sun_start_aimed()). Weighting by the scene's disk would give a sun over a large
@@ -939,12 +985,19 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       flux = strength * klight.sun.eval_fac / klight.sun.pdf *
              ((light_aim_probability > 0.0f && casters_area > 0.0f) ? casters_area : scene_area);
     }
+    const float constant_emission = (!pick_old && i < scene_.light_constant_emission.size()) ?
+                                        scene_.light_constant_emission[i] :
+                                        -1.0f;
+    if (constant_emission >= 0.0f) {
+      flux *= constant_emission;
+    }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;
     }
     light_ids_.push_back(int(i));
     light_aim_probability_.push_back(light_aim_probability);
     power.push_back(flux);
+    exact.push_back(constant_emission >= 0.0f);
   }
 
   kernel_map_.light_max_bounces_min = FLT_MAX;
@@ -967,6 +1020,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       light_ids_.push_back(~int(i));
       light_aim_probability_.push_back((scene_.num_casters > 0) ? aim_probability : 0.0f);
       power.push_back(flux);
+      exact.push_back(!pick_old && scene_.mesh_flux_exact[i]);
     }
   }
 
@@ -997,22 +1051,54 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
       light_ids_.push_back(world_light_);
       light_aim_probability_.push_back(world_aim_probability);
       power.push_back(flux);
+      exact.push_back(!pick_old && scene_.world_radiance_exact);
     }
   }
 
-  /* Emitter i is picked with probability 0.9 * flux_i / total + 0.1 / N, so that no emitter gets
-   * a probability that rounds to zero in the float CDF (its caustics would be lost), and one
-   * whose node tree makes it far brighter than its estimate still gets photons. */
+  /* The emitter pick. The floor of 0.1 is insurance for an estimate that can be far wrong (a node
+   * tree can make an emitter far brighter than its estimate, and without the floor it would get few
+   * photons of great weight), so only such emitters share it (M3.5.T0F):
+   *   pick_i = 0.9 * flux_i / total + 0.1 / M, M emitters that can be wrong, the rest without the
+   *   0.1 / M; flux_i / total if no emitter can be wrong.
+   * Charging every emitter gave a near-black world 5% of the paths (and 13.3% of OptiX's photon time
+   * on Ola's perfume) for 4.7e-10 of the light.
+   *
+   * An emitter without the floor gets at least PHOTON_PICK_MINIMUM, so that no pick rounds to zero
+   * in the float CDF (its caustics would be lost). A small right pick is no firefly: a path's weight
+   * is its power over its pick, the same for every such emitter, and smaller still below the
+   * minimum. */
   double total = 0.0;
-  for (const float p : power) {
-    total += p;
+  size_t num_floor = 0;
+  for (size_t i = 0; i < power.size(); i++) {
+    total += power[i];
+    num_floor += exact[i] ? 0 : 1;
   }
-  const double uniform = 1.0 / double(max(power.size(), size_t(1)));
+  const double share = (num_floor > 0) ? 0.9 : 1.0;
+  const double uniform = 1.0 / double(max(num_floor, size_t(1)));
+  vector<double> pick(power.size());
+  double raised = 0.0;
+  double rest = 0.0;
+  for (size_t i = 0; i < power.size(); i++) {
+    pick[i] = share * (power[i] / total);
+    if (!exact[i]) {
+      pick[i] += 0.1 * uniform;
+    }
+    if (exact[i] && pick[i] < PHOTON_PICK_MINIMUM) {
+      raised += PHOTON_PICK_MINIMUM;
+    }
+    else {
+      rest += pick[i];
+    }
+  }
   light_cdf_.resize(light_ids_.size() + 1);
   light_cdf_[0] = 0.0f;
   double sum = 0.0;
   for (size_t i = 0; i < power.size(); i++) {
-    sum += 0.9 * (power[i] / total) + 0.1 * uniform;
+    if (raised > 0.0) {
+      pick[i] = (exact[i] && pick[i] < PHOTON_PICK_MINIMUM) ? PHOTON_PICK_MINIMUM :
+                                                              pick[i] * ((1.0 - raised) / rest);
+    }
+    sum += pick[i];
     light_cdf_[i + 1] = float(sum);
   }
   if (!light_ids_.empty()) {
@@ -1037,15 +1123,17 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   for (size_t i = 0; i < light_ids_.size(); i++) {
     if (int(i) == world_emitter_) {
       LOG_DEBUG << "Caustic photons: the world (background light " << world_light_ << ") emits "
-                << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, aim probability "
+                << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, flux share "
+                << power[i] / total << (exact[i] ? "" : ", in the floor") << ", aim probability "
                 << light_aim_probability_[i];
       continue;
     }
     LOG_DEBUG << "Caustic photons: " << ((light_ids_[i] >= 0) ? "light " : "mesh emitter, object ")
               << ((light_ids_[i] >= 0) ? light_ids_[i] :
                                          scene_.mesh_emitters[~light_ids_[i]].object)
-              << " emits " << light_cdf_[i + 1] - light_cdf_[i]
-              << " of the photons, aim probability " << light_aim_probability_[i]
+              << " emits " << light_cdf_[i + 1] - light_cdf_[i] << " of the photons, flux share "
+              << power[i] / total << (exact[i] ? "" : ", in the floor") << ", aim probability "
+              << light_aim_probability_[i]
               << (light_volume_init_[i] ? ", may be inside a volume object" : "");
   }
 }

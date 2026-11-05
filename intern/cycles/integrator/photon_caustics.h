@@ -63,17 +63,27 @@ struct PhotonCausticsSceneData {
   /* Per light of the device scene's light array: whether it can reach a caster's bounding sphere
    * directly, so that its photons can aim. */
   vector<bool> light_reaches;
+  /* Per light of the device scene's light array: the emission of its shader, if that is a
+   * constant (Shader::emission_is_constant), so that its flux estimate can't be far wrong (M3.5.T0F,
+   * the emitter pick in PhotonCausticsPass::update_lights()); negative if a node tree makes it
+   * depend on the shading point. */
+  vector<float> light_constant_emission;
   /* Mesh emitters: the objects whose emissive triangles emit photons, those triangles with the
-   * CDFs they are picked with (KernelPhotonMeshEmitter), and per emitter an estimate of its flux
-   * on the scale of the lights' (PhotonCausticsPass::update_lights()). */
+   * CDFs they are picked with (KernelPhotonMeshEmitter), per emitter an estimate of its flux on the
+   * scale of the lights' (PhotonCausticsPass::update_lights()), and whether that estimate can't be
+   * far wrong: all its emissive shaders have a constant emission. */
   vector<KernelPhotonMeshEmitter> mesh_emitters;
   vector<int> mesh_prims;
   vector<float> mesh_cdf;
   vector<float> mesh_flux;
+  vector<bool> mesh_flux_exact;
   /* The world as an emitter: an estimate of its average radiance, zero if its shader emits
-   * nothing, and its Cast Photon Caustics (Casters: All and Selected). */
+   * nothing, its Cast Photon Caustics (Casters: All and Selected), and whether that estimate can't
+   * be far wrong: it comes from the background light's importance map, or the shader's emission is
+   * a constant. */
   float world_radiance = 0.0f;
   bool world_cast = true;
+  bool world_radiance_exact = false;
   /* The caustics cut can keep a closure that camera paths sample as glossy: SVM's hair closures,
    * or any closure with Open Shading Language (photon_caustics_shading()). */
   bool cut_keeps_glossy = false;
