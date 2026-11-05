@@ -313,6 +313,32 @@ class PhotonCausticsGPU {
                   int bits);
 
   bool alloc_pass_arrays(size_t capacity);
+  /* The pass arrays (and, while it holds no map, the map memory) grown to `capacity` photons, then
+   * checked against the device's free memory and shrunk where it falls short (fit_pass_arrays();
+   * M3.5.T0F-B). False on a device error. */
+  bool grow_pass_arrays(size_t capacity);
+  /* While the device's free memory is under what device_spare_memory() keeps free, the pass arrays
+   * shrink, not below what they held before they grew (growth_floor_). False on a device error. */
+  bool fit_pass_arrays();
+  /* The pass arrays, their sort histogram and (while it holds no map) the map memory at exactly
+   * `capacity` photons and one map, not below what they held before they grew. */
+  bool resize_pass_arrays(size_t capacity);
+  /* Bytes of the pass arrays, their sort histogram and (while it holds no map) one map of
+   * `capacity` photons; what they take now; what growing them to `capacity` adds (as allocated: the
+   * map's slot table rounded to a power of two, the histogram). */
+  size_t pass_arrays_bytes(size_t capacity) const;
+  size_t pass_arrays_memory();
+  size_t pass_arrays_growth(size_t capacity) const;
+  /* The most photons whose pass arrays grow by at most `bytes`. */
+  size_t capacity_for_growth(size_t bytes) const;
+  size_t sort_histogram_entries(size_t capacity) const;
+  /* A drop of the device's free memory by more than the photon memory took (an allocation, a
+   * launch): the driver counted memory as free that it wasn't (hidden_bytes_). */
+  void hidden_memory_seen(size_t free_before, size_t free_after, size_t taken, const char *what);
+  /* What device_spare_memory() keeps free on a device of `total` bytes. */
+  size_t device_reserve(size_t total) const;
+  /* How much the device's free memory is under that, 0 if it isn't. */
+  size_t device_memory_short();
   bool alloc_batch_output(size_t capacity);
   size_t pass_bytes_per_photon() const;
   bool device_has_memory(size_t bytes);
@@ -381,6 +407,19 @@ class PhotonCausticsGPU {
   size_t cache_budget_ = 0;
   /* The room device_has_memory() keeps free for a denoiser (set_denoiser_room()). */
   size_t denoiser_room_ = 0;
+  /* Memory the driver's free memory counted as free but that wasn't: the most its free memory was
+   * seen to fall beyond what the photon memory took (hidden_memory_seen()); device_has_memory()
+   * keeps it free beside the tenth (M3.5.T0F-B). */
+  size_t hidden_bytes_ = 0;
+  /* The pass arrays grew and no trace launch has used them yet: the first launch after the growth
+   * traces a few paths and checks the free memory after it (trace_batch()); memory_short_: it found
+   * it short, so the arrays shrink and the pass is traced again (trace_pass()). */
+  bool growth_unsettled_ = false;
+  bool memory_short_ = false;
+  /* What the pass arrays and the map memory held before they last grew (fit_pass_arrays()). */
+  size_t growth_floor_ = 0;
+  size_t growth_floor_map_photons_ = 0;
+  size_t growth_floor_map_cells_ = 0;
   /* What reserve() gave the pass and batch arrays and the map memory (free_growth()). */
   size_t reserved_capacity_ = 0;
   size_t reserved_batch_capacity_ = 0;

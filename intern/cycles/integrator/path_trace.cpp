@@ -1372,7 +1372,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                 << " photon paths traced in " << stats.trace_time << " s, " << stats.num_stored
                 << " photons stored, grid in " << stats.build_time << " s, " << stats.num_capped
                 << " paths at the per-path limit, at most " << stats.path_max
-                << " photons per path";
+                << " photons per path, the photons of " << stats.paths_kept << " paths kept";
       if (stats.num_volume != 0) {
         LOG_TRACE << "Caustic photon pass " << pass << " (GPU): " << stats.num_volume
                   << " of them volume photons (stored with probability "
