@@ -210,19 +210,20 @@ static bool photon_caustics_pick_old()
   return old;
 }
 
-/* M3.5.T0F: the throughput from which a photon path always goes on (photon_russian_roulette()). */
+/* M3.5.T0F: the throughput from which a photon path always goes on (photon_russian_roulette()), by
+ * a sweep: 0.2 / 0.1 / 0.05 / 0.03 read a geometric mean of 1.35 / 1.36 / 1.35 / 1.35 over the rows,
+ * and 2.6 / 3.7 / 4.2 / 4.2 on Ola's perfume. */
 static constexpr float PHOTON_ROULETTE_REF = 0.05f;
 
 struct PhotonRouletteRefs {
   float ref;
   float volume;
-  float cap_internal;
-  int cap_bounce;
 };
 
 /* The roulette's constants, or the test variables CYCLES_PHOTON_ROULETTE_REF (1 = the rule before
- * M3.5.T0F, no caps) and CYCLES_PHOTON_ROULETTE_REF_VOLUME (default 1, today's rule at a volume
- * scatter), CYCLES_PHOTON_ROULETTE_CAP_BOUNCE=B and CYCLES_PHOTON_ROULETTE_CAP_INTERNAL=q. */
+ * M3.5.T0F) and CYCLES_PHOTON_ROULETTE_REF_VOLUME. At a volume scatter the rule before M3.5.T0F
+ * stays: Volume Caustics' cost and memory are bounded by it, and the sweep's reference there was
+ * worse on a fog box (median tile gain 1.39 against 1.52, photon time 47.5 against 38.6 ms). */
 static const PhotonRouletteRefs &photon_caustics_roulette_refs()
 {
   static const PhotonRouletteRefs refs = []() {
@@ -234,16 +235,8 @@ static const PhotonRouletteRefs &photon_caustics_roulette_refs()
     PhotonRouletteRefs r;
     r.ref = read("CYCLES_PHOTON_ROULETTE_REF", PHOTON_ROULETTE_REF);
     r.volume = read("CYCLES_PHOTON_ROULETTE_REF_VOLUME", 1.0f);
-    r.cap_internal = read("CYCLES_PHOTON_ROULETTE_CAP_INTERNAL", 1.0f);
-    const char *cap_bounce = getenv("CYCLES_PHOTON_ROULETTE_CAP_BOUNCE");
-    r.cap_bounce = (cap_bounce && *cap_bounce) ? atoi(cap_bounce) : 0x7fffffff;
-    if (r.ref == 1.0f) {
-      r.cap_internal = 1.0f;
-      r.cap_bounce = 0x7fffffff;
-    }
     LOG_INFO << "Caustic photons: roulette reference " << r.ref << ", at a volume scatter "
-             << r.volume << ", survival at most 0.5 beyond bounce " << r.cap_bounce
-             << ", at most " << r.cap_internal << " after a reflection inside glass";
+             << r.volume;
     return r;
   }();
   return refs;
@@ -1210,8 +1203,6 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
   emit.roulette_ref = roulette.ref;
   emit.roulette_ref_volume = roulette.volume;
-  emit.roulette_cap_internal = roulette.cap_internal;
-  emit.roulette_cap_bounce = roulette.cap_bounce;
   return emit;
 }
 

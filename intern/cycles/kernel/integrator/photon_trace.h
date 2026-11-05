@@ -3301,14 +3301,23 @@ ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
  * record carries little, so the rule ended most caustic paths at the glass (Ola's perfume: 54.5% of
  * photon time) and multiplied the variance of those left by 1 / T, to save only (1 - T) of the rest
  * of a path. `ref` is the throughput from which a path always goes on: below it the same trade
- * holds, and a path has little left to give. Roulette changes noise and time, never a mean. */
+ * holds, and a path has little left to give. Roulette changes noise and time, never a mean.
+ *
+ * Inside glass T is radiance throughput, divided by eta^2: about 0.44 in clear glass, whose photon
+ * still carries all its power. A power form would need the path's eta^2, and it would act like
+ * ref / 2.25 inside glass; ref 0.03 against 0.05 moved no row's median tile gain by more than 3%,
+ * so T stays as it is.
+ *
+ * The cost of this rule on clear glass is a documented limit: paths that bounce on inside glass now
+ * live to the bounce limit, and on OptiX a group of 32 paths waits for its longest, so the pane's
+ * photon time grows x1.33 where its mean path grows x1.12. No fixed cap on survival cures it: every
+ * capped bounce doubles a path's weight, without bound, and the bottle room's noise grew up to 25x. */
 ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
                                                const ccl_private KernelPhotonEmit *emit,
                                                const uint photon_index,
                                                const int step,
                                                const int bounce,
                                                const float ref,
-                                               const float cap,
                                                ccl_private Spectrum *throughput,
                                                ccl_private Spectrum *throughput_kept,
                                                ccl_private Spectrum *throughput_uncut,
@@ -3318,8 +3327,7 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
     return true;
   }
   const float continuation = fminf(
-      fminf(fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))) / ref, 1.0f),
-      cap);
+      fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))) / ref, 1.0f);
   if (continuation <= 0.0f) {
     return false;
   }
@@ -4917,7 +4925,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                      step,
                                      bounce,
                                      emit->roulette_ref_volume,
-                                     1.0f,
                                      &throughput,
                                      &throughput_kept,
                                      &throughput_uncut,
@@ -5697,11 +5704,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                  step,
                                  bounce,
                                  emit->roulette_ref,
-                                 fminf((bounce > emit->roulette_cap_bounce) ? 0.5f : 1.0f,
-                                       ((label & LABEL_REFLECT) &&
-                                        (sd.runtime_flag & SR_BACKFACING)) ?
-                                           emit->roulette_cap_internal :
-                                           1.0f),
                                  &throughput,
                                  &throughput_kept,
                                  &throughput_uncut,
