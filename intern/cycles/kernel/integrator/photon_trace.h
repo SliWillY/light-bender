@@ -3308,6 +3308,7 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
                                                const int step,
                                                const int bounce,
                                                const float ref,
+                                               const float cap,
                                                ccl_private Spectrum *throughput,
                                                ccl_private Spectrum *throughput_kept,
                                                ccl_private Spectrum *throughput_uncut,
@@ -3317,7 +3318,8 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
     return true;
   }
   const float continuation = fminf(
-      fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))) / ref, 1.0f);
+      fminf(fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))) / ref, 1.0f),
+      cap);
   if (continuation <= 0.0f) {
     return false;
   }
@@ -4915,6 +4917,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                      step,
                                      bounce,
                                      emit->roulette_ref_volume,
+                                     1.0f,
                                      &throughput,
                                      &throughput_kept,
                                      &throughput_uncut,
@@ -5693,13 +5696,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                  photon_index,
                                  step,
                                  bounce,
-                                 fmaxf((label & LABEL_DIFFUSE) ?
-                                           emit->roulette_ref_diffuse :
-                                           (((label & LABEL_REFLECT) &&
-                                             (sd.runtime_flag & SR_BACKFACING)) ?
-                                                emit->roulette_ref_internal :
-                                                emit->roulette_ref),
-                                       (num_stored > 0) ? emit->roulette_ref_stored : 0.0f),
+                                 emit->roulette_ref,
+                                 fminf((bounce > emit->roulette_cap_bounce) ? 0.5f : 1.0f,
+                                       ((label & LABEL_REFLECT) &&
+                                        (sd.runtime_flag & SR_BACKFACING)) ?
+                                           emit->roulette_cap_internal :
+                                           1.0f),
                                  &throughput,
                                  &throughput_kept,
                                  &throughput_uncut,

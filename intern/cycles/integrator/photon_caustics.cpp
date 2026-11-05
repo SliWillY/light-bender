@@ -215,16 +215,14 @@ static constexpr float PHOTON_ROULETTE_REF = 0.05f;
 
 struct PhotonRouletteRefs {
   float ref;
-  float stored;
-  float diffuse;
-  float internal;
   float volume;
+  float cap_internal;
+  int cap_bounce;
 };
 
 /* The roulette's constants, or the test variables CYCLES_PHOTON_ROULETTE_REF (1 = the rule before
- * M3.5.T0F), and for the path after its first store, after a diffuse vertex, after a reflection
- * inside glass and at a volume scatter CYCLES_PHOTON_ROULETTE_REF_STORED, _DIFFUSE, _INTERNAL and
- * _VOLUME (default the first). */
+ * M3.5.T0F, no caps) and CYCLES_PHOTON_ROULETTE_REF_VOLUME (default 1, today's rule at a volume
+ * scatter), CYCLES_PHOTON_ROULETTE_CAP_BOUNCE=B and CYCLES_PHOTON_ROULETTE_CAP_INTERNAL=q. */
 static const PhotonRouletteRefs &photon_caustics_roulette_refs()
 {
   static const PhotonRouletteRefs refs = []() {
@@ -235,13 +233,17 @@ static const PhotonRouletteRefs &photon_caustics_roulette_refs()
     };
     PhotonRouletteRefs r;
     r.ref = read("CYCLES_PHOTON_ROULETTE_REF", PHOTON_ROULETTE_REF);
-    r.stored = read("CYCLES_PHOTON_ROULETTE_REF_STORED", r.ref);
-    r.diffuse = read("CYCLES_PHOTON_ROULETTE_REF_DIFFUSE", r.ref);
-    r.internal = read("CYCLES_PHOTON_ROULETTE_REF_INTERNAL", r.ref);
-    r.volume = read("CYCLES_PHOTON_ROULETTE_REF_VOLUME", r.ref);
-    LOG_INFO << "Caustic photons: roulette reference " << r.ref << ", after a store " << r.stored
-             << ", after a diffuse vertex " << r.diffuse << ", after a reflection inside glass "
-             << r.internal << ", at a volume scatter " << r.volume;
+    r.volume = read("CYCLES_PHOTON_ROULETTE_REF_VOLUME", 1.0f);
+    r.cap_internal = read("CYCLES_PHOTON_ROULETTE_CAP_INTERNAL", 1.0f);
+    const char *cap_bounce = getenv("CYCLES_PHOTON_ROULETTE_CAP_BOUNCE");
+    r.cap_bounce = (cap_bounce && *cap_bounce) ? atoi(cap_bounce) : 0x7fffffff;
+    if (r.ref == 1.0f) {
+      r.cap_internal = 1.0f;
+      r.cap_bounce = 0x7fffffff;
+    }
+    LOG_INFO << "Caustic photons: roulette reference " << r.ref << ", at a volume scatter "
+             << r.volume << ", survival at most 0.5 beyond bounce " << r.cap_bounce
+             << ", at most " << r.cap_internal << " after a reflection inside glass";
     return r;
   }();
   return refs;
@@ -1207,10 +1209,9 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.volume_store_probability = volume_store_probability_;
   const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
   emit.roulette_ref = roulette.ref;
-  emit.roulette_ref_stored = roulette.stored;
-  emit.roulette_ref_diffuse = roulette.diffuse;
-  emit.roulette_ref_internal = roulette.internal;
   emit.roulette_ref_volume = roulette.volume;
+  emit.roulette_cap_internal = roulette.cap_internal;
+  emit.roulette_cap_bounce = roulette.cap_bounce;
   return emit;
 }
 

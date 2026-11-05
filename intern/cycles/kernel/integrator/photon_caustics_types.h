@@ -804,13 +804,13 @@ struct KernelPhotonEmit {
    * (PhotonCausticsPass::update_volume_budget()). One draws no random number. */
   float volume_store_probability = 1.0f;
   /* Photon Russian roulette (photon_russian_roulette()): the throughput from which a path always
-   * goes on. Before the path's first store, after it, after a diffuse vertex, and at a volume
-   * scatter. One is the rule before M3.5.T0F: survival equals throughput. */
+   * goes on, at a surface and at a volume scatter. One is the rule before M3.5.T0F: survival equals
+   * throughput. And the caps on survival at a surface: at most 0.5 beyond bounce roulette_cap_bounce,
+   * at most roulette_cap_internal after a reflection inside glass. */
   float roulette_ref = 1.0f;
-  float roulette_ref_stored = 1.0f;
-  float roulette_ref_diffuse = 1.0f;
-  float roulette_ref_internal = 1.0f;
   float roulette_ref_volume = 1.0f;
+  float roulette_cap_internal = 1.0f;
+  int roulette_cap_bounce = 0x7fffffff;
   /* The homogeneous volumes' coefficient table (KernelPhotonVolumeCoeff): num_volume_slots slots (a
    * power of two, or 0), each with its key (object, shader index; shader -1: empty). Read on the GPU
    * only: the CPU's segments evaluate their volumes. */
