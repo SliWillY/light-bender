@@ -3294,12 +3294,20 @@ ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
 
 /* Russian roulette on the relative throughputs, after the minimum number of bounces. The kept one
  * can be the larger (e.g. Principled's base under the cut), so both count. Returns false if the
- * photon ends here. */
+ * photon ends here.
+ *
+ * The path goes on with probability min(1, max(T, T_kept) / ref) (M3.5.T0F). Survival equal to T
+ * (ref 1) assumes that a typical record carries about the emitted power; behind dark glass every
+ * record carries little, so the rule ended most caustic paths at the glass (Ola's perfume: 54.5% of
+ * photon time) and multiplied the variance of those left by 1 / T, to save only (1 - T) of the rest
+ * of a path. `ref` is the throughput from which a path always goes on: below it the same trade
+ * holds, and a path has little left to give. Roulette changes noise and time, never a mean. */
 ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
                                                const ccl_private KernelPhotonEmit *emit,
                                                const uint photon_index,
                                                const int step,
                                                const int bounce,
+                                               const float ref,
                                                ccl_private Spectrum *throughput,
                                                ccl_private Spectrum *throughput_kept,
                                                ccl_private Spectrum *throughput_uncut,
@@ -3309,7 +3317,7 @@ ccl_device_inline bool photon_russian_roulette(KernelGlobals kg,
     return true;
   }
   const float continuation = fminf(
-      fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))), 1.0f);
+      fmaxf(reduce_max(fabs(*throughput)), reduce_max(fabs(*throughput_kept))) / ref, 1.0f);
   if (continuation <= 0.0f) {
     return false;
   }
@@ -4906,6 +4914,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                      photon_index,
                                      step,
                                      bounce,
+                                     emit->roulette_ref_volume,
                                      &throughput,
                                      &throughput_kept,
                                      &throughput_uncut,
@@ -5684,6 +5693,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                  photon_index,
                                  step,
                                  bounce,
+                                 (num_stored > 0) ? emit->roulette_ref_stored : emit->roulette_ref,
                                  &throughput,
                                  &throughput_kept,
                                  &throughput_uncut,

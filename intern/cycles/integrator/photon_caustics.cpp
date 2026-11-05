@@ -210,6 +210,37 @@ static bool photon_caustics_pick_old()
   return old;
 }
 
+/* M3.5.T0F: the throughput from which a photon path always goes on (photon_russian_roulette()). */
+static constexpr float PHOTON_ROULETTE_REF = 0.05f;
+
+struct PhotonRouletteRefs {
+  float ref;
+  float stored;
+  float volume;
+};
+
+/* The roulette's constants, or the test variables CYCLES_PHOTON_ROULETTE_REF (1 = the rule before
+ * M3.5.T0F), and for the path after its first store and at a volume scatter
+ * CYCLES_PHOTON_ROULETTE_REF_STORED and CYCLES_PHOTON_ROULETTE_REF_VOLUME (default the first). */
+static const PhotonRouletteRefs &photon_caustics_roulette_refs()
+{
+  static const PhotonRouletteRefs refs = []() {
+    const auto read = [](const char *name, const float fallback) {
+      const char *value = getenv(name);
+      const float parsed = (value && *value) ? float(atof(value)) : 0.0f;
+      return (parsed > 0.0f && parsed <= 1.0f) ? parsed : fallback;
+    };
+    PhotonRouletteRefs r;
+    r.ref = read("CYCLES_PHOTON_ROULETTE_REF", PHOTON_ROULETTE_REF);
+    r.stored = read("CYCLES_PHOTON_ROULETTE_REF_STORED", r.ref);
+    r.volume = read("CYCLES_PHOTON_ROULETTE_REF_VOLUME", r.ref);
+    LOG_INFO << "Caustic photons: roulette reference " << r.ref << ", after a store " << r.stored
+             << ", at a volume scatter " << r.volume;
+    return r;
+  }();
+  return refs;
+}
+
 /* The photon-pass skip (M3.T8-B): on unless the test variable CYCLES_PHOTON_PASS_SKIP is 0. */
 static bool photon_caustics_skip_enabled()
 {
@@ -1168,6 +1199,10 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.casters_selected = casters_selected_;
   emit.cut_keeps_glossy = scene_.cut_keeps_glossy;
   emit.volume_store_probability = volume_store_probability_;
+  const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
+  emit.roulette_ref = roulette.ref;
+  emit.roulette_ref_stored = roulette.stored;
+  emit.roulette_ref_volume = roulette.volume;
   return emit;
 }
 
