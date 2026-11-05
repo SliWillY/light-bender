@@ -809,6 +809,7 @@ struct KernelPhotonEmit {
   float roulette_ref = 1.0f;
   float roulette_ref_stored = 1.0f;
   float roulette_ref_diffuse = 1.0f;
+  float roulette_ref_internal = 1.0f;
   float roulette_ref_volume = 1.0f;
   /* The homogeneous volumes' coefficient table (KernelPhotonVolumeCoeff): num_volume_slots slots (a
    * power of two, or 0), each with its key (object, shader index; shader -1: empty). Read on the GPU

@@ -5693,8 +5693,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                  photon_index,
                                  step,
                                  bounce,
-                                 fmaxf((label & LABEL_DIFFUSE) ? emit->roulette_ref_diffuse :
-                                                                 emit->roulette_ref,
+                                 fmaxf((label & LABEL_DIFFUSE) ?
+                                           emit->roulette_ref_diffuse :
+                                           (((label & LABEL_REFLECT) &&
+                                             (sd.runtime_flag & SR_BACKFACING)) ?
+                                                emit->roulette_ref_internal :
+                                                emit->roulette_ref),
                                        (num_stored > 0) ? emit->roulette_ref_stored : 0.0f),
                                  &throughput,
                                  &throughput_kept,

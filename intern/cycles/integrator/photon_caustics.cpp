@@ -217,12 +217,14 @@ struct PhotonRouletteRefs {
   float ref;
   float stored;
   float diffuse;
+  float internal;
   float volume;
 };
 
 /* The roulette's constants, or the test variables CYCLES_PHOTON_ROULETTE_REF (1 = the rule before
- * M3.5.T0F), and for the path after its first store, after a diffuse vertex and at a volume scatter
- * CYCLES_PHOTON_ROULETTE_REF_STORED, _DIFFUSE and _VOLUME (default the first). */
+ * M3.5.T0F), and for the path after its first store, after a diffuse vertex, after a reflection
+ * inside glass and at a volume scatter CYCLES_PHOTON_ROULETTE_REF_STORED, _DIFFUSE, _INTERNAL and
+ * _VOLUME (default the first). */
 static const PhotonRouletteRefs &photon_caustics_roulette_refs()
 {
   static const PhotonRouletteRefs refs = []() {
@@ -235,9 +237,11 @@ static const PhotonRouletteRefs &photon_caustics_roulette_refs()
     r.ref = read("CYCLES_PHOTON_ROULETTE_REF", PHOTON_ROULETTE_REF);
     r.stored = read("CYCLES_PHOTON_ROULETTE_REF_STORED", r.ref);
     r.diffuse = read("CYCLES_PHOTON_ROULETTE_REF_DIFFUSE", r.ref);
+    r.internal = read("CYCLES_PHOTON_ROULETTE_REF_INTERNAL", r.ref);
     r.volume = read("CYCLES_PHOTON_ROULETTE_REF_VOLUME", r.ref);
     LOG_INFO << "Caustic photons: roulette reference " << r.ref << ", after a store " << r.stored
-             << ", after a diffuse vertex " << r.diffuse << ", at a volume scatter " << r.volume;
+             << ", after a diffuse vertex " << r.diffuse << ", after a reflection inside glass "
+             << r.internal << ", at a volume scatter " << r.volume;
     return r;
   }();
   return refs;
@@ -1205,6 +1209,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.roulette_ref = roulette.ref;
   emit.roulette_ref_stored = roulette.stored;
   emit.roulette_ref_diffuse = roulette.diffuse;
+  emit.roulette_ref_internal = roulette.internal;
   emit.roulette_ref_volume = roulette.volume;
   return emit;
 }
