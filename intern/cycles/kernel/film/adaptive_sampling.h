@@ -173,8 +173,11 @@ ccl_device bool film_adaptive_sampling_convergence_check(KernelGlobals kg,
     }
     const uint pix = uint(render_pixel_index);
     const uint seed = uint(kernel_data.integrator.seed);
-    const float u1 = fmaxf(hash_uint3_to_float(pix, n_own, 0x53545a31u ^ seed), 1e-12f);
-    const float u2 = hash_uint3_to_float(pix, n_own, 0x53545a32u ^ seed);
+    /* The seed hashed on its own per uniform (M3.5.T0F-C): with `constant ^ seed` the two
+     * constants, which differ in their low 2 bits, paired seed s with seed s ^ 3. */
+    const float u1 = fmaxf(hash_uint3_to_float(pix, n_own, hash_uint2(seed, 0x53545a31u)),
+                           1e-12f);
+    const float u2 = hash_uint3_to_float(pix, n_own, hash_uint2(seed, 0x53545a32u));
     const float d_photon = sd * sqrtf(-2.0f * logf(u1)) * fabsf(cosf(M_2PI_F * u2)) *
                            intensity_scale;
     error_difference = sqrtf(error_difference * error_difference + d_photon * d_photon);
