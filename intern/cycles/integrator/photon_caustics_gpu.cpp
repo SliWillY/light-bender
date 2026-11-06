@@ -415,14 +415,27 @@ bool PhotonCausticsGPU::fit_pass_arrays()
     if (free >= reserve) {
       return true;
     }
-    /* The largest capacity whose arrays take what they take now less the shortfall. */
+    /* The largest capacity whose arrays take what they take now less the shortfall, counting the
+     * map memory as resize_pass_arrays() keeps it: never below what it held before the growth (a
+     * reservation's several maps). */
     const size_t now = pass_arrays_memory();
     const size_t target = (now > reserve - free) ? now - (reserve - free) : 0;
+    const auto kept_bytes = [&](const size_t capacity) {
+      size_t bytes = pass_arrays_bytes(capacity);
+      if (num_maps_ == 0) {
+        bytes -= capacity * sizeof(KernelPhotonGPU) +
+                 (photon_grid_table_size(capacity) + 1) * sizeof(uint);
+        bytes += max(capacity, growth_floor_map_photons_) * sizeof(KernelPhotonGPU) +
+                 max(photon_grid_table_size(capacity) + 1, growth_floor_map_cells_) *
+                     sizeof(uint);
+      }
+      return bytes;
+    };
     size_t lo = growth_floor_;
     size_t hi = capacity_;
     while (lo < hi) {
       const size_t mid = lo + (hi - lo + 1) / 2;
-      if (pass_arrays_bytes(mid) <= target) {
+      if (kept_bytes(mid) <= target) {
         lo = mid;
       }
       else {
@@ -938,7 +951,6 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     if (measure) {
       size_t free_after_launch = 0;
       queue_->memory_info(total, free_after_launch);
-      const bool room_was_needed = launch_room_needed_;
       launch_room_seen(free_before_launch, free_after_launch);
       LOG_TRACE << "Caustic photons (GPU): free memory "
                 << string_human_readable_size(free_before_launch)
@@ -950,7 +962,9 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
          * memory they took only now. Where the free memory is short, the arrays shrink and the
          * pass is traced again (trace_pass()); this launch traced few paths. */
         growth_unsettled_ = false;
-        const size_t room = (!room_was_needed && launch_room_needed_) ? launch_room_bytes_ : 0;
+        /* A driver that takes the launches' room anew takes it at every launch, this one too, and
+         * device_reserve() keeps it free already: not hidden memory (M3.5.T0F-C, review minor 1). */
+        const size_t room = launch_room_needed_ ? launch_room_bytes_ : 0;
         hidden_memory_seen(free_before_launch,
                            free_after_launch,
                            room,
@@ -1888,6 +1902,14 @@ void PhotonCausticsGPU::free_growth()
   shrink(map_cells_, reserved_map_cells_);
   growth_unsettled_ = false;
   memory_short_ = false;
+  /* Hidden memory is learned anew per render (M3.5.T0F-C, review minor 1): a drop that another
+   * process's allocation made at that moment, or memory the desktop has given back since, doesn't
+   * keep a margin for the rest of the session. */
+  if (hidden_bytes_ != 0) {
+    LOG_INFO << "Caustic photons (GPU): forgetting the " << string_human_readable_size(hidden_bytes_)
+             << " of hidden memory learned in this render";
+    hidden_bytes_ = 0;
+  }
   const size_t after = memory_size();
   if (after < before) {
     LOG_INFO << "Caustic photons (GPU): photon memory back to its reservation, "
