@@ -64,6 +64,9 @@ static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
 #define PHOTON_GPU_HIDDEN_MIN (size_t(64) << 20)
 /* Most growths of the pass arrays in one pass (each one shrinks back where the memory is short). */
 #define PHOTON_GPU_MAX_GROWTHS 3
+/* Most retraces of one pass with fewer paths so that its volume photons' beam fits (build_map(),
+ * M3.5.T0F-C); beyond them its volume light is left out (logged). */
+#define PHOTON_GPU_BEAM_RETRACES 3
 
 static int divide_up_int(const size_t a, const size_t b)
 {
@@ -245,7 +248,7 @@ size_t PhotonCausticsGPU::device_memory_short()
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
-  const size_t reserve = device_reserve(total);
+  const size_t reserve = device_reserve(total) + volume_room(capacity_);
   return (free < reserve) ? reserve - free : 0;
 }
 
@@ -362,14 +365,51 @@ size_t PhotonCausticsGPU::pass_arrays_growth(const size_t capacity) const
   return bytes;
 }
 
-size_t PhotonCausticsGPU::capacity_for_growth(const size_t bytes) const
+size_t PhotonCausticsGPU::volume_growth(const size_t num_volume)
 {
-  /* The growth is monotonic in the capacity: the largest capacity within `bytes`. */
+  if (num_volume == 0) {
+    return 0;
+  }
+  const size_t clusters = divide_up(num_volume, size_t(beam_cluster_size()));
+  const int chunk = int(min(size_t(beam_chunk_clusters()), clusters));
+  size_t output = 0;
+  size_t temp = 0;
+  if (!volume_accel_sizes(num_volume, chunk, output, temp)) {
+    return SIZE_MAX / 4;
+  }
+  /* The compacted estimate once a build has measured it, else the whole output (the first build
+   * claims the compacted size itself, build_volume_accel()). */
+  const size_t estimate = volume_accel_bytes(num_volume, chunk);
+  const size_t accel = (estimate > 0) ? estimate : output;
+  const auto growth = [](const size_t want, const size_t have) {
+    return (want > have) ? want - have : size_t(0);
+  };
+  return growth(num_volume, map_volume_photons_.data_size) * sizeof(KernelPhotonGPU) +
+         growth(accel, map_volume_accel_.data_size) + growth(temp, volume_accel_temp_.data_size);
+}
+
+size_t PhotonCausticsGPU::volume_room(const size_t capacity)
+{
+  if (growth_volume_share_ <= 0.0) {
+    return 0;
+  }
+  return volume_growth(size_t(std::ceil(double(capacity) * growth_volume_share_)));
+}
+
+size_t PhotonCausticsGPU::growth_with_volume(const size_t capacity)
+{
+  return pass_arrays_growth(capacity) + volume_room(capacity);
+}
+
+size_t PhotonCausticsGPU::capacity_for_growth(const size_t bytes)
+{
+  /* The growth is monotonic in the capacity: the largest capacity within `bytes`. With Volume
+   * Caustics it includes the room for the pass's volume map and beam (M3.5.T0F-C). */
   size_t lo = capacity_;
   size_t hi = PHOTON_GPU_MAX_STORED;
   while (lo < hi) {
     const size_t mid = lo + (hi - lo + 1) / 2;
-    if (pass_arrays_growth(mid) <= bytes) {
+    if (growth_with_volume(mid) <= bytes) {
       lo = mid;
     }
     else {
@@ -406,20 +446,22 @@ bool PhotonCausticsGPU::grow_pass_arrays(const size_t capacity)
 bool PhotonCausticsGPU::fit_pass_arrays()
 {
   /* A few rounds: the free memory may fall again as the arrays shrink (as it fell beyond the
-   * growth). */
+   * growth). With Volume Caustics the room for the pass's volume map and beam stays free too
+   * (volume_room(), M3.5.T0F-C). */
+  bool shrunk = false;
   for (int round = 0; round < 4 && capacity_ > growth_floor_; round++) {
     size_t total = 0;
     size_t free = 0;
     queue_->memory_info(total, free);
     const size_t reserve = device_reserve(total);
-    if (free >= reserve) {
-      return true;
+    if (free >= reserve + volume_room(capacity_)) {
+      break;
     }
-    /* The largest capacity whose arrays take what they take now less the shortfall, counting the
-     * map memory as resize_pass_arrays() keeps it: never below what it held before the growth (a
-     * reservation's several maps). */
+    /* The largest capacity whose arrays, with their volume room, take what the arrays take now
+     * plus the free memory beyond the reserve, counting the map memory as resize_pass_arrays()
+     * keeps it: never below what it held before the growth (a reservation's several maps). */
     const size_t now = pass_arrays_memory();
-    const size_t target = (now > reserve - free) ? now - (reserve - free) : 0;
+    const size_t target = (now + free > reserve) ? now + free - reserve : 0;
     const auto kept_bytes = [&](const size_t capacity) {
       size_t bytes = pass_arrays_bytes(capacity);
       if (num_maps_ == 0) {
@@ -435,7 +477,7 @@ bool PhotonCausticsGPU::fit_pass_arrays()
     size_t hi = capacity_;
     while (lo < hi) {
       const size_t mid = lo + (hi - lo + 1) / 2;
-      if (kept_bytes(mid) <= target) {
+      if (kept_bytes(mid) + volume_room(mid) <= target) {
         lo = mid;
       }
       else {
@@ -443,12 +485,18 @@ bool PhotonCausticsGPU::fit_pass_arrays()
       }
     }
     LOG_INFO << "Caustic photons (GPU): free memory " << string_human_readable_size(free)
-             << " under the " << string_human_readable_size(reserve)
-             << " kept free: photon arrays shrunk from " << capacity_ << " to " << lo
-             << " photons";
+             << " under the " << string_human_readable_size(reserve) << " kept free"
+             << (growth_volume_share_ > 0.0 ? " beside the volume map and beam's room" : "")
+             << ": photon arrays shrunk from " << capacity_ << " to " << lo << " photons";
     if (!resize_pass_arrays(lo)) {
       return false;
     }
+    shrunk = true;
+  }
+  if (shrunk && (growth_ceiling_ == 0 || capacity_ < growth_ceiling_)) {
+    growth_ceiling_ = capacity_;
+    LOG_INFO << "Caustic photons (GPU): the photon arrays grow to at most " << growth_ceiling_
+             << " photons for the rest of this render";
   }
   return true;
 }
@@ -1309,7 +1357,26 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
                                double(offset + work);
       size_t capacity = std::min(size_t(projected * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
       const bool may_grow = max_stored == 0 && num_growths < PHOTON_GPU_MAX_GROWTHS;
-      if (may_grow && capacity > capacity_ && !device_has_memory(pass_arrays_growth(capacity))) {
+      if (may_grow && growth_ceiling_ != 0) {
+        /* The arrays had to shrink back in this render: growing past that again would only take
+         * the driver's free memory that came back with the shrink and lose it again. */
+        capacity = std::min(capacity, std::max(growth_ceiling_, capacity_));
+      }
+      if (may_grow && capacity > capacity_) {
+        /* M3.5.T0F-C: with Volume Caustics the arrays leave room for the pass's volume map and its
+         * beam, built after the trace (build_map()): by the share of volume photons among the
+         * photons stored so far. Without it the growth took the memory first and every pass's
+         * volume light was left out (world fog at 100M paths, 16 of 16 passes). */
+        growth_volume_share_ = 0.0;
+        if (use_volume_) {
+          const size_t num_volume = (num_stored > 0) ? count_volume(num_stored) : 0;
+          if (device_->have_error()) {
+            return false;
+          }
+          growth_volume_share_ = (num_stored > 0) ? double(num_volume) / double(num_stored) : 1.0;
+        }
+      }
+      if (may_grow && capacity > capacity_ && !device_has_memory(growth_with_volume(capacity))) {
         const size_t fits = capacity_for_growth(device_spare_memory() / 10 * 9);
         capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
       }
@@ -1321,6 +1388,12 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         LOG_INFO << "Caustic photons (GPU): pass " << emit.pass << " stores about "
                  << size_t(projected) << " photons, more than the " << capacity_
                  << " the photon memory holds: grown to " << capacity << ", tracing it again";
+        if (growth_volume_share_ > 0.0) {
+          LOG_INFO << "Caustic photons (GPU): " << int(growth_volume_share_ * 100.0 + 0.5)
+                   << "% of them volume photons: the growth leaves "
+                   << string_human_readable_size(volume_room(capacity))
+                   << " free for their volume map and beam";
+        }
         num_growths++;
         if (!grow_pass_arrays(capacity)) {
           return false;
@@ -1902,6 +1975,8 @@ void PhotonCausticsGPU::free_growth()
   shrink(map_cells_, reserved_map_cells_);
   growth_unsettled_ = false;
   memory_short_ = false;
+  growth_volume_share_ = 0.0;
+  growth_ceiling_ = 0;
   /* Hidden memory is learned anew per render (M3.5.T0F-C, review minor 1): a drop that another
    * process's allocation made at that moment, or memory the desktop has given back since, doesn't
    * keep a margin for the rest of the session. */
@@ -2794,6 +2869,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   /* The pass's volume photons are left out of its map when the beam's memory is missing (decided
    * once per pass, the surface photons kept: M3 design 5.5). */
   bool drop_volume = false;
+  int beam_retraces = 0;
   for (int attempt = 0; !to_cache; attempt++) {
     if (!pending_counted_) {
       /* Without Volume Caustics a pass has no volume photons. */
@@ -2836,10 +2912,50 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     if (device_->have_error()) {
       return false;
     }
+    if (surface_fits && num_volume > 0 && beam_retraces < PHOTON_GPU_BEAM_RETRACES) {
+      /* M3.5.T0F-C: only the beam's memory is missing. The pass keeps the photons of its first
+       * paths whose volume photons the memory holds with their beam, traced once more and scaled to
+       * the pass (right brightness, as for the surface map below; decision D52), instead of
+       * leaving its volume light out: by the largest number of volume photons whose volume map
+       * memory and build scratch the device has, nine tenths of it. */
+      const size_t spare = device_spare_memory();
+      size_t lo = 0;
+      size_t hi = num_volume;
+      while (lo < hi) {
+        const size_t mid = lo + (hi - lo + 1) / 2;
+        if (volume_growth(mid) <= spare) {
+          lo = mid;
+        }
+        else {
+          hi = mid - 1;
+        }
+      }
+      const size_t fitting = size_t(double(pending_photons_) *
+                                    (double(lo) / double(num_volume)) * 0.9);
+      if (fitting > 0 && fitting < pending_photons_) {
+        LOG_INFO << "Caustic photons (GPU): no memory for the beam over the " << num_volume
+                 << " volume photons of pass " << pending_emit_.pass << ": keeping at most "
+                 << fitting << " of its " << pending_photons_
+                 << " photons (the first paths' photons, scaled), tracing it again";
+        beam_retraces++;
+        if (!trace_pass(pending_emit_,
+                        false,
+                        pending_num_paths_,
+                        pending_max_batch_paths_,
+                        pending_map_params_,
+                        stats,
+                        pending_cache_,
+                        fitting))
+        {
+          return false;
+        }
+        continue;
+      }
+    }
     if (surface_fits) {
       /* Only the beam's memory is missing (its scratch even in the smallest chunks, or the volume
-       * photons and their structures): the map keeps the pass's surface photons, its volume
-       * photons' light is left out (logged once). */
+       * photons and their structures), and fewer paths didn't help: the map keeps the pass's
+       * surface photons, its volume photons' light is left out (logged once). */
       if (!logged_volume_dropped_) {
         LOG_WARNING << "Caustic photons (GPU): no memory for the beam over the " << num_volume
                     << " volume photons of pass " << pending_emit_.pass

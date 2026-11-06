@@ -329,8 +329,16 @@ class PhotonCausticsGPU {
   size_t pass_arrays_bytes(size_t capacity) const;
   size_t pass_arrays_memory();
   size_t pass_arrays_growth(size_t capacity) const;
-  /* The most photons whose pass arrays grow by at most `bytes`. */
-  size_t capacity_for_growth(size_t bytes) const;
+  /* M3.5.T0F-C: what the volume map memory and the beam's build scratch grow by to hold one map of
+   * `num_volume` volume photons and their beam (alloc_volume_map_memory_for(),
+   * alloc_volume_accel_scratch(), at the default chunk); the room the pass arrays must leave for
+   * the volume photons of a pass of `capacity` photons (growth_volume_share_); and the pass arrays'
+   * growth to `capacity` with that room. */
+  size_t volume_growth(size_t num_volume);
+  size_t volume_room(size_t capacity);
+  size_t growth_with_volume(size_t capacity);
+  /* The most photons whose pass arrays grow, with the volume room, by at most `bytes`. */
+  size_t capacity_for_growth(size_t bytes);
   size_t sort_histogram_entries(size_t capacity) const;
   /* A drop of the device's free memory by more than the photon memory took (an allocation, a
    * launch): the driver counted memory as free that it wasn't (hidden_bytes_). */
@@ -418,6 +426,16 @@ class PhotonCausticsGPU {
    * it short, so the arrays shrink and the pass is traced again (trace_pass()). */
   bool growth_unsettled_ = false;
   bool memory_short_ = false;
+  /* M3.5.T0F-C: the share of volume photons among the photons of the pass that grew the arrays
+   * (Volume Caustics; trace_pass()): the growth and fit_pass_arrays() leave room for their volume map
+   * and beam. 0 without volume photons. */
+  double growth_volume_share_ = 0.0;
+  /* M3.5.T0F-C: the most photons the pass arrays may grow to for the rest of the render, 0 for no
+   * limit: set where they had to shrink back (fit_pass_arrays()), since the driver's free memory then
+   * comes back with the shrink and the next growth would take and lose it again (in M3.5.T0F-C's
+   * speed run: 3 growths and shrinks in every pass, each pass traced 3x as long). free_growth() resets
+   * it. */
+  size_t growth_ceiling_ = 0;
   /* What the pass arrays and the map memory held before they last grew (fit_pass_arrays()). */
   size_t growth_floor_ = 0;
   size_t growth_floor_map_photons_ = 0;
