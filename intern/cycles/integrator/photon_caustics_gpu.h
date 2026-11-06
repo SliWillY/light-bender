@@ -231,8 +231,9 @@ class PhotonCausticsGPU {
                     size_t num_volume,
                     device_ptr out,
                     KernelPhotonMap &map);
-  /* The number of volume photons among the pass's num_photons photons. */
-  size_t count_volume(size_t num_photons);
+  /* The number of volume photons among the pass's num_photons photons, or among num_photons
+   * records at `photons` (M3.5.T0F-C: a batch's output). */
+  size_t count_volume(size_t num_photons, device_ptr photons = 0);
   /* Grow the volume map memory for the volume photons of the maps of one render call of
    * `num_volume` volume photons each, and their beam acceleration structures in chunks of
    * chunk_clusters clusters: as many maps as its share of the budget holds, at least one if the
@@ -436,6 +437,10 @@ class PhotonCausticsGPU {
    * speed run: 3 growths and shrinks in every pass, each pass traced 3x as long). free_growth() resets
    * it. */
   size_t growth_ceiling_ = 0;
+  /* M3.5.T0F-C: the most photons a pass keeps for the rest of the render after a pass had to be
+   * traced again with fewer paths so that its beam fit (build_map()), 0 for no limit. Reset by
+   * free_growth(). */
+  size_t beam_fit_limit_ = 0;
   /* What the pass arrays and the map memory held before they last grew (fit_pass_arrays()). */
   size_t growth_floor_ = 0;
   size_t growth_floor_map_photons_ = 0;
