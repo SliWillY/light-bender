@@ -210,6 +210,23 @@ static bool photon_caustics_pick_old()
   return old;
 }
 
+/* Test variable CYCLES_PHOTON_PICK_FLOOR=F (M3.5.T0F-C, review minor 2; D84 set the rule, 0 = today):
+ * each exact emitter gets a floor F / N of the pick, N the emitters, as a hedge for a dim exact emitter
+ * that makes the caustic in view beside a bright one. */
+static double photon_caustics_pick_floor()
+{
+  static const double floor = []() {
+    const char *value = getenv("CYCLES_PHOTON_PICK_FLOOR");
+    const double f = value ? std::clamp(atof(value), 0.0, 0.5) : 0.0;
+    if (f > 0.0) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_PICK_FLOOR=" << f << ", a floor " << f
+               << " / N on exact emitters";
+    }
+    return f;
+  }();
+  return floor;
+}
+
 /* M3.5.T0F: the throughput from which a photon path always goes on (photon_russian_roulette()), by
  * a sweep: 0.2 / 0.1 / 0.05 / 0.03 read a geometric mean of 1.35 / 1.36 / 1.35 / 1.35 over the rows,
  * and 2.6 / 3.7 / 4.2 / 4.2 on Ola's perfume. */
@@ -1105,7 +1122,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     total += power[i];
     num_floor += exact[i] ? 0 : 1;
   }
-  const double share = (num_floor > 0) ? 0.9 : 1.0;
+  /* The test floor for exact emitters (photon_caustics_pick_floor(), 0 by default). */
+  const double exact_floor = pick_old ? 0.0 :
+                                        photon_caustics_pick_floor() /
+                                            double(max(power.size(), size_t(1)));
+  const double share = ((num_floor > 0) ? 0.9 : 1.0) -
+                       exact_floor * double(power.size() - num_floor);
   const double uniform = 1.0 / double(max(num_floor, size_t(1)));
   vector<double> pick(power.size());
   double raised = 0.0;
@@ -1114,6 +1136,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     pick[i] = share * (power[i] / total);
     if (!exact[i]) {
       pick[i] += 0.1 * uniform;
+    }
+    else {
+      pick[i] += exact_floor;
     }
     if (exact[i] && pick[i] < PHOTON_PICK_MINIMUM) {
       raised += PHOTON_PICK_MINIMUM;
