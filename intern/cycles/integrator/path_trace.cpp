@@ -1072,7 +1072,11 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
   entry->volume_store_probability = emit.volume_store_probability;
   entry->radius = radius;
   entry->intensity_scale = intensity_scale;
-  entry->num_volume = map->num_volume_photons;
+  /* The whole pass's (photon_pass_volume_count(), M3.5.GF): a pass that kept its first paths'
+   * photons has its light, and its volume photons, scaled by intensity_scale. */
+  entry->num_volume = (intensity_scale > 1.0f) ?
+                          size_t(double(map->num_volume_photons) * double(intensity_scale) + 0.5) :
+                          map->num_volume_photons;
   photon_caustics_pass_.copy_map(entry->map);
   photon_cpu_cache_.push_back(std::move(entry));
   photon_cpu_cache_used_ += map_bytes;
@@ -1291,7 +1295,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             break;
           }
           if (added > 0) {
-            photon_last_volume_ = stats.num_volume;
+            photon_last_volume_ = stats.num_volume_pass;
             min_volume_store_probability = min(min_volume_store_probability,
                                                emit.volume_store_probability);
             num_stored += stats.num_stored;
@@ -1358,7 +1362,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         break;
       }
       device_pass_waiting = false;
-      photon_last_volume_ = stats.num_volume;
+      /* The whole pass's volume photons, also where it kept only its first paths' (M3.5.GF). */
+      photon_last_volume_ = stats.num_volume_pass;
       num_stored += stats.num_stored;
       num_stored_volume += stats.num_volume;
       num_capped += stats.num_capped;
@@ -1614,7 +1619,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                        photon_caustics_params_.interactive);
-    photon_last_volume_ = photon_caustics_pass_.kernel_map()->num_volume_photons;
+    /* The whole pass's volume photons, also where the host memory kept only its first paths'
+     * (M3.5.GF, gate review B-m2). */
+    photon_last_volume_ = photon_pass_volume_count(
+        photon_caustics_pass_.kernel_map()->num_volume_photons, trace_paths, paths_kept);
     num_stored_volume += photon_caustics_pass_.kernel_map()->num_volume_photons;
     if (photon_last_volume_ != 0) {
       LOG_TRACE << "Caustic photon pass " << pass << ": " << photon_last_volume_

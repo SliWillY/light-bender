@@ -2350,6 +2350,7 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   stats.num_paths = 0;
   stats.num_stored = entry->num_surface + entry->num_volume;
   stats.num_volume = entry->num_volume_stored;
+  stats.num_volume_pass = entry->num_volume_pass;
   return device_->have_error() ? -1 : 1;
 }
 
@@ -2876,6 +2877,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     has_pending_ = false;
     fast_pending_ = false;
     stats.num_volume = 0;
+    stats.num_volume_pass = 0;
     return !device_->have_error();
   }
   if (!has_pending_ || num_maps_ >= max_maps()) {
@@ -3178,6 +3180,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     entry.num_surface = num_surface;
     entry.num_volume = num_beam;
     entry.num_volume_stored = num_volume;
+    entry.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
     cache_.push_back(entry);
     LOG_DEBUG << "Caustic photons (GPU): pass " << entry.pass << " kept in the map cache ("
               << cache_.size() << " of " << cache_max_ << " maps, " << num_surface
@@ -3191,6 +3194,8 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   queue_->synchronize();
   stats.build_time += time_dt() - build_start;
   stats.num_volume = num_volume;
+  /* The volume budget's count: the whole pass's (M3.5.GF, gate review B-m2). */
+  stats.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
   if (num_beam > 0 && getenv("CYCLES_PHOTON_BEAM_CHECK")) {
     check_volume_accel(map);
   }

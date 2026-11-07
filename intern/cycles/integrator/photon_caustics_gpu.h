@@ -610,6 +610,9 @@ class PhotonCausticsGPU {
     size_t num_surface = 0;
     size_t num_volume = 0;
     size_t num_volume_stored = 0;
+    /* num_volume_stored scaled to the whole pass where it kept its first paths' photons
+     * (PhotonPassGPUStats::num_volume_pass, M3.5.GF). */
+    size_t num_volume_pass = 0;
   };
   const CachedMap *find_cached(const KernelPhotonEmit &emit, int num_paths) const;
   /* Size the cache's memory for maps like the pending pass's (num_surface surface and num_volume

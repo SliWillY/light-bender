@@ -203,6 +203,10 @@ struct PhotonPassGPUStats {
    * map is built (PhotonCausticsGPU::build_map()). */
   size_t num_stored = 0;
   size_t num_volume = 0;
+  /* The volume photons of the whole pass, for the volume budget: num_volume, scaled to every
+   * traced path where only the first paths_kept paths' photons were kept
+   * (photon_pass_volume_count(), M3.5.GF). */
+  size_t num_volume_pass = 0;
   /* Photons the pass stored beyond what the photon memory holds, left out: the map then has the
    * photons of its first paths_kept paths, their light scaled to the pass. */
   size_t num_dropped = 0;
@@ -229,6 +233,21 @@ struct PhotonPassGPUStats {
    * it is kept, used or counted (M3.VPF). */
   bool cancelled = false;
 };
+
+/* The volume photons a whole pass stored, for the volume budget (PhotonCausticsPass::
+ * update_volume_budget(), which sets the next pass's store probability from them against the
+ * pass's traced paths): a pass whose photon memory kept only the photons of its first paths_kept
+ * of num_paths paths counts its kept volume photons scaled to all of them, as its light is. Else a
+ * capped pass reads low and the store probability climbs toward 1 (M3.5.GF, gate review B-m2). */
+inline size_t photon_pass_volume_count(const size_t num_volume,
+                                       const int num_paths,
+                                       const int paths_kept)
+{
+  if (paths_kept <= 0 || paths_kept >= num_paths) {
+    return num_volume;
+  }
+  return size_t(double(num_volume) * double(num_paths) / double(paths_kept) + 0.5);
+}
 
 /* Most photon paths traced between two cancel checks in an interactive session (M3.VPF): a pass of
  * more paths is traced in chunks of at most this many and stops between them when a cancel is
