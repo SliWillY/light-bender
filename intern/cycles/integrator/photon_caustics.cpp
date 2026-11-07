@@ -210,18 +210,27 @@ static bool photon_caustics_pick_old()
   return old;
 }
 
-/* Test variable CYCLES_PHOTON_PICK_FLOOR=F (M3.5.T0F-C, review minor 2; D84 set the rule, 0 = today):
- * each exact emitter gets a floor F / N of the pick, N the emitters, as a hedge for a dim exact emitter
- * that makes the caustic in view beside a bright one. */
+/* M3.5.T0F-D (D86): each exact emitter gets a floor PHOTON_PICK_FLOOR / N of the pick, N the
+ * emitters, as a hedge for a dim exact emitter that makes the caustic in view beside a bright one: a
+ * lamp's caustic beside a sun with 1000x its flux was 25x noisier than with the pick before M3.5.T0F
+ * without the floor, 6.5x with it (M3.5.T0F-C item 7). It costs a near-black world beside a lamp
+ * 0.5% of the paths. With one emitter nothing changes: its pick is 1. */
+static constexpr double PHOTON_PICK_FLOOR = 0.01;
+
+/* The floor F of the pick for exact emitters: PHOTON_PICK_FLOOR, or the test variable
+ * CYCLES_PHOTON_PICK_FLOOR=F (M3.5.T0F-C; 0 turns the floor off, M3.5.T0F's pick, for comparisons;
+ * at most 0.5). */
 static double photon_caustics_pick_floor()
 {
   static const double floor = []() {
     const char *value = getenv("CYCLES_PHOTON_PICK_FLOOR");
-    const double f = value ? std::clamp(atof(value), 0.0, 0.5) : 0.0;
-    if (f > 0.0) {
-      LOG_INFO << "Caustic photons: CYCLES_PHOTON_PICK_FLOOR=" << f << ", a floor " << f
-               << " / N on exact emitters";
+    if (!(value && *value)) {
+      return PHOTON_PICK_FLOOR;
     }
+    const double v = atof(value);
+    const double f = (v > 0.0) ? std::min(v, 0.5) : 0.0;
+    LOG_INFO << "Caustic photons: CYCLES_PHOTON_PICK_FLOOR=" << f << ", a floor " << f
+             << " / N on exact emitters";
     return f;
   }();
   return floor;
@@ -1112,6 +1121,11 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * Charging every emitter gave a near-black world 5% of the paths (and 13.3% of OptiX's photon time
    * on Ola's perfume) for 4.7e-10 of the light.
    *
+   * The exact emitters share a smaller floor instead, F / N each of N emitters (F
+   * photon_caustics_pick_floor(), 0.01 by default, M3.5.T0F-D): a dim lamp whose caustic is in view
+   * beside a far brighter sun keeps some paths. The pick before M3.5.T0F (CYCLES_PHOTON_PICK_OLD=1)
+   * has no exact emitter and so no such floor.
+   *
    * An emitter without the floor gets at least PHOTON_PICK_MINIMUM, so that no pick rounds to zero
    * in the float CDF (its caustics would be lost). A small right pick is no firefly: a path's weight
    * is its power over its pick, the same for every such emitter, and smaller still below the
@@ -1122,7 +1136,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     total += power[i];
     num_floor += exact[i] ? 0 : 1;
   }
-  /* The test floor for exact emitters (photon_caustics_pick_floor(), 0 by default). */
+  /* The floor for exact emitters (photon_caustics_pick_floor(), 0.01 / N by default). */
   const double exact_floor = pick_old ? 0.0 :
                                         photon_caustics_pick_floor() /
                                             double(max(power.size(), size_t(1)));
