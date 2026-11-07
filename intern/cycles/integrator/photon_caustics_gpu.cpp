@@ -2925,6 +2925,28 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
       return false;
     }
   }
+  /* The pass traced again below (its beam's memory, or its map's): trace_pass() starts the stats
+   * anew, so the earlier traces' time and retraces are added back and this retrace counted
+   * (M3.5.GF, gate review B-m5: the speed stage read the last trace's time only). A cancel during
+   * it abandons the pass: nothing more is built (gate review A-n3, B-n2). */
+  const auto trace_again = [&](const size_t max_stored) {
+    const double earlier_time = stats.trace_time;
+    const int earlier_retraced = stats.num_retraced;
+    if (!trace_pass(pending_emit_,
+                    false,
+                    pending_num_paths_,
+                    pending_max_batch_paths_,
+                    pending_map_params_,
+                    stats,
+                    pending_cache_,
+                    max_stored))
+    {
+      return false;
+    }
+    stats.trace_time += earlier_time;
+    stats.num_retraced += earlier_retraced + 1;
+    return !stats.cancelled;
+  };
   /* The pass's volume photons are left out of its map when the beam's memory is missing (decided
    * once per pass, the surface photons kept: M3 design 5.5). */
   bool drop_volume = false;
@@ -2998,15 +3020,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
                  << " photons (the first paths' photons, scaled), tracing it again";
         beam_retraces++;
         beam_fit_limit_ = (beam_fit_limit_ == 0) ? fitting : std::min(beam_fit_limit_, fitting);
-        if (!trace_pass(pending_emit_,
-                        false,
-                        pending_num_paths_,
-                        pending_max_batch_paths_,
-                        pending_map_params_,
-                        stats,
-                        pending_cache_,
-                        fitting))
-        {
+        if (!trace_again(fitting)) {
           return false;
         }
         continue;
@@ -3049,15 +3063,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
       pending_volume_ = 0;
       break;
     }
-    if (!trace_pass(pending_emit_,
-                    false,
-                    pending_num_paths_,
-                    pending_max_batch_paths_,
-                    pending_map_params_,
-                    stats,
-                    pending_cache_,
-                    fitting))
-    {
+    if (!trace_again(fitting)) {
       return false;
     }
   }
