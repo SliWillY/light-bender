@@ -448,7 +448,9 @@ bool PhotonCausticsGPU::fit_pass_arrays()
   /* A few rounds: the free memory may fall again as the arrays shrink (as it fell beyond the
    * growth). With Volume Caustics the room for the pass's volume map and beam stays free too
    * (volume_room(), M3.5.T0F-C). */
-  bool shrunk = false;
+  /* The ceiling below is set only where the capacity fell: a resize to the same capacity gives back
+   * the extra maps the growth took, and needn't stop later growths (M3.5.GF, gate review B-n3). */
+  const size_t capacity_before = capacity_;
   for (int round = 0; round < 4 && capacity_ > growth_floor_; round++) {
     size_t total = 0;
     size_t free = 0;
@@ -491,9 +493,8 @@ bool PhotonCausticsGPU::fit_pass_arrays()
     if (!resize_pass_arrays(lo)) {
       return false;
     }
-    shrunk = true;
   }
-  if (shrunk && (growth_ceiling_ == 0 || capacity_ < growth_ceiling_)) {
+  if (capacity_ < capacity_before && (growth_ceiling_ == 0 || capacity_ < growth_ceiling_)) {
     growth_ceiling_ = capacity_;
     LOG_INFO << "Caustic photons (GPU): the photon arrays grow to at most " << growth_ceiling_
              << " photons for the rest of this render";

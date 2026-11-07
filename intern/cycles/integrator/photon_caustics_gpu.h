@@ -429,8 +429,11 @@ class PhotonCausticsGPU {
   /* Memory the driver's free memory counted as free but that wasn't: the most its free memory was
    * seen to fall beyond what the photon memory took (hidden_memory_seen()); device_has_memory()
    * keeps it free beside the tenth (M3.5.T0F-B). Learned anew per render: free_growth() resets it
-   * (M3.5.T0F-C). On Windows it is the cut Windows makes in this process's video memory budget,
-   * which CUDA's free memory is (measured, M3.5.T0F-C item 1). */
+   * (M3.5.T0F-C), and an interactive session's scene edit (cache_begin(), M3.5.GF). On Windows the
+   * fall is the cut Windows makes in this process's video memory budget, which CUDA's free memory
+   * already shows once made (measured, M3.5.T0F-C item 1): so this is a heuristic margin kept free
+   * a second time after a cut, not a measure of memory still hidden (gate review B-n4); wanted at
+   * the edge, since Windows pages by the whole card's use, which no free memory reading sees. */
   size_t hidden_bytes_ = 0;
   /* The pass arrays grew and no trace launch has used them yet: the first launch after the growth
    * traces a few paths and checks the free memory after it (trace_batch()); memory_short_: it found

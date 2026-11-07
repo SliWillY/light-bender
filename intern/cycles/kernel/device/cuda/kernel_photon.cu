@@ -671,8 +671,10 @@ struct PhotonGeneralPool {
   uint num_slots;
 };
 __constant__ PhotonGeneralPool kernel_photon_general_pool;
-/* The size of a slot, read by the host. */
-__device__ const uint kernel_photon_general_slot_bytes = sizeof(PhotonGeneralShared);
+/* The size of a slot, read by the host by this plain name (CUDADevice::photon_alloc_general_pool(),
+ * cuModuleGetGlobal): external C linkage, so that no compiler mangles it or drops it as an unused
+ * internal constant (M3.5.GF, gate review A-n1). */
+extern "C" __device__ const uint kernel_photon_general_slot_bytes = sizeof(PhotonGeneralShared);
 
 /* A free slot for the warp (lane 0 claims it; every lane of the converged warp calls this). */
 ccl_device_forceinline uint photon_general_claim(const uint lane)

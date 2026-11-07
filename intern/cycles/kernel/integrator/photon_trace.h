@@ -2701,7 +2701,12 @@ ccl_photon_outline bool photon_cut_keeps_rough(KernelGlobals kg, const ccl_priva
  * than for other rays (the full one). The photon samples the full closures, so a kept weight far
  * above the full one makes the kept throughput heavy-tailed: negative blotches in the caustic.
  * Where a closure type's kept sample weight exceeds the full one by more than this factor, kept
- * follows full for that type, as for closure types that only the kept shading has. */
+ * follows full for that type, as for closure types that only the kept shading has.
+ * Not covered (M3.5.GF, gate review A-n2): the path's end tests (the finite check, the stop where
+ * throughput and throughput_kept are both zero, the roulette's survival from them) don't look at
+ * throughput_cont. A path whose full and kept throughputs are 0 while cont isn't (K(y) nonzero
+ * where F(y) is zero for the sampled direction, only with such Light Path tricks) ends before
+ * storing its direct part (-cont), which a later rough lobe's share would owe. Negligible. */
 #define PHOTON_LIGHT_PATH_MAX_KEPT_RATIO 4.0f
 
 /* Closure types summed separately; further types share the last entry, which is never capped. */

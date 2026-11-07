@@ -334,17 +334,22 @@ if(WITH_CYCLES_CUDA_BINARIES)
         set(_photon_sources ${cuda_photon_sources})
         set(_photon_coop_sources ${cuda_photon_coop_sources})
         list(LENGTH CYCLES_CUDA_BINARIES_ARCH _photon_num_binaries)
+        if(${arch} MATCHES "compute_.*")
+          set(_photon_format "ptx")
+        else()
+          set(_photon_format "cubin")
+        endif()
         if(NOT WITH_CYCLES_CUDA_BUILD_SERIAL AND "${cuda_version}" VERSION_GREATER_EQUAL 12.9 AND
            _photon_num_binaries LESS_EQUAL 2)
-          if(${arch} MATCHES "compute_.*")
-            set(_photon_format "ptx")
-          else()
-            set(_photon_format "cubin")
-          endif()
           list(APPEND _photon_sources kernel_${arch}.${_photon_format})
           list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
-          unset(_photon_format)
+        elseif(WITH_CYCLES_CUDA_BUILD_SERIAL)
+          # Serial builds compile one binary at a time: the coop binary follows its architecture's
+          # photon binary, which follows the previous architecture's (prev_photon_arch; M3.5.GF,
+          # gate review A-n6).
+          list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
         endif()
+        unset(_photon_format)
         cycles_cuda_kernel_add(
           ${arch} ${prev_photon_arch} kernel_photon "" "${_photon_sources}" FALSE)
         cycles_cuda_kernel_add(

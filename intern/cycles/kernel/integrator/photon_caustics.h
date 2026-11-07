@@ -272,7 +272,9 @@ ccl_device_inline Spectrum photon_gather_sum_get(const ccl_private PhotonGatherS
  * groups, as for the light of the camera paths that the photons stand for. Summed per photon by
  * photon_gather(), written by integrate_surface_photon_gather(). */
 struct PhotonGatherPasses {
-  /* The camera vertex is the path's first surface, so the path has no pass weights yet: the light
+  /* The camera vertex is the path's first surface, or one reached after a glossy bounce (a sharp
+   * chain, or since M3.IQF a rough lobe's pick) whose path has its pass weights already
+   * (PATH_RAY_SURFACE_PASS, photon_gather_write_light_passes()). On the first surface the light
    * is split by the receiver's closures, as bsdf_eval_accum() splits an evaluation toward the
    * photon, the pass weights stock would set after sampling that direction. */
   bool split;
