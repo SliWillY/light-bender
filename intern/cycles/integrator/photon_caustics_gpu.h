@@ -167,13 +167,16 @@ class PhotonCausticsGPU {
    * structures, the build's scratch, and the kept maps that have volume photons (M3 design 5.4).
    * Between renders. */
   void free_volume_memory();
-  /* Volume Caustics turned off: their memory freed, and reserved again when they turn on. */
+  /* Volume Caustics turned off: their memory freed, and reserved again when they turn on. The
+   * limits that volume photons set (the beam's, and the growth's room for them) go too: an
+   * interactive session keeps this object (M3.5.GF, gate review B-m1). */
   void volume_off()
   {
     if (reserved_volume_) {
       free_volume_memory();
       reserved_volume_ = false;
     }
+    forget_render_limits("Volume Caustics off", false);
   }
 
   /* The device memory that a denoiser on this device takes when it runs (Denoiser::
@@ -198,6 +201,13 @@ class PhotonCausticsGPU {
   }
 
  private:
+  /* The limits a render learns from the memory as it goes, forgotten where they no longer hold,
+   * each one logged. `all` false (Volume Caustics off): the volume photons' own, the beam's limit
+   * and the growth's volume share. `all` true (cache_begin(): an interactive session's maps traced
+   * anew after a scene edit, not a camera move; free_growth() does the same between renders): the
+   * beam's limit, the growth ceiling and the hidden memory. M3.5.GF, gate review B-m1. */
+  void forget_render_limits(const char *why, bool all);
+
   /* The photons of one batch of paths, sorted into path order and appended to the pass array at
    * out_base, as many as it holds. r_num_stored: the photons the batch stored (also those that
    * didn't fit); r_output_full: the batch's output was too small and can't grow, nothing done. */

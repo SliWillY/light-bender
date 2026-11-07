@@ -2015,6 +2015,33 @@ void PhotonCausticsGPU::free_growth()
   }
 }
 
+void PhotonCausticsGPU::forget_render_limits(const char *why, const bool all)
+{
+  if (beam_fit_limit_ != 0) {
+    LOG_INFO << "Caustic photons (GPU): forgetting the beam's limit of " << beam_fit_limit_
+             << " photons per pass (" << why << ")";
+    beam_fit_limit_ = 0;
+  }
+  if (!all) {
+    if (growth_volume_share_ > 0.0) {
+      LOG_INFO << "Caustic photons (GPU): forgetting the growth's room for volume photons ("
+               << int(growth_volume_share_ * 100.0 + 0.5) << "% of the photons; " << why << ")";
+      growth_volume_share_ = 0.0;
+    }
+    return;
+  }
+  if (growth_ceiling_ != 0) {
+    LOG_INFO << "Caustic photons (GPU): forgetting the photon arrays' ceiling of "
+             << growth_ceiling_ << " photons (" << why << ")";
+    growth_ceiling_ = 0;
+  }
+  if (hidden_bytes_ != 0) {
+    LOG_INFO << "Caustic photons (GPU): forgetting the " << string_human_readable_size(hidden_bytes_)
+             << " of hidden memory (" << why << ")";
+    hidden_bytes_ = 0;
+  }
+}
+
 void PhotonCausticsGPU::cache_begin(const uint64_t generation)
 {
   if (generation != cache_generation_) {
@@ -2023,6 +2050,13 @@ void PhotonCausticsGPU::cache_begin(const uint64_t generation)
                 << " maps dropped from the map cache";
     }
     cache_clear();
+    /* The maps are traced anew (a scene edit, not a camera move, where the generation stays): the
+     * limits this object learned from the memory under the last scene go, as free_growth() lets
+     * them go between final renders, which an interactive session never reaches (M3.5.GF, gate
+     * review B-m1). Not at the first generation: nothing was learned yet. */
+    if (cache_generation_ != ~uint64_t(0)) {
+      forget_render_limits("the scene changed", true);
+    }
     cache_generation_ = generation;
   }
 }
