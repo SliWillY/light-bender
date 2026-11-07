@@ -5051,21 +5051,32 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
        * (KernelPhoton::direct). One record if one part carries the light, its bit set if that is
        * the direct one; two at the same point if both do (a vertex before that both reflects
        * light by what the cut removes and passes on a caustic by what it keeps). A part below
-       * the rounding residue goes with the other, so the sum stays exact. */
+       * the rounding residue goes with the other, so the sum stays exact.
+       * Both parts belong to the light arriving here, not to how this surface is shaded, so a
+       * one-part record carries its bit also where the photon sees no rough lobe (M3.5.GF, gate
+       * review A-m1): a Light Path trick can show the camera a rough lobe that the photon, shaded
+       * as a diffuse ray, doesn't see, and the camera's gather reads the bit only where it sees
+       * one (photon_gather()). Without such a trick the photon's lobes are the camera's, so the
+       * bit is read nowhere it wasn't before. A receiver the photon sees without a rough lobe
+       * keeps both parts in one record with the bit off: no extra records on diffuse receivers;
+       * under the trick the rough lobe then misses that record's direct part (D21's class). */
       Spectrum part[2];
       uint8_t part_direct[2] = {0, 0};
       int num_parts = 1;
       part[0] = (throughput - throughput_kept) * power;
-      if (has_rough) {
+      {
         const Spectrum direct = throughput - throughput_cont;
         const Spectrum rest = throughput_cont - throughput_kept;
         const float residue = PHOTON_DIRECT_RESIDUE * reduce_max(fabs(throughput));
         const bool has_direct = reduce_max(fabs(direct)) > residue;
-        if (has_direct && reduce_max(fabs(rest)) > residue) {
-          part[0] = direct * power;
-          part[1] = rest * power;
-          part_direct[0] = 1;
-          num_parts = 2;
+        const bool has_rest = reduce_max(fabs(rest)) > residue;
+        if (has_direct && has_rest) {
+          if (has_rough) {
+            part[0] = direct * power;
+            part[1] = rest * power;
+            part_direct[0] = 1;
+            num_parts = 2;
+          }
         }
         else {
           part_direct[0] = uint8_t(has_direct);
@@ -5105,7 +5116,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.transmission_bounce = photon_count_saturate(record_transmission);
         photon.transparent_bounce = photon_count_saturate(record_transparent);
         photon.volume_bounce = photon_count_saturate(record_volume);
-        photon.no_glossy_receiver = uint8_t(has_rough && !(kinds & PHOTON_KIND_GLOSSY));
+        /* Whether a glossy ray from here can see this light: also a property of the arriving
+         * light (M3.5.GF), read with the direct bit. */
+        photon.no_glossy_receiver = uint8_t(!(kinds & PHOTON_KIND_GLOSSY));
         photon.direct = part_direct[p];
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
