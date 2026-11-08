@@ -150,6 +150,13 @@ class PhotonCausticsGPU {
    * them they store no volume photons, which build_map() then doesn't count. */
   void set_use_volume(const bool use_volume)
   {
+    /* Volume Caustics turned off: the limits volume photons set go before this pass chooses its
+     * path count, whatever the order of the reservation's volume_off() (M3.5.GF-B item 2: in GV's
+     * gfvol session volume_off() did come first; the pass under the old limit after the setting
+     * changed was still traced with Volume Caustics, before the change reached the render). */
+    if (use_volume_ && !use_volume) {
+      forget_render_limits("Volume Caustics off", false);
+    }
     use_volume_ = use_volume;
   }
   /* The photon loop's cancel checks (M3.VPF), or null: trace_pass() checks between its batches, in

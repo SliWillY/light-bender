@@ -1214,7 +1214,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   size_t limit = (max_stored != 0) ? std::min(max_stored, capacity_) : capacity_;
   /* M3.5.T0F-C: a pass of this render was traced again with fewer paths so that its beam fit
    * (build_map()): later passes keep at most that many photons at once, without growing. */
-  const bool beam_limited = max_stored == 0 && beam_fit_limit_ != 0 && beam_fit_limit_ < limit;
+  const bool beam_limited = use_volume_ && max_stored == 0 && beam_fit_limit_ != 0 &&
+                            beam_fit_limit_ < limit;
   if (beam_limited) {
     limit = beam_fit_limit_;
   }
