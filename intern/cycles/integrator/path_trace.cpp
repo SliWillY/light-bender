@@ -111,6 +111,7 @@ void PathTrace::alloc_work_memory()
      * either way (PathTraceWork::photon_reserve()). */
     if (reserve_photons) {
       path_trace_work->photon_set_denoiser_room(denoiser_room);
+      path_trace_work->photon_set_volume_slots(photon_caustics_params_.scene.volume_keys.size());
       path_trace_work->photon_reserve(photon_caustics_params_.num_photons);
     }
     else {

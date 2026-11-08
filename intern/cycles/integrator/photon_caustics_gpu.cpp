@@ -67,6 +67,8 @@ static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
 /* Most retraces of one pass with fewer paths so that its volume photons' beam fits (build_map(),
  * M3.5.T0F-C); beyond them its volume light is left out (logged). */
 #define PHOTON_GPU_BEAM_RETRACES 3
+/* Records per chunk of Radius Mode Auto's read of pass 1's photons (pending_surface_positions()). */
+#define PHOTON_GPU_AUTO_RADIUS_CHUNK 65536
 
 static int divide_up_int(const size_t a, const size_t b)
 {
@@ -105,6 +107,7 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
       light_volume_init_(device, "photon_light_volume_init", MEM_READ_ONLY),
       volume_keys_(device, "photon_volume_keys", MEM_READ_ONLY),
       volume_coeffs_(device, "photon_volume_coeffs"),
+      auto_radius_records_(device, "photon_auto_radius", MEM_READ_WRITE),
       mesh_emitters_(device, "photon_mesh_emitters", MEM_READ_ONLY),
       mesh_prims_(device, "photon_mesh_prims", MEM_READ_ONLY),
       mesh_cdf_(device, "photon_mesh_cdf", MEM_READ_ONLY),
@@ -812,13 +815,52 @@ void PhotonCausticsGPU::reserve(const int num_paths,
   const size_t capacity = std::min(std::max(size_t(num_paths) / 16, size_t(65536)), max_capacity);
   /* With map memory for the maps of one render call of passes of that size. */
   alloc_pass_arrays(capacity);
+  /* What every pass needs beside its arrays, claimed with them before the integrator states (D50
+   * C), so that a pass of the reserved size keeps its light whatever the states leave (M3.5.GF-B).
+   * On Windows the driver counts memory other processes hold as free until an allocation reaches
+   * it: the states, half the free memory above a tenth, then took 4.25 GB whether other processes
+   * held 2 or 5 GiB of a 12 GB card, and left less than the tenth photon memory keeps free. What
+   * was allocated after them found nothing: every pass's beam was dropped with its light, at 1M
+   * paths too, and the volume table and the auto radius's read were missing (M3.5.GV B4, GF-B item
+   * 1a). */
+  size_t beam_output = 0;
   if (volume) {
     /* Volume Caustics: volume map memory and a beam acceleration structure's build for passes of
      * as many volume photons, claimed with the rest. */
     alloc_volume_map_memory_for(capacity, beam_chunk_clusters());
     int chunk = 0;
     alloc_volume_accel_scratch(capacity, chunk);
+    /* And the beam's output for them, every record a volume photon. Before the first build the
+     * compacted size isn't known (that build claims it, build_volume_accel()): the whole output,
+     * which holds it. */
+    size_t temp = 0;
+    if (chunk > 0 && volume_accel_sizes(capacity, chunk, beam_output, temp) &&
+        beam_output > map_volume_accel_.data_size)
+    {
+      map_volume_accel_.alloc_to_device(beam_output, false);
+    }
   }
+  /* The table of the scene's homogeneous volumes (trace_pass()), a few KB. */
+  if (volume_slots_ > 0 && volume_keys_.size() < volume_slots_) {
+    volume_keys_.alloc(volume_slots_);
+    queue_->zero_to_device(volume_keys_);
+    volume_keys_uploaded_ = false;
+  }
+  if (volume_slots_ > 0 && volume_coeffs_.data_size < volume_slots_) {
+    volume_coeffs_.free();
+    volume_coeffs_.alloc_to_device(volume_slots_, false);
+  }
+  /* Radius Mode Auto's read of pass 1's photons, 2 MB. */
+  if (auto_radius_records_.size() < PHOTON_GPU_AUTO_RADIUS_CHUNK) {
+    auto_radius_records_.alloc(PHOTON_GPU_AUTO_RADIUS_CHUNK);
+    queue_->zero_to_device(auto_radius_records_);
+  }
+  LOG_INFO << "Caustic photons (GPU): reserved beside them: "
+           << (volume ? "the beam's output for " + std::to_string(capacity) + " volume photons (" +
+                            string_human_readable_size(map_volume_accel_.memory_size()) + "), " :
+                        string())
+           << "the table of " << volume_slots_ << " homogeneous volume slots, the auto radius's read ("
+           << string_human_readable_size(auto_radius_records_.memory_size()) << ")";
   map_budget_ = budget / map_share;
   reserved_capacity_ = capacity_;
   reserved_batch_capacity_ = batch_capacity_;
@@ -864,7 +906,10 @@ size_t PhotonCausticsGPU::memory_size()
                            &cache_photons_,
                            &cache_cells_,
                            &cache_volume_photons_,
-                           &cache_accel_};
+                           &cache_accel_,
+                           &volume_keys_,
+                           &volume_coeffs_,
+                           &auto_radius_records_};
   for (device_memory *mem : mems) {
     size += mem->memory_size();
   }
@@ -3032,11 +3077,24 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
        * photons and their structures), and fewer paths didn't help: the map keeps the pass's
        * surface photons, its volume photons' light is left out (logged once). */
       if (!logged_volume_dropped_) {
+        /* With the numbers (M3.5.GF-B): since the reservation holds the beam of a pass of its size,
+         * this is a pass that kept more photons than that and found no memory for its beam, and
+         * none for fewer paths' either. */
+        size_t total = 0;
+        size_t free = 0;
+        queue_->memory_info(total, free);
         LOG_WARNING << "Caustic photons (GPU): no memory for the beam over the " << num_volume
                     << " volume photons of pass " << pending_emit_.pass
                     << (chunk == 0 ? " (not even for its build in the smallest chunks)" : "")
                     << ": their light is left out, the " << num_surface
-                    << " surface photons are kept";
+                    << " surface photons are kept (the beam needs "
+                    << string_human_readable_size(volume_growth(num_volume))
+                    << " more photon memory, " << string_human_readable_size(device_spare_memory())
+                    << " fits: free " << string_human_readable_size(free) << ", kept free "
+                    << string_human_readable_size(device_reserve(total)) << "; volume map memory for "
+                    << map_volume_photons_.data_size << " volume photons, beam output "
+                    << string_human_readable_size(map_volume_accel_.memory_size()) << ", "
+                    << beam_retraces << " retraces with fewer paths; logged once)";
         logged_volume_dropped_ = true;
       }
       drop_volume = true;
@@ -3418,17 +3476,23 @@ void PhotonCausticsGPU::pending_surface_positions(const size_t max_surface,
   }
   /* Chunks of the pass array in path order, through an identity order in keys_b_ (free between the
    * trace and the grid build, as in dump_pass()), until max_surface surface photons are found. */
-  const size_t chunk = std::min(num_records, size_t(65536));
-  /* Allocated after the integrator states, so checked (D50 C): without it Radius Mode Auto takes
-   * its fallbacks. */
-  if (!device_has_memory(chunk * sizeof(KernelPhotonGPU))) {
-    LOG_WARNING << "Caustic photons (GPU): no memory to read pass 1's photons for the auto radius";
-    return;
+  const size_t chunk = std::min(num_records, size_t(PHOTON_GPU_AUTO_RADIUS_CHUNK));
+  /* Reserved before the integrator states (reserve(), M3.5.GF-B); a pass traced without a
+   * reservation allocates it after them, checked (D50 C): without it Radius Mode Auto takes its
+   * fallbacks. */
+  device_vector<KernelPhotonGPU> local(device_, "photon_auto_radius", MEM_READ_WRITE);
+  device_vector<KernelPhotonGPU> &records = (auto_radius_records_.size() >= chunk) ?
+                                                auto_radius_records_ :
+                                                local;
+  if (&records == &local) {
+    if (!device_has_memory(chunk * sizeof(KernelPhotonGPU))) {
+      LOG_WARNING << "Caustic photons (GPU): no memory to read pass 1's photons for the auto radius";
+      return;
+    }
+    local.alloc(chunk);
+    /* Allocates it on the device. */
+    queue_->zero_to_device(local);
   }
-  device_vector<KernelPhotonGPU> records(device_, "photon_auto_radius", MEM_READ_WRITE);
-  records.alloc(chunk);
-  /* Allocates it on the device. */
-  queue_->zero_to_device(records);
   device_ptr d_order = keys_b_.device_pointer;
   device_ptr d_records = records.device_pointer;
   {

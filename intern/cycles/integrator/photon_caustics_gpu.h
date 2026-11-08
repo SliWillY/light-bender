@@ -186,6 +186,13 @@ class PhotonCausticsGPU {
   {
     denoiser_room_ = bytes;
   }
+  /* The slots of the scene's table of homogeneous volumes (PhotonCausticsSceneData::volume_keys),
+   * which reserve() claims with the rest (M3.5.GF-B): a later scene with more claims them at its
+   * first pass, where the device has the memory. */
+  void set_volume_slots(const size_t num_slots)
+  {
+    volume_slots_ = num_slots;
+  }
 
   /* Between renders (the end of a view layer, PathTrace::device_free()): the photon memory back to
    * what reserve() claimed, so that what comes next (the next view layer's scene, a denoise of the
@@ -383,6 +390,13 @@ class PhotonCausticsGPU {
   bool volume_keys_uploaded_ = false;
   uint64_t volume_keys_generation_ = 0;
   bool logged_no_volume_table_ = false;
+  /* The table's slots to reserve (set_volume_slots()); reserve() also claims the beam's output for
+   * the reserved photons (M3.5.GF-B). */
+  size_t volume_slots_ = 0;
+  /* Radius Mode Auto's read of pass 1's photons (pending_surface_positions()), reserved with the
+   * rest (M3.5.GF-B): allocated after the integrator states it found no memory where other
+   * processes held the card. */
+  device_vector<KernelPhotonGPU> auto_radius_records_;
   device_vector<KernelPhotonMeshEmitter> mesh_emitters_;
   device_vector<int> mesh_prims_;
   device_vector<float> mesh_cdf_;
