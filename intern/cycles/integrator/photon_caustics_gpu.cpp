@@ -810,56 +810,85 @@ void PhotonCausticsGPU::reserve(const int num_paths,
       std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
   const size_t batch_memory = memory_size() - launch_memory_;
   const size_t room = (budget > batch_memory) ? budget - batch_memory : 0;
-  const size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), size_t(65536)),
-                                       PHOTON_GPU_MAX_STORED);
-  const size_t capacity = std::min(std::max(size_t(num_paths) / 16, size_t(65536)), max_capacity);
-  /* With map memory for the maps of one render call of passes of that size. */
-  alloc_pass_arrays(capacity);
-  /* What every pass needs beside its arrays, claimed with them before the integrator states (D50
+  /* What every pass needs beside its arrays is claimed with them before the integrator states (D50
    * C), so that a pass of the reserved size keeps its light whatever the states leave (M3.5.GF-B).
    * On Windows the driver counts memory other processes hold as free until an allocation reaches
    * it: the states, half the free memory above a tenth, then took 4.25 GB whether other processes
    * held 2 or 5 GiB of a 12 GB card, and left less than the tenth photon memory keeps free. What
    * was allocated after them found nothing: every pass's beam was dropped with its light, at 1M
    * paths too, and the volume table and the auto radius's read were missing (M3.5.GV B4, GF-B item
-   * 1a). */
-  size_t beam_output = 0;
+   * 1a). With Volume Caustics the reserved pass's volume photons and beam fit the room with its
+   * arrays (every record a volume photon). CYCLES_PHOTON_GPU_RESERVE_OLD=1 (a debug setting)
+   * reserves as before, so that tests can still make a beam outgrow its memory (the suite's
+   * viewport session gfvol). */
+  static const bool reserve_old = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_RESERVE_OLD");
+    return value && atoi(value) != 0;
+  }();
+  const bool reserve_volume = volume && !reserve_old;
+  size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), size_t(65536)),
+                                 PHOTON_GPU_MAX_STORED);
+  if (reserve_volume) {
+    size_t lo = 65536;
+    size_t hi = max(max_capacity, lo);
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo + 1) / 2;
+      if (mid * pass_bytes_per_photon() + volume_reserve_bytes(mid) <= room) {
+        lo = mid;
+      }
+      else {
+        hi = mid - 1;
+      }
+    }
+    max_capacity = lo;
+  }
+  const size_t capacity = std::min(std::max(size_t(num_paths) / 16, size_t(65536)), max_capacity);
+  /* With map memory for the maps of one render call of passes of that size. */
+  alloc_pass_arrays(capacity);
   if (volume) {
     /* Volume Caustics: volume map memory and a beam acceleration structure's build for passes of
-     * as many volume photons, claimed with the rest. */
+     * as many volume photons, claimed with the rest: as many maps as the map budget holds where the
+     * device has the memory, and at least one, which the room above holds. */
     alloc_volume_map_memory_for(capacity, beam_chunk_clusters());
     int chunk = 0;
-    alloc_volume_accel_scratch(capacity, chunk);
-    /* And the beam's output for them, every record a volume photon. Before the first build the
-     * compacted size isn't known (that build claims it, build_volume_accel()): the whole output,
-     * which holds it. */
-    size_t temp = 0;
-    if (chunk > 0 && volume_accel_sizes(capacity, chunk, beam_output, temp) &&
-        beam_output > map_volume_accel_.data_size)
-    {
-      map_volume_accel_.alloc_to_device(beam_output, false);
+    if (!reserve_volume) {
+      alloc_volume_accel_scratch(capacity, chunk);
+    }
+    else {
+      if (map_volume_photons_.data_size < capacity) {
+        map_volume_photons_.alloc_to_device(capacity, false);
+      }
+      claim_volume_reserve(capacity);
     }
   }
-  /* The table of the scene's homogeneous volumes (trace_pass()), a few KB. */
-  if (volume_slots_ > 0 && volume_keys_.size() < volume_slots_) {
-    volume_keys_.alloc(volume_slots_);
-    queue_->zero_to_device(volume_keys_);
-    volume_keys_uploaded_ = false;
+  if (!reserve_old) {
+    /* The table of the scene's homogeneous volumes (trace_pass()), a few KB. */
+    if (volume_slots_ > 0 && volume_keys_.size() < volume_slots_) {
+      volume_keys_.alloc(volume_slots_);
+      queue_->zero_to_device(volume_keys_);
+      volume_keys_uploaded_ = false;
+    }
+    if (volume_slots_ > 0 && volume_coeffs_.data_size < volume_slots_) {
+      volume_coeffs_.free();
+      volume_coeffs_.alloc_to_device(volume_slots_, false);
+    }
+    /* Radius Mode Auto's read of pass 1's photons, 2 MB. */
+    if (auto_radius_records_.size() < PHOTON_GPU_AUTO_RADIUS_CHUNK) {
+      auto_radius_records_.alloc(PHOTON_GPU_AUTO_RADIUS_CHUNK);
+      queue_->zero_to_device(auto_radius_records_);
+    }
   }
-  if (volume_slots_ > 0 && volume_coeffs_.data_size < volume_slots_) {
-    volume_coeffs_.free();
-    volume_coeffs_.alloc_to_device(volume_slots_, false);
-  }
-  /* Radius Mode Auto's read of pass 1's photons, 2 MB. */
-  if (auto_radius_records_.size() < PHOTON_GPU_AUTO_RADIUS_CHUNK) {
-    auto_radius_records_.alloc(PHOTON_GPU_AUTO_RADIUS_CHUNK);
-    queue_->zero_to_device(auto_radius_records_);
-  }
-  LOG_INFO << "Caustic photons (GPU): reserved beside them: "
-           << (volume ? "the beam's output for " + std::to_string(capacity) + " volume photons (" +
+  LOG_INFO << "Caustic photons (GPU): reserved beside the arrays"
+           << (reserve_old ? " (CYCLES_PHOTON_GPU_RESERVE_OLD: as before M3.5.GF-B)" : "") << ": "
+           << (volume ? string_printf("volume photons for %zu, ", map_volume_photons_.data_size) +
+                            "the beam's build scratch (" +
+                            string_human_readable_size(volume_accel_temp_.memory_size() +
+                                                       volume_aabbs_.memory_size() +
+                                                       volume_accel_chunk_.memory_size()) +
+                            ") and output (" +
                             string_human_readable_size(map_volume_accel_.memory_size()) + "), " :
                         string())
-           << "the table of " << volume_slots_ << " homogeneous volume slots, the auto radius's read ("
+           << "the table of " << volume_keys_.size() << " homogeneous volume slots, the auto radius's read ("
            << string_human_readable_size(auto_radius_records_.memory_size()) << ")";
   map_budget_ = budget / map_share;
   reserved_capacity_ = capacity_;
@@ -2523,6 +2552,64 @@ size_t PhotonCausticsGPU::volume_accel_bytes(const size_t num_volume, const int 
   const size_t estimate = size_t(double(gas) * std::min(beam_compact_ratio_ * 1.1, 1.0)) +
                           chunks * PHOTON_GPU_ACCEL_ALIGNMENT + ias;
   return std::min(estimate, output);
+}
+
+size_t PhotonCausticsGPU::volume_reserve_bytes(const size_t num_volume)
+{
+  /* As claim_volume_reserve() claims it: one map of volume photons, the build's scratch for the
+   * default chunks and the whole output. */
+  const size_t clusters = divide_up(max(num_volume, size_t(1)), size_t(beam_cluster_size()));
+  const int chunk = int(min(size_t(beam_chunk_clusters()), clusters));
+  size_t output = 0;
+  size_t temp = 0;
+  if (!volume_accel_sizes(num_volume, chunk, output, temp)) {
+    return SIZE_MAX / 4;
+  }
+  size_t chunk_output = 0;
+  if (photon_beam_compact()) {
+    size_t chunk_temp = 0;
+    if (!device_->photon_accel_sizes(false, chunk, chunk_output, chunk_temp, true)) {
+      return SIZE_MAX / 4;
+    }
+    chunk_output = photon_accel_align(chunk_output);
+  }
+  return num_volume * sizeof(KernelPhotonGPU) + output + temp +
+         size_t(chunk) * 6 * sizeof(float) + chunk_output;
+}
+
+void PhotonCausticsGPU::claim_volume_reserve(const size_t num_volume)
+{
+  /* The beam of a pass of num_volume volume photons, claimed without a check of the device's
+   * memory: reserve() sized the reservation to hold it (volume_reserve_bytes()). The output is the
+   * whole one, since the compacted size isn't known before the first build (which then claims
+   * nothing more, build_volume_accel()). */
+  const size_t clusters = divide_up(max(num_volume, size_t(1)), size_t(beam_cluster_size()));
+  const int chunk = int(min(size_t(beam_chunk_clusters()), clusters));
+  size_t output = 0;
+  size_t temp = 0;
+  if (!volume_accel_sizes(num_volume, chunk, output, temp)) {
+    return;
+  }
+  size_t chunk_output = 0;
+  if (photon_beam_compact()) {
+    size_t chunk_temp = 0;
+    if (device_->photon_accel_sizes(false, chunk, chunk_output, chunk_temp, true)) {
+      chunk_output = photon_accel_align(chunk_output);
+    }
+  }
+  const size_t aabbs = size_t(chunk) * 6;
+  if (temp > volume_accel_temp_.data_size) {
+    volume_accel_temp_.alloc_to_device(temp, false);
+  }
+  if (aabbs > volume_aabbs_.data_size) {
+    volume_aabbs_.alloc_to_device(aabbs, false);
+  }
+  if (chunk_output > volume_accel_chunk_.data_size) {
+    volume_accel_chunk_.alloc_to_device(chunk_output, false);
+  }
+  if (output > map_volume_accel_.data_size) {
+    map_volume_accel_.alloc_to_device(output, false);
+  }
 }
 
 bool PhotonCausticsGPU::alloc_volume_accel_scratch(const size_t num_volume,

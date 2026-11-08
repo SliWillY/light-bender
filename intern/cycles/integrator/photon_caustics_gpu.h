@@ -283,6 +283,10 @@ class PhotonCausticsGPU {
    * large as the device has the memory for, at least PHOTON_GPU_BEAM_MIN_CHUNK clusters: the
    * chunk size in r_chunk_clusters. False if not even the smallest chunks get the memory. */
   bool alloc_volume_accel_scratch(size_t num_volume, int &r_chunk_clusters);
+  /* The memory a pass of num_volume volume photons needs for them and their beam, and its claim in
+   * reserve(), before the integrator states (M3.5.GF-B). */
+  size_t volume_reserve_bytes(size_t num_volume);
+  void claim_volume_reserve(size_t num_volume);
   /* Build it over the num_volume volume photons at `records` (build_volume()), their boxes grown
    * by map.radius, into `out` from `out_used` on (advanced past it), its traversable into `map`, in
    * chunks of `chunk` clusters, whose scratch and output memory the caller checked
