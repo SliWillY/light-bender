@@ -31,6 +31,9 @@ static const char *ATTR_PASSES_COUNT = "cycles.passes.count";
 static const char *ATTR_PASS_SOCKET_PREFIX_FORMAT = "cycles.passes.%d.";
 static const char *ATTR_BUFFER_SOCKET_PREFIX = "cycles.buffer.";
 static const char *ATTR_DENOISE_SOCKET_PREFIX = "cycles.denoise.";
+/* Light Bender (D63), M3.5.QSPF-B: TileManager::set_photon_caustics_active(), written only while
+ * the photon pass renders, so a file written with photons off is stock's. */
+static const char *ATTR_PHOTON_CAUSTICS_ACTIVE = "cycles.photon_caustics.active";
 
 /* Global counter of ToleManager object instances. */
 static std::atomic<uint64_t> g_instance_index = 0;
@@ -459,6 +462,15 @@ bool TileManager::open_tile_output()
     return false;
   }
 
+  /* Light Bender (D63), M3.5.QSPF-B: the photon state of the layer whose tiles go into this file,
+   * for its full-frame denoise (read_full_buffer_from_disk()). */
+  if (write_state_.photon_caustics_active) {
+    write_state_.image_spec.attribute(ATTR_PHOTON_CAUSTICS_ACTIVE, 1);
+  }
+  else {
+    write_state_.image_spec.erase_attribute(ATTR_PHOTON_CAUSTICS_ACTIVE);
+  }
+
   if (!write_state_.tile_out->open(write_state_.filename, write_state_.image_spec)) {
     LOG_ERROR << "Error opening tile file: " << write_state_.tile_out->geterror();
     write_state_.tile_out = nullptr;
@@ -627,7 +639,8 @@ void TileManager::finish_write_tiles()
 
 bool TileManager::read_full_buffer_from_disk(const string_view filename,
                                              RenderBuffers *buffers,
-                                             DenoiseParams *denoise_params)
+                                             DenoiseParams *denoise_params,
+                                             bool *photon_caustics_active)
 {
   unique_ptr<ImageInput> in(ImageInput::open(filename));
   if (!in) {
@@ -645,6 +658,11 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
 
   if (!node_from_image_spec_atttributes(denoise_params, image_spec, ATTR_DENOISE_SOCKET_PREFIX)) {
     return false;
+  }
+
+  /* Light Bender (D63), M3.5.QSPF-B: what set_photon_caustics_active() recorded. */
+  if (photon_caustics_active) {
+    *photon_caustics_active = image_spec.get_int_attribute(ATTR_PHOTON_CAUSTICS_ACTIVE, 0) != 0;
   }
 
   const int num_channels = in->spec().nchannels;

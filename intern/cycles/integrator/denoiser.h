@@ -123,9 +123,12 @@ class Denoiser {
     return 0;
   }
 
-  /* Light Bender (D63), M3.5.QSP: whether the caustic photon pass renders the buffers the next
-   * denoise_buffer() calls get (PathTrace::photon_caustics_active(), set before each). The OptiX
-   * denoiser then adds back the color its input clamp cut off (DenoiserGPU). */
+  /* Light Bender (D63), M3.5.QSP, M3.5.QSPF-B: whether the caustic photon pass rendered the
+   * buffers the next denoise_buffer() calls get, set before each: PathTrace::denoise() from
+   * PathTrace::photon_caustics_active(); a tiled render's full frame, denoised from disk after
+   * every view layer has rendered, from the state its file recorded when its own layer rendered
+   * (PathTrace::process_full_buffer_from_disk()). The OptiX denoiser then adds back the color its
+   * input clamp cut off (DenoiserGPU). */
   void set_photon_caustics_active(const bool active)
   {
     photon_caustics_active_ = active;

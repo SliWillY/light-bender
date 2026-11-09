@@ -90,6 +90,15 @@ class TileManager {
    * Returns true on success. */
   bool write_tile(const RenderBuffers &tile_buffers);
 
+  /* Light Bender (D63), M3.5.QSPF-B: whether the caustic photon pass renders the tiles written
+   * from now on (PathTrace::photon_caustics_active()). The file opened for them records it, and
+   * read_full_buffer_from_disk() gives it back: Blender denoises a tiled render's full frames
+   * after all view layers have rendered, so each needs its own layer's state. */
+  void set_photon_caustics_active(const bool active)
+  {
+    write_state_.photon_caustics_active = active;
+  }
+
   /* Inform the tile manager that no more tiles will be written to disk.
    * The file will be considered final, all handles to it will be closed. */
   void finish_write_tiles();
@@ -103,9 +112,13 @@ class TileManager {
   /* Read full frame render buffer from tiles file on disk.
    *
    * Returns true on success. */
+  /* Light Bender (D63), M3.5.QSPF-B: photon_caustics_active, when given, gets the file's record of
+   * set_photon_caustics_active() (false when it has none, as every file written with photons
+   * off). */
   bool read_full_buffer_from_disk(string_view filename,
                                   RenderBuffers *buffers,
-                                  DenoiseParams *denoise_params);
+                                  DenoiseParams *denoise_params,
+                                  bool *photon_caustics_active = nullptr);
 
   /* Compute valid tile size compatible with image saving. */
   int compute_render_tile_size(const int suggested_tile_size) const;
@@ -175,6 +188,9 @@ class TileManager {
     unique_ptr<ImageOutput> tile_out;
 
     int num_tiles_written = 0;
+
+    /* Light Bender (D63), M3.5.QSPF-B: set_photon_caustics_active(). */
+    bool photon_caustics_active = false;
   } write_state_;
 };
 

@@ -2290,6 +2290,10 @@ void PathTrace::tile_buffer_write_to_disk()
     buffers = &big_tile_cpu_buffers;
   }
 
+  /* Light Bender (D63), M3.5.QSPF-B: the layer's photon state goes into the file with its tiles,
+   * for the full-frame denoise (process_full_buffer_from_disk()). */
+  tile_manager_.set_photon_caustics_active(photon_caustics_active());
+
   if (!tile_manager_.write_tile(*buffers)) {
     device_->set_error("Error writing tile to file");
   }
@@ -2387,7 +2391,11 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
   RenderBuffers full_frame_buffers(cpu_device_.get());
 
   DenoiseParams denoise_params;
-  if (!tile_manager_.read_full_buffer_from_disk(filename, &full_frame_buffers, &denoise_params)) {
+  /* Light Bender (D63), M3.5.QSPF-B: whether the photon pass rendered this file's layer. */
+  bool file_photon_caustics_active = false;
+  if (!tile_manager_.read_full_buffer_from_disk(
+          filename, &full_frame_buffers, &denoise_params, &file_photon_caustics_active))
+  {
     const string error_message = "Error reading tiles from file";
     if (progress_) {
       progress_->set_error(error_message);
@@ -2417,8 +2425,11 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
      *    ensure proper denoiser is used. */
     set_denoiser_params(denoise_params);
 
-    /* Light Bender (D63), M3.5.QSP: as in denoise(). */
-    denoiser_->set_photon_caustics_active(photon_caustics_active());
+    /* Light Bender (D63), M3.5.QSP, M3.5.QSPF-B: as in denoise(), with the state the file recorded
+     * when its layer rendered: Blender denoises every layer's file after all view layers have
+     * rendered (BlenderSession::render_frame_finish()), when photon_caustics_active() is the last
+     * layer's. */
+    denoiser_->set_photon_caustics_active(file_photon_caustics_active);
 
     /* Number of samples doesn't matter too much, since the samples count pass will be used. */
     denoiser_->denoise_buffer(
