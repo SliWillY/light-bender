@@ -1933,6 +1933,10 @@ void PathTrace::denoise(const RenderWork &render_work)
     buffer_to_denoise = path_trace_works_.front()->get_render_buffers();
   }
 
+  /* Light Bender (D63), M3.5.QSP: the OptiX denoiser keeps the colour above its input clamp
+   * while the caustic photon pass renders. */
+  denoiser_->set_photon_caustics_active(photon_caustics_active());
+
   if (denoiser_->denoise_buffer(render_state_.effective_big_tile_params,
                                 render_state_.effective_denoised_big_tile_params,
                                 buffer_to_denoise,
@@ -2412,6 +2416,9 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
      *  - The next rendering will go via Session's `run_update_for_next_iteration` which will
      *    ensure proper denoiser is used. */
     set_denoiser_params(denoise_params);
+
+    /* Light Bender (D63), M3.5.QSP: as in denoise(). */
+    denoiser_->set_photon_caustics_active(photon_caustics_active());
 
     /* Number of samples doesn't matter too much, since the samples count pass will be used. */
     denoiser_->denoise_buffer(

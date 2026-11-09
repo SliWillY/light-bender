@@ -47,6 +47,11 @@ size_t DenoiserGPU::photon_device_memory(const BufferParams &params, const bool 
   if (params.get_pass_offset(PASS_MOTION) != PASS_UNUSED) {
     floats += 2;
   }
+  /* Light Bender (D63), M3.5.QSP: the OptiX input clamp's excess (DenoiseContext::clamp_excess);
+   * only the photon pass calls this, so the photon pass renders. */
+  if (params_.type == DENOISER_OPTIX && params_.upscale_factor == 1.0f) {
+    floats += 3;
+  }
   return num_pixels * floats * sizeof(float);
 }
 
@@ -207,7 +212,8 @@ DenoiserGPU::DenoiseContext::DenoiseContext(Device *device,
       guiding_buffer(device, "denoiser guiding passes buffer", true),
       use_guiding_passes(params.passes != DENOISER_PASS_NONE),
       num_samples(num_samples),
-      pixel_jitter(pixel_jitter)
+      pixel_jitter(pixel_jitter),
+      clamp_excess(device, "denoiser clamp excess", true)
 {
   pass_motion = buffer_params.get_pass_offset(PASS_MOTION);
   pass_sample_count = buffer_params.get_pass_offset(PASS_SAMPLE_COUNT);
@@ -270,6 +276,13 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
 
   const int work_size = buffer_params.width * buffer_params.height;
 
+  /* Light Bender (D63), M3.5.QSP: the colour above the input clamp, added back (null: stock). The
+   * preprocess stored it in the row order the denoiser got, flipped for OptiX unless temporal. */
+  const device_ptr d_clamp_excess = denoise_keeps_clamped_colour(context, pass) ?
+                                        context.clamp_excess.device_pointer :
+                                        device_ptr(0);
+  const int clamp_excess_flip_y = context.denoise_params.temporally_stable ? 0 : 1;
+
   const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
                                    &buffer_params.full_x,
                                    &buffer_params.full_y,
@@ -283,9 +296,20 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
                                    &pass.denoised_offset,
                                    &context.pass_sample_count,
                                    &pass.num_components,
-                                   &params_.upscale_factor);
+                                   &params_.upscale_factor,
+                                   &d_clamp_excess,
+                                   &clamp_excess_flip_y);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
+}
+
+bool DenoiserGPU::denoise_keeps_clamped_colour(const DenoiseContext &context,
+                                               const DenoisePass &pass) const
+{
+  return photon_caustics_active_ && context.denoise_params.type == DENOISER_OPTIX &&
+         context.denoise_params.upscale_factor == 1.0f && pass.type == PASS_COMBINED &&
+         context.buffer_params.width == context.denoised_buffer_params.width &&
+         context.buffer_params.height == context.denoised_buffer_params.height;
 }
 
 bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
@@ -305,6 +329,12 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
 
   const int work_size = buffer_params.width * buffer_params.height;
 
+  /* Light Bender (D63), M3.5.QSP: where to keep the colour above the clamp (null: stock).
+   * denoise_pass() allocated it. */
+  const device_ptr d_clamp_excess = denoise_keeps_clamped_colour(context, pass) ?
+                                        context.clamp_excess.device_pointer :
+                                        device_ptr(0);
+
   const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
                                    &buffer_params.full_x,
                                    &buffer_params.full_y,
@@ -313,7 +343,8 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
                                    &buffer_params.offset,
                                    &buffer_params.stride,
                                    &buffer_params.pass_stride,
-                                   &pass.denoised_offset);
+                                   &pass.denoised_offset,
+                                   &d_clamp_excess);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args);
 }
@@ -465,6 +496,12 @@ bool DenoiserGPU::denoise_pass(DenoiseContext &context, PassType pass_type)
       LOG_ERROR << "Error replacing real albedo with the fake one.";
       return false;
     }
+  }
+
+  /* Light Bender (D63), M3.5.QSP: room for the colour above the OptiX input clamp. */
+  if (denoise_keeps_clamped_colour(context, pass) && !context.clamp_excess.device_pointer) {
+    context.clamp_excess.alloc_to_device(size_t(buffer_params.width) *
+                                         size_t(buffer_params.height) * 3);
   }
 
   /* Read and preprocess noisy color input pass. */

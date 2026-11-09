@@ -123,6 +123,14 @@ class Denoiser {
     return 0;
   }
 
+  /* Light Bender (D63), M3.5.QSP: whether the caustic photon pass renders the buffers the next
+   * denoise_buffer() calls get (PathTrace::photon_caustics_active(), set before each). The OptiX
+   * denoiser then adds back the colour its input clamp cut off (DenoiserGPU). */
+  void set_photon_caustics_active(const bool active)
+  {
+    photon_caustics_active_ = active;
+  }
+
   std::function<bool(void)> is_cancelled_cb;
 
   bool is_cancelled() const
@@ -144,6 +152,8 @@ class Denoiser {
   Device *denoiser_device_;
   bool denoise_kernels_are_loaded_;
   DenoiseParams params_;
+  /* Light Bender (D63), M3.5.QSP: set_photon_caustics_active(). */
+  bool photon_caustics_active_ = false;
 };
 
 CCL_NAMESPACE_END

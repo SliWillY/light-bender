@@ -71,6 +71,11 @@ class DenoiserGPU : public Denoiser {
 
   bool denoise_pass(DenoiseContext &context, PassType pass_type);
 
+  /* Light Bender (D63), M3.5.QSP: whether this pass's colour above the OptiX input clamp (10000
+   * per channel, filter_color_preprocess) is kept and added back to the denoised pixel: Combined,
+   * the OptiX denoiser without upscaling, while the caustic photon pass renders. Stock otherwise. */
+  bool denoise_keeps_clamped_colour(const DenoiseContext &context, const DenoisePass &pass) const;
+
   /* Returns true if task is fully handled. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;
 
@@ -157,6 +162,10 @@ class DenoiserGPU : public Denoiser {
 
     /* Sub-pixel jitter offset of the current frame. This can be used for upscaling. */
     float2 pixel_jitter;
+
+    /* Light Bender (D63), M3.5.QSP: per pixel the RGB colour above the OptiX input clamp
+     * (denoise_keeps_clamped_colour()), allocated on first use. */
+    device_only_memory<float> clamp_excess;
   };
 };
 

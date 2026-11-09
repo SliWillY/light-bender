@@ -1025,7 +1025,8 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int offset,
                              const int stride,
                              const int pass_stride,
-                             const int pass_denoised)
+                             const int pass_denoised,
+                             ccl_global float *clamp_excess)
 {
   const int work_index = ccl_gpu_global_id_x();
   const int y = work_index / width;
@@ -1039,6 +1040,15 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   ccl_global float *buffer = render_buffer + render_pixel_index * pass_stride;
 
   ccl_global float *color_out = buffer + pass_denoised;
+  /* Light Bender (D63), M3.5.QSP: with the caustic photon pass, keep each channel's colour above
+   * the clamp (finite only) per pixel, for filter_color_postprocess() to add back to the denoised
+   * pixel: the OptiX denoiser's input stays clamped, but no light is lost. Null otherwise. */
+  if (clamp_excess) {
+    ccl_global float *excess = clamp_excess + (uint64_t(x) + uint64_t(y) * uint64_t(width)) * 3;
+    for (int c = 0; c < 3; c++) {
+      excess[c] = isfinite_safe(color_out[c]) ? fmaxf(color_out[c] - 10000.0f, 0.0f) : 0.0f;
+    }
+  }
   color_out[0] = clamp(color_out[0], 0.0f, 10000.0f);
   color_out[1] = clamp(color_out[1], 0.0f, 10000.0f);
   color_out[2] = clamp(color_out[2], 0.0f, 10000.0f);
@@ -1332,7 +1342,9 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int pass_denoised,
                              const int pass_sample_count,
                              const int num_components,
-                             const float upscale_factor)
+                             const float upscale_factor,
+                             const ccl_global float *clamp_excess,
+                             const int clamp_excess_flip_y)
 {
   const int work_index = ccl_gpu_global_id_x();
   const int y = work_index / width;
@@ -1363,6 +1375,18 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   if (pass_sample_count == PASS_UNUSED || upscale_factor == 1.0f) {
     for (int c = 0; c < 4 && c < num_components; c++) {
       denoised_pixel[c] *= pixel_scale;
+    }
+  }
+
+  /* Light Bender (D63), M3.5.QSP: the colour filter_color_preprocess() cut off above its clamp,
+   * added back (the denoiser's input row order flipped back when it was flipped). Only without
+   * upscaling, where pixel_scale is set. Null otherwise. */
+  if (clamp_excess) {
+    const int src_y = clamp_excess_flip_y ? height - 1 - y : y;
+    const ccl_global float *excess = clamp_excess +
+                                     (uint64_t(x) + uint64_t(src_y) * uint64_t(width)) * 3;
+    for (int c = 0; c < 3; c++) {
+      denoised_pixel[c] += excess[c] * pixel_scale;
     }
   }
 }
