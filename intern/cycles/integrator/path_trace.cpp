@@ -1933,7 +1933,7 @@ void PathTrace::denoise(const RenderWork &render_work)
     buffer_to_denoise = path_trace_works_.front()->get_render_buffers();
   }
 
-  /* Light Bender (D63), M3.5.QSP: the OptiX denoiser keeps the colour above its input clamp
+  /* Light Bender (D63), M3.5.QSP: the OptiX denoiser keeps the color above its input clamp
    * while the caustic photon pass renders. */
   denoiser_->set_photon_caustics_active(photon_caustics_active());
 

@@ -1040,18 +1040,23 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   ccl_global float *buffer = render_buffer + render_pixel_index * pass_stride;
 
   ccl_global float *color_out = buffer + pass_denoised;
-  /* Light Bender (D63), M3.5.QSP: with the caustic photon pass, keep each channel's colour above
+  /* Light Bender (D63), M3.5.QSPF: the clamp's upper bound, written once for the clamp below and
+   * the excess kept above it (the same value as stock's literal). */
+  const float color_clamp_max = 10000.0f;
+  /* Light Bender (D63), M3.5.QSP: with the caustic photon pass, keep each channel's color above
    * the clamp (finite only) per pixel, for filter_color_postprocess() to add back to the denoised
-   * pixel: the OptiX denoiser's input stays clamped, but no light is lost. Null otherwise. */
+   * pixel: the OptiX denoiser's input stays clamped, the light above the clamp is kept. Negative
+   * channels are still cut to 0, as in stock. Null otherwise. */
   if (clamp_excess) {
     ccl_global float *excess = clamp_excess + (uint64_t(x) + uint64_t(y) * uint64_t(width)) * 3;
     for (int c = 0; c < 3; c++) {
-      excess[c] = isfinite_safe(color_out[c]) ? fmaxf(color_out[c] - 10000.0f, 0.0f) : 0.0f;
+      excess[c] = isfinite_safe(color_out[c]) ? fmaxf(color_out[c] - color_clamp_max, 0.0f) :
+                                                 0.0f;
     }
   }
-  color_out[0] = clamp(color_out[0], 0.0f, 10000.0f);
-  color_out[1] = clamp(color_out[1], 0.0f, 10000.0f);
-  color_out[2] = clamp(color_out[2], 0.0f, 10000.0f);
+  color_out[0] = clamp(color_out[0], 0.0f, color_clamp_max);
+  color_out[1] = clamp(color_out[1], 0.0f, color_clamp_max);
+  color_out[2] = clamp(color_out[2], 0.0f, color_clamp_max);
 }
 ccl_gpu_kernel_postfix
 
@@ -1378,10 +1383,11 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     }
   }
 
-  /* Light Bender (D63), M3.5.QSP: the colour filter_color_preprocess() cut off above its clamp,
+  /* Light Bender (D63), M3.5.QSP: the color filter_color_preprocess() cut off above its clamp,
    * added back (the denoiser's input row order flipped back when it was flipped). Only without
-   * upscaling, where pixel_scale is set. Null otherwise. */
-  if (clamp_excess) {
+   * upscaling, where pixel_scale is set (M3.5.QSPF: tested here too, not left to the host). Null
+   * otherwise. */
+  if (clamp_excess && upscale_factor == 1.0f) {
     const int src_y = clamp_excess_flip_y ? height - 1 - y : y;
     const ccl_global float *excess = clamp_excess +
                                      (uint64_t(x) + uint64_t(src_y) * uint64_t(width)) * 3;

@@ -71,10 +71,16 @@ class DenoiserGPU : public Denoiser {
 
   bool denoise_pass(DenoiseContext &context, PassType pass_type);
 
-  /* Light Bender (D63), M3.5.QSP: whether this pass's colour above the OptiX input clamp (10000
-   * per channel, filter_color_preprocess) is kept and added back to the denoised pixel: Combined,
-   * the OptiX denoiser without upscaling, while the caustic photon pass renders. Stock otherwise. */
-  bool denoise_keeps_clamped_colour(const DenoiseContext &context, const DenoisePass &pass) const;
+  /* Light Bender (D63), M3.5.QSP: whether this pass's color above the OptiX input clamp (10000
+   * per channel, filter_color_preprocess) is kept and added back to the denoised pixel: Combined
+   * or the shadow catcher's matte, the OptiX denoiser without upscaling, equal noisy and denoised
+   * sizes, while the caustic photon pass renders (the full list at the definition). Stock
+   * otherwise. */
+  bool denoise_keeps_clamped_color(const DenoiseContext &context, const DenoisePass &pass) const;
+
+  /* Light Bender (D63), M3.5.QSPF: whether the color and guiding passes are denoised with their
+   * rows flipped (the OptiX denoiser without temporal stability), for the flips and the add-back. */
+  static bool denoise_flips_rows(const DenoiseContext &context);
 
   /* Returns true if task is fully handled. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;
@@ -163,8 +169,8 @@ class DenoiserGPU : public Denoiser {
     /* Sub-pixel jitter offset of the current frame. This can be used for upscaling. */
     float2 pixel_jitter;
 
-    /* Light Bender (D63), M3.5.QSP: per pixel the RGB colour above the OptiX input clamp
-     * (denoise_keeps_clamped_colour()), allocated on first use. */
+    /* Light Bender (D63), M3.5.QSP: per pixel the RGB color above the OptiX input clamp
+     * (denoise_keeps_clamped_color()), allocated on first use. */
     device_only_memory<float> clamp_excess;
   };
 };
