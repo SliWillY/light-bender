@@ -301,16 +301,20 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
                                    &context.pass_sample_count,
                                    &pass.num_components,
                                    &params_.upscale_factor,
+                                   /* Light Bender (D63), M3.5.QSP: the add-back's arguments. */
                                    &d_clamp_excess,
                                    &clamp_excess_flip_y);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
 }
 
-/* Light Bender (D63), M3.5.QSP, M3.5.QSPF: true only when all of these hold:
- * - the caustic photon pass renders the buffer (photon_caustics_active_, set from
- *   PathTrace::photon_caustics_active() before each denoise_buffer(): photons on, one device,
- *   the photon kernels present, the pass not skipped for want of a sharp lobe);
+/* Light Bender (D63), M3.5.QSP, M3.5.QSPF, M3.5.QSPF-B: true only when all of these hold:
+ * - the caustic photon pass rendered the buffer (photon_caustics_active_, set before each
+ *   denoise_buffer(): photons on, one device, the photon kernels present, the pass not skipped
+ *   for want of a sharp lobe). PathTrace::denoise() reads PathTrace::photon_caustics_active();
+ *   a tiled render's full frame, denoised from disk after every view layer has rendered, reads
+ *   the state its file recorded when its own layer rendered (TileManager::
+ *   set_photon_caustics_active());
  * - the OptiX denoiser (the only one whose preprocess clamps its input);
  * - no upscaling (the postprocess's pixel_scale is per pixel only then);
  * - the pass is Combined, or the shadow catcher's matte, which a scene with a shadow catcher
@@ -319,7 +323,8 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
  * - the noisy and denoised buffers have the same width and height (the excess is indexed by
  *   the pixel in both).
  * Otherwise stock's clamp stays: Denoise Animation (its own Denoiser, where the flag is never
- * set), OptiX upscaling, a scene whose photon pass is skipped, other denoisers.
+ * set), OptiX upscaling, a view layer whose photon pass is skipped (tiled or not), other
+ * denoisers.
  * Combined and the matte share DenoiseContext::clamp_excess: denoise_pass() runs them one after
  * another on one queue and synchronizes at its end, and each pass's preprocess writes every
  * pixel's excess before its own postprocess reads it. */
@@ -373,6 +378,7 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
                                    &buffer_params.stride,
                                    &buffer_params.pass_stride,
                                    &pass.denoised_offset,
+                                   /* Light Bender (D63), M3.5.QSP: where to keep the excess. */
                                    &d_clamp_excess);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args);

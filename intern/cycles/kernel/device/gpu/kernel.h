@@ -1026,6 +1026,7 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int stride,
                              const int pass_stride,
                              const int pass_denoised,
+                             /* Light Bender (D63), M3.5.QSP: the color above the clamp. */
                              ccl_global float *clamp_excess)
 {
   const int work_index = ccl_gpu_global_id_x();
@@ -1348,6 +1349,8 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int pass_sample_count,
                              const int num_components,
                              const float upscale_factor,
+                             /* Light Bender (D63), M3.5.QSP: the color above the clamp and the
+                              * row order it was kept in. */
                              const ccl_global float *clamp_excess,
                              const int clamp_excess_flip_y)
 {
