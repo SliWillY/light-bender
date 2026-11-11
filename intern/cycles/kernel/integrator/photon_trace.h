@@ -556,28 +556,18 @@ CCL_NAMESPACE_BEGIN
  * the wrong side and crosses the surface once more. A camera path only loses sharpness by that
  * (glass weighs 1 per crossing), but a photon's power takes 1/eta^2 per refraction, so an
  * unpaired crossing gives x0.44 or x2.25. The test fails about never near the origin and often
- * far from it: stored power x1.08 at 10 km, x1.32 at 30 km (M3.6.T2).
+ * far from it, where a float step is a good part of a triangle: stored power x1.08 at 10 km,
+ * x1.32 at 30 km (M3.6.T2).
  *
- * A photon's ray is moved to the side it leaves by instead, and by 16 steps: stock's 256 are
- * 0.5 m at 30 km. Where stock's test passes, P is unchanged, as in stock. */
-#define PHOTON_RAY_OFFSET_STEPS 16.0f
-
-ccl_device_inline float3 photon_ray_offset_steps(const float3 P, const float3 Ng)
-{
-  /* ray_offset() with PHOTON_RAY_OFFSET_STEPS in place of its 256. */
-  const float int_scale = PHOTON_RAY_OFFSET_STEPS;
-  const int3 of_i = make_int3(
-      (int)(int_scale * Ng.x), (int)(int_scale * Ng.y), (int)(int_scale * Ng.z));
-  const float3 p_i = make_float3(
-      __int_as_float(__float_as_int(P.x) + ((P.x < 0) ? -of_i.x : of_i.x)),
-      __int_as_float(__float_as_int(P.y) + ((P.y < 0) ? -of_i.y : of_i.y)),
-      __int_as_float(__float_as_int(P.z) + ((P.z < 0) ? -of_i.z : of_i.z)));
-  const float origin = 1.0f / 32.0f;
-  const float float_scale = int_scale / (256.0f * 65536.0f);
-  return make_float3(fabsf(P.x) < origin ? P.x + float_scale * Ng.x : p_i.x,
-                     fabsf(P.y) < origin ? P.y + float_scale * Ng.y : p_i.y,
-                     fabsf(P.z) < origin ? P.z + float_scale * Ng.z : p_i.z);
-}
+ * A photon's ray keeps its line instead and starts further along it, where it is
+ * PHOTON_RAY_START_STEPS float steps off the surface it left: beyond the crossing of the
+ * neighbouring triangle that the rounding of P put in its way. Steps along the normal (stock's
+ * 256, or 16 to the leaving side) move the ray sideways: a float step is 2 mm at 30 km and far
+ * coarser in x and y than in z there, so 16 of them shift a ray by up to 3 cm and a glass
+ * sphere's focus by 7 mm. Where stock's test passes, P is unchanged, as in stock. */
+#define PHOTON_RAY_START_STEPS 2.0f
+/* A grazing ray starts at most this many times further along. */
+#define PHOTON_RAY_START_MAX_SLOPE 32.0f
 
 ccl_device_inline float3 photon_surface_ray_offset(KernelGlobals kg,
                                                    const ccl_private ShaderData *sd,
@@ -588,7 +578,11 @@ ccl_device_inline float3 photon_surface_ray_offset(KernelGlobals kg,
   if (stock.x == P.x && stock.y == P.y && stock.z == P.z) {
     return stock;
   }
-  return photon_ray_offset_steps(P, (dot(D, sd->Ng) >= 0.0f) ? sd->Ng : -sd->Ng);
+  /* The float step of P's largest coordinate, 2^(exponent - 23). */
+  const float step = __uint_as_float(__float_as_uint(reduce_max(fabs(P))) & 0x7f800000u) *
+                     1.1920929e-7f;
+  const float slope = 1.0f / max(fabsf(dot(D, sd->Ng)), 1.0f / PHOTON_RAY_START_MAX_SLOPE);
+  return P + D * (PHOTON_RAY_START_STEPS * step * slope);
 }
 
 #ifdef __KERNEL_OPTIX__
