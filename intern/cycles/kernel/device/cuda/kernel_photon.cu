@@ -320,7 +320,12 @@ ccl_device_forceinline uint photon_fast_query_ranges(ccl_private PhotonFastQuery
 ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery *q,
                                                const ccl_private KernelPhotonGPU &photon)
 {
-  const float3 d = photon_record_P(photon) - q->P;
+  float3 d = photon_record_P(photon) - q->P;
+  /* Far from the origin the record's position is dithered (photon_gather_dither(); a test of the
+   * query alone, the same for all of its records). */
+  if (photon_gather_dithers(q->P, q->radius_sq)) {
+    d += photon_gather_dither(photon_record_P(photon));
+  }
   const float dist_sq = dot(d, d);
   if (dist_sq > q->radius_sq) {
     return zero_float3();
@@ -768,7 +773,11 @@ ccl_device_forceinline bool photon_general_test(KernelGlobals kg,
                                                 ccl_private bool *r_allow_rough,
                                                 ccl_private float *r_cos_g)
 {
-  const float3 d = photon_record_P(photon) - t.P;
+  float3 d = photon_record_P(photon) - t.P;
+  /* Far from the origin the record's position is dithered, as in photon_gather(). */
+  if (photon_gather_dithers(t.P, t.radius_sq)) {
+    d += photon_gather_dither(photon_record_P(photon));
+  }
   const float dist_sq = dot(d, d);
   if (dist_sq > t.radius_sq) {
     return false;

@@ -384,6 +384,53 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
           passes->throughput, light, passes->inv_kernel_area, passes->intensity));
 }
 
+/* The gather's dither far from the origin (M3.6.T3 item 4; M3.6.T0's F2). A photon's stored
+ * position and the gather point both lie on the float lattice. Far away its step is a good part of
+ * the radius (1.95 mm at 30 km), so the disk counts lattice points instead of measuring an area:
+ * +9% at 30 km with a 1 cm radius, -7% at 7 mm (M3.6.T2). The photon's true position lies within
+ * half a step of the stored one on each axis. Moving the stored one by a dither of that size makes
+ * the expected count that of the true positions. The dither is a hash of the position's own bits,
+ * so a record gets the same one wherever it is read, on the CPU and on the GPU.
+ *
+ * Only where the radius is under PHOTON_GATHER_DITHER_STEPS float steps of the gather point's
+ * largest coordinate (a 1 cm radius beyond about 5 km): near the origin no gather changes. */
+#define PHOTON_GATHER_DITHER_STEPS 16.0f
+
+/* The distance between neighbouring floats of x's size, 2^(exponent - 23); 0 below 1.2e-38. */
+ccl_device_inline float photon_float_step(const float x)
+{
+  return __uint_as_float(__float_as_uint(x) & 0x7f800000u) * 1.1920929e-7f;
+}
+
+/* Whether a gather at P with this radius dithers its records: one test per gather. */
+ccl_device_inline bool photon_gather_dithers(const float3 P, const float radius_sq)
+{
+  const float steps = PHOTON_GATHER_DITHER_STEPS * photon_float_step(reduce_max(fabs(P)));
+  return radius_sq < steps * steps;
+}
+
+/* A record's dither: up to half a float step of each of its coordinates. On the GPU the products
+ * are rounded on their own, so that no caller fuses them into its sums and a record's dither has
+ * the same bits in every gather. */
+ccl_device_inline float3 photon_gather_dither(const float3 photon_P)
+{
+  const uint kx = __float_as_uint(photon_P.x);
+  const uint ky = __float_as_uint(photon_P.y);
+  const uint kz = __float_as_uint(photon_P.z);
+  const float ux = hash_uint4_to_float(kx, ky, kz, 0x6a09e667u) - 0.5f;
+  const float uy = hash_uint4_to_float(kx, ky, kz, 0xbb67ae85u) - 0.5f;
+  const float uz = hash_uint4_to_float(kx, ky, kz, 0x3c6ef372u) - 0.5f;
+#ifdef __KERNEL_GPU__
+  return make_float3(__fmul_rn(ux, photon_float_step(photon_P.x)),
+                     __fmul_rn(uy, photon_float_step(photon_P.y)),
+                     __fmul_rn(uz, photon_float_step(photon_P.z)));
+#else
+  return make_float3(ux * photon_float_step(photon_P.x),
+                     uy * photon_float_step(photon_P.y),
+                     uz * photon_float_step(photon_P.z));
+#endif
+}
+
 /* The random number of a camera vertex's gather subset (photon_gather_subset()): from the camera
  * path's own sequence, scrambled away from stock's dimensions. */
 ccl_device_inline float photon_gather_subset_rand(KernelGlobals kg, ConstIntegratorState state)
@@ -469,6 +516,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           photon_gather_subset_rand(kg, state) :
           0.0f);
   const float subset_weight = float(subset.stride);
+  /* Far from the origin the records' positions are dithered (photon_gather_dither()). */
+  const bool dither = photon_gather_dithers(P, kern->radius_sq);
 
   uint base = 0;
   for (int s = 0; s < num_slots; s++) {
@@ -479,7 +528,11 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     base += len;
     for (uint k = begin + skip; k < end; k += subset.stride) {
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
-      const float3 d = photon_record_P(photon) - P;
+      float3 d = photon_record_P(photon) - P;
+      if (dither) {
+        /* d is exact here: both points are on the lattice. */
+        d += photon_gather_dither(photon_record_P(photon));
+      }
       const float dist_sq = dot(d, d);
       if (dist_sq > kern->radius_sq) {
         continue;
