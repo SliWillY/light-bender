@@ -411,8 +411,18 @@ ccl_device_inline bool photon_gather_dithers(const float3 P, const float radius_
 
 /* A record's dither: up to half a float step of each of its coordinates. On the GPU the products
  * are rounded on their own, so that no caller fuses them into its sums and a record's dither has
- * the same bits in every gather. */
-ccl_device_inline float3 photon_gather_dither(const float3 photon_P)
+ * the same bits in every gather.
+ *
+ * Out of line on the GPU (M3.6.T3 item 4e): a record loop then holds the test and a call. Inline,
+ * the three hashes were copied into every record loop of the CUDA photon binary
+ * (photon_gather_cuda() +23% of its code), and the camera part of a photon render cost 0.6% to
+ * 1.0% more, also where no gather dithers. */
+#ifdef __KERNEL_GPU__
+ccl_device_noinline
+#else
+ccl_device_inline
+#endif
+float3 photon_gather_dither(const float3 photon_P)
 {
   const uint kx = __float_as_uint(photon_P.x);
   const uint ky = __float_as_uint(photon_P.y);

@@ -172,9 +172,6 @@ struct PhotonFastQuery {
   int bump;
   float half_thickness;
   float radius_sq;
-  /* photon_gather_dithers() of P and radius_sq: set once where the query is made, read per
-   * record. */
-  int dither;
   int camera_above;
   const ccl_global KernelPhotonMap *map;
   PhotonGatherBounces camera;
@@ -323,12 +320,9 @@ ccl_device_forceinline uint photon_fast_query_ranges(ccl_private PhotonFastQuery
 ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery *q,
                                                const ccl_private KernelPhotonGPU &photon)
 {
-  float3 d = photon_record_P(photon) - q->P;
-  /* Far from the origin the record's position is dithered (photon_gather_dither(); a test of the
-   * query alone, the same for all of its records: PhotonFastQuery::dither). */
-  if (q->dither) {
-    d += photon_gather_dither(photon_record_P(photon));
-  }
+  /* No dither here: a gather that dithers its records is photon_gather()'s
+   * (photon_gather_cuda()). */
+  const float3 d = photon_record_P(photon) - q->P;
   const float dist_sq = dot(d, d);
   if (dist_sq > q->radius_sq) {
     return zero_float3();
@@ -539,7 +533,6 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
   }
   b->half_thickness = __shfl_sync(full, q->half_thickness, src);
   b->radius_sq = __shfl_sync(full, q->radius_sq, src);
-  b->dither = photon_gather_dithers(b->P, b->radius_sq);
   b->camera_above = __shfl_sync(full, q->camera_above, src);
   const uint64_t map_bits = uint64_t(q->map);
   const uint lo = __shfl_sync(full, uint(map_bits & 0xffffffffu), src);
@@ -637,7 +630,8 @@ struct PhotonGeneralTests {
   float3 Ng;
   float half_thickness;
   float radius_sq;
-  /* photon_gather_dithers() of P and radius_sq, as PhotonFastQuery::dither. */
+  /* photon_gather_dithers() of P and radius_sq: set once where the tests are made, read per
+   * record. */
   int dither;
   int camera_above;
   int has_rough;
@@ -1248,15 +1242,21 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return false;
 #  endif
   }
+  /* As photon_gather(), with the gather's own radius under Radius per Pixel (M3.T8-B). */
+  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
+  /* Far from the origin a gather dithers its records' positions (photon_gather_dithers(), M3.6.T3
+   * item 4). Such a gather is photon_gather()'s, so that the fast gather's record loops hold
+   * neither the dither nor its test (item 4e: with the test in them the camera part of every
+   * photon render cost 0.6% to 1.0% more). */
+  if (photon_gather_dithers(sd->P, kern.radius_sq)) {
+    return false;
+  }
   PhotonFastQuery q;
   q.P = sd->P;
   q.Ng = sd->Ng;
   photon_fast_query_normals(&q, sd, lambert_N);
-  /* As photon_gather(), with the gather's own radius under Radius per Pixel (M3.T8-B). */
-  const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   q.half_thickness = kern.half_thickness + 1e-6f * reduce_max(fabs(sd->P));
   q.radius_sq = kern.radius_sq;
-  q.dither = photon_gather_dithers(q.P, q.radius_sq);
   q.camera_above = dot(sd->Ng, sd->wi) > 0.0f;
   q.map = map;
   q.camera = *camera;
@@ -1349,7 +1349,6 @@ ccl_device_forceinline void photon_gather_deferred_finish(
     q.bump = d->bump;
     q.half_thickness = d->half_thickness;
     q.radius_sq = d->radius_sq;
-    q.dither = photon_gather_dithers(q.P, q.radius_sq);
     q.camera_above = d->camera_above;
     q.map = d->map;
     q.camera = d->camera;
@@ -1365,7 +1364,6 @@ ccl_device_forceinline void photon_gather_deferred_finish(
     q.P = q.Ng = q.N = q.Ns = zero_float3();
     q.bump = 0;
     q.half_thickness = q.radius_sq = 0.0f;
-    q.dither = 0;
     q.camera_above = 0;
     q.map = nullptr;
     q.camera.bounce = q.camera.diffuse = q.camera.glossy = 0;

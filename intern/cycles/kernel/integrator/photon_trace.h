@@ -569,10 +569,15 @@ CCL_NAMESPACE_BEGIN
 /* A grazing ray starts at most this many times further along. */
 #define PHOTON_RAY_START_MAX_SLOPE 32.0f
 
-ccl_device_inline float3 photon_surface_ray_offset(KernelGlobals kg,
-                                                   const ccl_private ShaderData *sd,
-                                                   const float3 P,
-                                                   const float3 D)
+/* Forced inline (M3.6.T3 item 4e), as stock's test is. In the OptiX photon module
+ * ccl_device_inline is a hint (device/optix/kernel_photon.cu), and the compiler kept this function
+ * out of line: a call at every surface hit of the trace, where 4208c284942 had stock's test
+ * inline, and other inlining choices of the module moved with it. The photon trace cost 1.8% more
+ * without fog and 3.4% to 5.0% more with Volume Caustics. */
+ccl_device_forceinline float3 photon_surface_ray_offset(KernelGlobals kg,
+                                                        const ccl_private ShaderData *sd,
+                                                        const float3 P,
+                                                        const float3 D)
 {
   const float3 stock = integrate_surface_ray_offset(kg, sd, P, D);
   if (stock.x == P.x && stock.y == P.y && stock.z == P.z) {
