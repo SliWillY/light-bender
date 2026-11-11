@@ -97,6 +97,7 @@ NODE_DEFINE(Object)
   SOCKET_BOOLEAN(is_caustics_caster, "Cast Shadow Caustics", false);
   SOCKET_BOOLEAN(is_caustics_receiver, "Receive Shadow Caustics", false);
 
+  /* Light Bender: photon caustics. */
   SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", false);
   SOCKET_BOOLEAN(photon_caustics_receive, "Receive Photon Caustics", true);
 
@@ -749,7 +750,7 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
     flag |= SD_OBJECT_CAUSTICS_RECEIVER;
   }
 
-  /* Caustic photon pass; both bits are zero at the default settings. */
+  /* Light Bender: Caustic photon pass; both bits are zero at the default settings. */
   if (ob->photon_caustics_cast) {
     flag |= SD_OBJECT_PHOTON_CASTER;
   }

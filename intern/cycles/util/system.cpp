@@ -17,6 +17,7 @@
 #  include "util/windows.h"
 #elif defined(__APPLE__)
 #  include <cstdint>
+/* Light Bender: photon caustics. */
 #  include <mach/mach.h>
 #  include <sys/ioctl.h>
 #  include <sys/resource.h>
@@ -25,6 +26,7 @@
 #  include <unistd.h>
 #else
 #  include <cstdint>
+/* Light Bender: photon caustics. */
 #  include <cstdio>
 #  include <sys/ioctl.h>
 #  include <sys/resource.h>
@@ -266,6 +268,7 @@ size_t system_physical_ram()
 #endif
 }
 
+/* Light Bender: photon caustics. */
 size_t system_available_ram()
 {
 #ifdef _WIN32

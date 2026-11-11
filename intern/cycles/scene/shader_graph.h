@@ -362,6 +362,7 @@ class ShaderGraph : public NodeOwner {
   void finalize(Scene *scene, bool do_bump = false, bool bump_in_object_space = false);
 
   int get_num_closures();
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass on the GPU: the closures the graph can make as get_num_closures() counts
    * them, but volume closures apart: two phase functions for each scattering one (Mie makes a
    * Henyey-Greenstein and a Draine), none for absorption. A volume shader evaluation sums these

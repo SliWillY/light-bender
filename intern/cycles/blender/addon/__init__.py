@@ -154,6 +154,7 @@ def register():
         register_class(cls)
 
     bpy.app.handlers.version_update.append(version_update.do_versions)
+    # Light Bender: photon caustics.
     bpy.app.handlers.save_pre.append(version_update.photon_caustics_radius_mode_store)
     bpy.app.handlers.load_post.append(version_update.photon_caustics_radius_mode_load)
     bpy.app.handlers.blend_import_post.append(version_update.photon_caustics_radius_mode_import)
@@ -169,6 +170,7 @@ def unregister():
     from . import presets
 
     bpy.app.handlers.version_update.remove(version_update.do_versions)
+    # Light Bender: photon caustics.
     bpy.app.handlers.save_pre.remove(version_update.photon_caustics_radius_mode_store)
     bpy.app.handlers.load_post.remove(version_update.photon_caustics_radius_mode_load)
     bpy.app.handlers.blend_import_post.remove(version_update.photon_caustics_radius_mode_import)

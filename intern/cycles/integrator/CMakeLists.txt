@@ -19,6 +19,8 @@ set(SRC
   denoiser_oidn_gpu.cpp
   denoiser_optix.cpp
   path_trace.cpp
+  # Light Bender: photon caustics.
+  path_trace_photon.cpp
   tile.cpp
   pass_accessor.cpp
   pass_accessor_cpu.cpp
@@ -28,6 +30,7 @@ set(SRC
   path_trace_work.cpp
   path_trace_work_cpu.cpp
   path_trace_work_gpu.cpp
+  # Light Bender: photon caustics.
   photon_caustics.cpp
   photon_caustics_gpu.cpp
   render_scheduler.cpp
@@ -56,6 +59,7 @@ set(SRC_HEADERS
   path_trace_work.h
   path_trace_work_cpu.h
   path_trace_work_gpu.h
+  # Light Bender: photon caustics.
   photon_caustics.h
   photon_caustics_gpu.h
   render_scheduler.h

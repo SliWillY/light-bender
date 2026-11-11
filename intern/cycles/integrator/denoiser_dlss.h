@@ -22,6 +22,7 @@ class DLSSDenoiser : public DenoiserGPU {
 
   static bool is_device_supported(const DeviceInfo &device);
 
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass, by reading denoise_create_if_needed(): the float textures it makes for
    * the inputs (21 channels at the render resolution, taken as the buffer's) and the output (4 at
    * the denoised resolution), with the copy of a buffer that lives on another device. DLSS

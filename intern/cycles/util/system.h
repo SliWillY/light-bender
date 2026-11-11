@@ -20,7 +20,7 @@ bool system_cpu_support_sse42();
 bool system_cpu_support_avx2();
 
 size_t system_physical_ram();
-/* Host memory available to allocate now without swapping (0 if unknown). */
+/* Light Bender: Host memory available to allocate now without swapping (0 if unknown). */
 size_t system_available_ram();
 
 /* Get identifier of the currently running process. */

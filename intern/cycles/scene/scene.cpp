@@ -614,6 +614,7 @@ void Scene::update_kernel_features()
     }
   }
 
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass and MNEE both render refractive caustics, so MNEE is off while the
    * photon pass is active, or those caustics would be counted twice. On OptiX the pass needs its
    * own module (kernel_photon.cu). */
@@ -741,6 +742,7 @@ static void log_kernel_features(const uint64_t features)
   LOG_INFO << "Use Light Linking " << string_from_bool(features & KERNEL_FEATURE_LIGHT_LINKING);
   LOG_INFO << "Use Shadow Linking " << string_from_bool(features & KERNEL_FEATURE_SHADOW_LINKING);
   LOG_INFO << "Use Gaussian Splats " << string_from_bool(features & KERNEL_FEATURE_GSPLATS);
+  /* Light Bender: photon caustics. */
   LOG_INFO << "Use Photon Caustics (GPU) "
            << string_from_bool(features & KERNEL_FEATURE_PHOTON_CAUSTICS);
   LOG_INFO << "Use Photon Caustics (GPU) with all closures "
@@ -806,6 +808,7 @@ int Scene::get_max_closure_count()
   return max_closure_global;
 }
 
+/* Light Bender: photon caustics. */
 int Scene::get_photon_trace_closure_count()
 {
   if (shader_manager->use_osl()) {

@@ -41,6 +41,7 @@ void CUDADeviceKernels::load(CUDADevice *device)
   loaded = true;
 }
 
+/* Light Bender: photon caustics. */
 void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
 {
   for (int i = 0; i < (int)DEVICE_KERNEL_NUM; i++) {

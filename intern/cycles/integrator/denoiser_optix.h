@@ -27,7 +27,7 @@ class OptiXDenoiser : public DenoiserGPU {
 
   static bool is_device_supported(const DeviceInfo &device);
 
-  /* Caustic photon pass: DenoiserGPU's, and the state and scratch memory that
+  /* Light Bender: Caustic photon pass: DenoiserGPU's, and the state and scratch memory that
    * optixDenoiserComputeMemoryResources() gives for the tile denoise_configure_if_needed() would
    * set up, from a temporary denoiser handle of the parameters' model and guides (the size is kept
    * for the next calls with the same tile and passes). */

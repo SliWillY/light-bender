@@ -292,7 +292,7 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   object->set_shadow_terminator_geometry_offset(b_ob.shadow_terminator_geometry_offset);
 
-  /* Cycles settings of the instancer, for an instance. */
+  /* Light Bender: Cycles settings of the instancer, for an instance. */
   blender::PointerRNA cparent;
   if (b_parent != &b_ob) {
     blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
@@ -311,6 +311,7 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   const bool is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
   object->set_is_caustics_receiver(is_caustics_receiver);
 
+  /* Light Bender: photon caustics. */
   /* For an instance the instancer's settings count too, as for the shadow catcher: Cast on an
    * Empty that instances a collection makes every object of the instance a caster, Receive off
    * there turns it off for all of them. With nested instancing the instancer is the outermost

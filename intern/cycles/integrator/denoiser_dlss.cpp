@@ -144,6 +144,7 @@ DLSSDenoiser::~DLSSDenoiser()
   delete ngx_device_;
 }
 
+/* Light Bender: photon caustics. */
 size_t DLSSDenoiser::photon_device_memory(const BufferParams &params, const bool on_host)
 {
   const size_t num_pixels = size_t(max(params.width, 0)) * size_t(max(params.height, 0));

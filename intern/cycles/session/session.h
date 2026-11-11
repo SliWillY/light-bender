@@ -152,6 +152,7 @@ class Session {
   double get_estimated_remaining_time() const;
 
   void device_free();
+  /* Light Bender: photon caustics. */
   /* The end of a frame with Persistent Data: the caustic photon pass's volume maps are freed. */
   void photon_caustics_frame_finish();
   /* The end of a view layer's render: the caustic photon pass's GPU memory back to its
@@ -260,6 +261,7 @@ class Session {
    * A path tracer for the current big-tile for an offline rendering. */
   unique_ptr<PathTrace> path_trace_;
 
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass's map cache (PhotonCausticsParams::cache_generation): its generation,
    * and the seed it was made with. */
   uint64_t photon_cache_generation_ = 0;

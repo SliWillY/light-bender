@@ -542,6 +542,7 @@ unique_ptr<DeviceQueue> Device::gpu_queue_create()
   return nullptr;
 }
 
+/* Light Bender: photon caustics. */
 const CPUKernels &Device::get_cpu_kernels(const bool photon_caustics)
 {
   /* Initialize CPU kernels once and reuse. */

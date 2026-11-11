@@ -10,6 +10,7 @@
 #include "graph/node.h"
 #include "integrator/adaptive_sampling.h"
 #include "integrator/guiding.h"
+/* Light Bender: photon caustics. */
 #include "integrator/photon_caustics.h"
 
 CCL_NAMESPACE_BEGIN
@@ -82,6 +83,7 @@ class Integrator : public Node {
   NODE_SOCKET_API(bool, caustics_refractive)
   NODE_SOCKET_API(float, filter_glossy)
 
+  /* Light Bender: photon caustics. */
   NODE_SOCKET_API(bool, use_photon_caustics)
   NODE_SOCKET_API(int, photon_caustics_photons)
   NODE_SOCKET_API(PhotonCausticsRadiusMode, photon_caustics_radius_mode)
@@ -153,6 +155,7 @@ class Integrator : public Node {
 
   bool shadow_catcher_needs_recalc_ = true;
   bool scene_has_shadow_catcher_ = false;
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass: a used shader has a volume that can scatter (set by the shader manager).
    * Volume Caustics act only in such a scene. */
   bool scene_has_volume_scatter_ = false;
@@ -173,6 +176,7 @@ class Integrator : public Node {
   AdaptiveSampling get_adaptive_sampling() const;
   DenoiseParams get_denoise_params() const;
   GuidingParams get_guiding_params(const Device *device) const;
+  /* Light Bender: photon caustics. */
   PhotonCausticsParams get_photon_caustics_params(const Device *device) const;
 
   bool is_modified() const;

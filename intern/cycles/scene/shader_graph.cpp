@@ -1226,6 +1226,7 @@ int ShaderGraph::get_num_closures()
   return num_closures;
 }
 
+/* Light Bender: photon caustics. */
 void ShaderGraph::get_num_closures_photon(int &r_surface, int &r_volume_phases)
 {
   r_surface = 0;

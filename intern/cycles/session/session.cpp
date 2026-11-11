@@ -317,6 +317,7 @@ RenderWork Session::run_update_for_next_iteration()
   /* Perform delayed reset if requested. */
   const bool reset_buffers = delayed_reset_buffer_params();
 
+  /* Light Bender: photon caustics. */
   /* Whether the camera changed, before the scene update clears it (the photon map cache). */
   const bool camera_modified = scene->camera->is_modified();
 
@@ -356,6 +357,7 @@ RenderWork Session::run_update_for_next_iteration()
     path_trace_->set_guiding_params(guiding_params, guiding_reset);
   }
 
+  /* Light Bender: photon caustics. */
   /* Update caustic photon pass. What it takes from the scene is kept until the scene changes. */
   {
     PhotonCausticsParams photon_caustics_params = scene->integrator->get_photon_caustics_params(
@@ -836,6 +838,7 @@ void Session::device_free()
   path_trace_->device_free();
 }
 
+/* Light Bender: photon caustics. */
 void Session::photon_caustics_frame_finish()
 {
   path_trace_->photon_caustics_free_volume_memory();

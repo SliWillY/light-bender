@@ -216,6 +216,7 @@ def list_render_passes(scene, srl):
     if crl.use_pass_volume_indirect:       yield (n_("Volume Indirect"),       "RGB",  'COLOR')
     if crl.use_pass_volume_scatter:        yield (n_("Volume Scatter"),        "RGB",  'COLOR')
     if crl.use_pass_volume_transmit:       yield (n_("Volume Transmit"),       "RGB",  'COLOR')
+    # Light Bender: photon caustics.
     if crl.use_pass_caustics:              yield (n_("Caustics"),              "RGB",  'COLOR')
     if crl.use_pass_volume_majorant:       yield (n_("Volume Majorant"),       "Z",    'VALUE')
     if srl.use_pass_emit:                  yield (n_("Emission"),              "RGB",  'COLOR')

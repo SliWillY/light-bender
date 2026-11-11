@@ -116,6 +116,8 @@ set(SRC_OPTIX
   optix/device.h
   optix/device_impl.cpp
   optix/device_impl.h
+  # Light Bender: photon caustics.
+  optix/device_impl_photon.cpp
   optix/queue.cpp
   optix/queue.h
   optix/util.h

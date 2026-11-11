@@ -207,6 +207,7 @@ class Device {
     return true;
   }
 
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass on this GPU: whether the card and the build have its kernels
    * (OptiXDevice). Without them the scene renders as without the photon pass. Logs the reason
    * once if not. */

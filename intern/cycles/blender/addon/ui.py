@@ -673,6 +673,7 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
         col.prop(cscene, "sample_clamp_indirect", text="Indirect Light")
 
 
+# Light Bender: photon caustics.
 def photon_caustics_single_optix(context):
     """Whether the render device is one OptiX GPU alone, the only GPU setup photon caustics render
     on so far: several GPUs, or the CPU with a GPU, make a multi device, which renders without them
@@ -2881,6 +2882,7 @@ classes = (
     CYCLES_RENDER_PT_light_paths_clamping,
     CYCLES_RENDER_PT_light_paths_caustics,
     CYCLES_RENDER_PT_light_paths_fast_gi,
+    # Light Bender: photon caustics.
     CYCLES_RENDER_PT_photon_caustics,
     CYCLES_RENDER_PT_photon_caustics_advanced,
     CYCLES_RENDER_PT_volumes,
@@ -2912,6 +2914,7 @@ classes = (
     CYCLES_RENDER_PT_passes,
     CYCLES_RENDER_PT_passes_data,
     CYCLES_RENDER_PT_passes_light,
+    # Light Bender: photon caustics.
     CYCLES_RENDER_PT_passes_photon_caustics,
     CYCLES_RENDER_PT_passes_crypto,
     CYCLES_RENDER_PT_passes_aov,
@@ -2925,6 +2928,7 @@ classes = (
     CYCLES_OBJECT_PT_motion_blur,
     CYCLES_OBJECT_PT_shading_gi_approximation,
     CYCLES_OBJECT_PT_shading_caustics,
+    # Light Bender: photon caustics.
     CYCLES_OBJECT_PT_shading_photon_caustics,
     CYCLES_OBJECT_PT_lightgroup,
     CYCLES_OBJECT_PT_visibility,
@@ -2933,6 +2937,7 @@ classes = (
     CYCLES_LIGHT_PT_preview,
     CYCLES_LIGHT_PT_light,
     CYCLES_LIGHT_PT_settings,
+    # Light Bender: photon caustics.
     CYCLES_LIGHT_PT_settings_photon_caustics,
     CYCLES_LIGHT_PT_nodes,
     CYCLES_LIGHT_PT_beam_shape,
@@ -2943,6 +2948,7 @@ classes = (
     CYCLES_WORLD_PT_ray_visibility,
     CYCLES_WORLD_PT_settings,
     CYCLES_WORLD_PT_settings_surface,
+    # Light Bender: photon caustics.
     CYCLES_WORLD_PT_settings_surface_photon_caustics,
     CYCLES_WORLD_PT_settings_volume,
     CYCLES_WORLD_PT_settings_light_group,
@@ -2951,6 +2957,7 @@ classes = (
     CYCLES_MATERIAL_PT_volume,
     CYCLES_MATERIAL_PT_displacement,
     CYCLES_MATERIAL_PT_settings,
+    # Light Bender: photon caustics.
     CYCLES_MATERIAL_PT_settings_photon_caustics,
     CYCLES_MATERIAL_PT_settings_surface,
     CYCLES_MATERIAL_PT_settings_volume,
@@ -2961,6 +2968,7 @@ classes = (
     CYCLES_RENDER_PT_bake_output_margin,
     CYCLES_RENDER_PT_debug,
     node_panel(CYCLES_MATERIAL_PT_settings),
+    # Light Bender: photon caustics.
     node_panel(CYCLES_MATERIAL_PT_settings_photon_caustics),
     node_panel(CYCLES_MATERIAL_PT_settings_surface),
     node_panel(CYCLES_MATERIAL_PT_settings_volume),

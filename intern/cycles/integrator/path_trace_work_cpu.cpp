@@ -11,6 +11,7 @@
 #  include "kernel/film/write.h"
 #endif
 
+/* Light Bender: photon caustics. */
 #include "kernel/camera/camera.h"
 #include "kernel/integrator/path_state.h"
 

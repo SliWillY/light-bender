@@ -8,6 +8,7 @@
 
 #include "integrator/pass_accessor_gpu.h"
 #include "integrator/path_trace_display.h"
+/* Light Bender: photon caustics. */
 #include "integrator/photon_caustics_gpu.h"
 
 #include "scene/scene.h"
@@ -140,6 +141,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
         kernel_features, integrator_state_soa_volume_stack_size_);
 
     max_num_paths_ = queue_->num_concurrent_states(single_state_size);
+    /* Light Bender: photon caustics. */
     states_sized_with_photons_ = (photon_caustics_ != nullptr);
 
     /* A 1:4 busy:total ratio was found to give good performance, independent of the
@@ -239,6 +241,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
   }
 }
 
+/* Light Bender: photon caustics. */
 void PathTraceWorkGPU::free_integrator_soa()
 {
   if (max_num_paths_ == 0) {
@@ -1409,6 +1412,7 @@ int PathTraceWorkGPU::kernel_max_active_main_path_index(DeviceKernel kernel)
                                            max_active_main_path_index_;
 }
 
+/* Light Bender: photon caustics. */
 bool PathTraceWorkGPU::supports_photon_caustics() const
 {
   /* With the photon pass on OptiX the scene requests KERNEL_FEATURE_PHOTON_CAUSTICS, which loads

@@ -59,7 +59,7 @@ class Object : public Node {
   NODE_SOCKET_API(bool, is_caustics_caster)
   NODE_SOCKET_API(bool, is_caustics_receiver)
 
-  /* Caustic photon pass: a caster, and whether it receives in Casters: Selected. */
+  /* Light Bender: Caustic photon pass: a caster, and whether it receives in Casters: Selected. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
   NODE_SOCKET_API(bool, photon_caustics_receive)
 

@@ -18,6 +18,7 @@
 CCL_NAMESPACE_BEGIN
 
 struct KernelWorkTile;
+/* Light Bender: photon caustics. */
 class PhotonCausticsGPU;
 
 /* Implementation of PathTraceWork which schedules work to the device in tiles which are sized
@@ -51,7 +52,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
 
-  /* Caustic photon pass on OptiX (PhotonCausticsGPU). */
+  /* Light Bender: Caustic photon pass on OptiX (PhotonCausticsGPU). */
   bool supports_photon_caustics() const override;
   bool photon_map_on_device() const override
   {
@@ -188,7 +189,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   device_vector<int> integrator_next_main_path_index_;
   device_vector<int> integrator_next_shadow_path_index_;
 
-  /* Caustic photon pass, created by photon_reserve(). */
+  /* Light Bender: Caustic photon pass, created by photon_reserve(). */
   unique_ptr<PhotonCausticsGPU> photon_caustics_;
   /* The integrator states were sized beside a photon reservation. */
   bool states_sized_with_photons_ = false;

@@ -196,6 +196,7 @@ void osl_eval_nodes_surface(const ThreadKernelGlobalsCPU *kg,
   /* flatten closure tree */
   if (kg->osl.shader_globals.Ci) {
 #ifdef __PHOTON_HUNKS__
+    /* Light Bender (D63), SC3: the cut reads its own flag while photons render. */
     flatten_closure_tree(kg,
                          sd,
                          CAUSTICS_CUT_VISIBILITY(path_flag, path_visibility),

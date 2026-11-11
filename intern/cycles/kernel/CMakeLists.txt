@@ -196,6 +196,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
   integrator/megakernel.h
   integrator/mnee.h
   integrator/path_state.h
+  # Light Bender: photon caustics.
   integrator/photon_caustics.h
   integrator/photon_caustics_types.h
   integrator/photon_trace.h
@@ -261,6 +262,7 @@ set(SRC_KERNEL_TYPES_HEADERS
   data_arrays.h
   data_template.h
   features.h
+  # Light Bender: photon caustics.
   photon_caustics_features.h
   globals.h
   image.h

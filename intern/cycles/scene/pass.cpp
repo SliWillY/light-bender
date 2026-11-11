@@ -67,6 +67,7 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("volume_indirect", PASS_VOLUME_INDIRECT);
     pass_type_enum.insert("volume_scatter", PASS_VOLUME_SCATTER);
     pass_type_enum.insert("volume_transmit", PASS_VOLUME_TRANSMIT);
+    /* Light Bender: photon caustics. */
     pass_type_enum.insert("caustics", PASS_CAUSTICS);
 
     /* Data passes. */
@@ -220,6 +221,7 @@ PassInfo Pass::get_info(const PassType type,
 
     case PASS_EMISSION:
     case PASS_BACKGROUND:
+    /* Light Bender: photon caustics. */
     case PASS_CAUSTICS:
       pass_info.num_components = 3;
       pass_info.use_exposure = true;

@@ -37,7 +37,7 @@ class Light : public Geometry {
   NODE_SOCKET_API(bool, cast_shadow)
   NODE_SOCKET_API(bool, use_mis)
   NODE_SOCKET_API(bool, use_caustics)
-  /* Caustic photon pass: emits photons with Casters: Selected. */
+  /* Light Bender: Caustic photon pass: emits photons with Casters: Selected. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
   /* Caustics Only (M3.T8-C, D68 B): with Cast on and while photons render, the light casts only
    * photon caustics: camera paths never see it (is_photon_caustics_only). */

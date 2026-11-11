@@ -100,6 +100,7 @@ NODE_ABSTRACT_DEFINE(Light)
   SOCKET_BOOLEAN(cast_shadow, "Cast Shadow", true);
   SOCKET_BOOLEAN(use_mis, "Use Mis", false);
   SOCKET_BOOLEAN(use_caustics, "Shadow Caustics", false);
+  /* Light Bender: photon caustics. */
   SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", true);
   SOCKET_BOOLEAN(photon_caustics_only, "Photon Caustics Only", false);
 
@@ -695,6 +696,7 @@ void LightManager::device_update_distribution(Device * /*unused*/,
   /* Lights. */
   int light_index = 0;
 
+  /* Light Bender (D63), SC4: Caustics Only lights. */
   if (num_sampled_lights > 0) {
     const float lightarea = (totarea > 0.0f) ? totarea / num_sampled_lights : 1.0f;
     for (Object *object : scene->objects) {
@@ -706,6 +708,7 @@ void LightManager::device_update_distribution(Device * /*unused*/,
       if (!light->is_enabled) {
         continue;
       }
+      /* Light Bender (D63), SC4: Caustics Only lights. */
       if (light->is_photon_caustics_only) {
         /* In the kernel's light array, not in the distribution. */
         light_index++;
@@ -750,6 +753,7 @@ void LightManager::device_update_distribution(Device * /*unused*/,
 
   if (trianglearea > 0.0f) {
     kintegrator->distribution_pdf_triangles = 1.0f / trianglearea;
+    /* Light Bender (D63), SC4: Caustics Only lights. */
     if (num_sampled_lights) {
       kintegrator->distribution_pdf_triangles *= 0.5f;
     }
@@ -1521,6 +1525,7 @@ void LightManager::device_update(Device *device,
 
   /* Detect which lights are enabled, also determines if we need to update the background. */
   test_enabled_lights(scene);
+  /* Light Bender (D63), SC4: Caustics Only lights. */
   photon_caustics_only_lights(scene);
 
   device_free(device, dscene, need_update_background);

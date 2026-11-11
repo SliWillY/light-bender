@@ -26,6 +26,7 @@ set(SRC_KERNEL_DEVICE_CPU_HEADERS
   kernel.h
   kernel_arch.h
   kernel_arch_impl.h
+  # Light Bender: photon caustics.
   kernel_photon_free.h
 )
 
@@ -41,6 +42,7 @@ include_directories(SYSTEM ${INC_SYS})
 
 if(DEFINED CYCLES_KERNEL_FLAGS)
   set_source_files_properties(kernel.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
+  # Light Bender: photon caustics.
   set_source_files_properties(kernel_photon_free.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
 endif()
 

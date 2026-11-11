@@ -63,6 +63,7 @@ def custom_bake_remap(scene):
         scene.render.bake.use_pass_indirect = False
 
 
+# Light Bender: photon caustics.
 def photon_caustics_radius_mode_stamp(cscene):
     # Store the scene's Radius Mode and Radius (as they are), so that do_versions() tells the scene
     # from one saved before the setting existed, or before the Radius's default changed (M3.T6F).
@@ -184,6 +185,7 @@ def do_versions(self):
     if not bpy.data.is_saved:
         return
 
+    # Light Bender: photon caustics.
     photon_caustics_radius_mode_versions()
 
     # Map of versions used by libraries.

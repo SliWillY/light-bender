@@ -41,6 +41,7 @@ bool device_kernel_has_intersection(DeviceKernel kernel)
 bool device_kernel_has_gpu_function(DeviceKernel kernel)
 {
   return !(kernel == DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL ||
+           /* Light Bender: photon caustics. */
            kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING ||
            /* Not in the main GPU binaries: the photon pass's are loaded on their own. */
            kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE ||
@@ -200,7 +201,7 @@ const char *device_kernel_as_string(DeviceKernel kernel)
     case DEVICE_KERNEL_PREFIX_SUM:
       return "prefix_sum";
 
-    /* Caustic photon pass. */
+    /* Light Bender: Caustic photon pass. */
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
       return "integrator_photon_trace";
     case DEVICE_KERNEL_PHOTON_SCAN_TILES:

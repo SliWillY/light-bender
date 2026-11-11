@@ -85,7 +85,7 @@ class Shader : public Node {
   NODE_SOCKET_API(int, volume_interpolation_method)
   NODE_SOCKET_API(float, volume_step_rate)
 
-  /* Caustic photon pass: surfaces with this shader are photon casters. */
+  /* Light Bender: Caustic photon pass: surfaces with this shader are photon casters. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
   /* Caustic photon pass: with Casters: Selected, emissive surfaces with this shader emit
    * photons. */
@@ -130,7 +130,7 @@ class Shader : public Node {
   bool has_aov_output_node;
   bool has_time_dependency;
   bool has_dispersion;
-  /* Caustic photon pass: the closures reaching the Volume output can scatter
+  /* Light Bender: Caustic photon pass: the closures reaching the Volume output can scatter
    * (shader_graph_volume_can_scatter()). */
   bool has_volume_scatter;
   /* Caustic photon pass (M3.T8-B), set at compile (shader_graph_photon_roughness()): the lowest

@@ -282,6 +282,7 @@ ccl_device_inline void osl_eval_nodes(KernelGlobals kg,
   }
   else if (globals.Ci) {
 #ifdef __PHOTON_HUNKS__
+    /* Light Bender (D63), SC3: the cut reads its own flag while photons render. */
     flatten_closure_tree(
         kg, sd, CAUSTICS_CUT_VISIBILITY(path_flag, path_visibility), path_flag, globals.Ci);
 #else

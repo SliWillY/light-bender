@@ -5,6 +5,7 @@
 #pragma once
 
 #include "integrator/pass_accessor.h"
+/* Light Bender: photon caustics. */
 #include "integrator/photon_caustics.h"
 #include "kernel/integrator/photon_caustics_types.h"
 #include "scene/pass.h"
@@ -20,6 +21,7 @@ class DeviceScene;
 class Film;
 class PathTraceDisplay;
 class RenderBuffers;
+/* Light Bender: photon caustics. */
 struct PhotonCancelCheck;
 
 class PathTraceWork {
@@ -163,7 +165,7 @@ class PathTraceWork {
   }
 #endif
 
-  /* Caustic photon pass, only supported by the CPU work for now. */
+  /* Light Bender: Caustic photon pass, only supported by the CPU work for now. */
   virtual bool supports_photon_caustics() const
   {
     return false;
@@ -362,7 +364,7 @@ class PathTraceWork {
   BufferParams effective_denoised_buffer_params_;
 
   const bool *cancel_requested_flag_ = nullptr;
-  /* The photon loop's cancel checks (photon_set_cancel_check()), or null. */
+  /* Light Bender: The photon loop's cancel checks (photon_set_cancel_check()), or null. */
   PhotonCancelCheck *photon_cancel_check_ = nullptr;
 };
 

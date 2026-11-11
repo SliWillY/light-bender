@@ -48,6 +48,7 @@ CPUDevice::CPUDevice(const DeviceInfo &info_, Stats &stats_, Profiler &profiler_
 
   /* Pick any kernel, all of them are supposed to have same level of microarchitecture
    * optimization. */
+  /* Light Bender: photon caustics. */
   LOG_INFO << "Using " << get_cpu_kernels(false).integrator_init_from_camera.get_uarch_name()
            << " CPU kernels.";
 

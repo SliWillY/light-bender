@@ -30,7 +30,7 @@ class Background : public Node {
 
   NODE_SOCKET_API(ustring, lightgroup)
 
-  /* Caustic photon pass: the world emits photons with Casters: Selected. */
+  /* Light Bender: Caustic photon pass: the world emits photons with Casters: Selected. */
   NODE_SOCKET_API(bool, photon_caustics_cast)
 
   Background();

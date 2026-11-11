@@ -12,6 +12,7 @@ set(INC_SYS
 
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
+  # Light Bender: photon caustics.
   kernel_photon.cu
   kernel_photon_coop.cu
 )
@@ -235,6 +236,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
     ${SRC_KERNEL_DEVICE_CUDA_HEADERS}
     $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
   )
+  # Light Bender: photon caustics.
   # The caustic photon pass's kernels (kernel_photon.cu): a binary of their own, loaded only by
   # renders with the photon pass on the GPU.
   set(cuda_photon_sources kernel_photon.cu
@@ -310,6 +312,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
   endfunction()
 
   set(prev_arch "none")
+  # Light Bender: photon caustics.
   set(prev_photon_arch "none")
   foreach(arch ${CYCLES_CUDA_BINARIES_ARCH})
     if("${arch}" MATCHES ".*_3.")
@@ -323,6 +326,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
       # Compile regular kernel
       cycles_cuda_kernel_add(${arch} ${prev_arch} kernel "" "${cuda_sources}" FALSE)
 
+      # Light Bender: photon caustics.
       # The caustic photon pass's kernels need Turing (compute capability 7.5) or newer: their
       # sort uses warp match instructions that older cards lack. Cards without a photon binary
       # render without the photon pass (OptiXDevice::has_photon_caustics_kernels()).

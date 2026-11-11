@@ -13,6 +13,7 @@ set(INC_SYS
 set(SRC_KERNEL_DEVICE_OPTIX
   kernel.cu
   kernel_mnee.cu
+  # Light Bender: photon caustics.
   kernel_photon.cu
   kernel_photon_lean.cu
   kernel_photon_volume.cu
@@ -83,6 +84,7 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
         ${output}
       DEPENDS
         ${input}
+        # Light Bender: photon caustics.
         ${ARGN}
         ${SRC_KERNEL_DEVICE_OPTIX_HEADERS}
         $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
@@ -117,6 +119,7 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "${cuda_nvcc_executable}" "${cuda_version}"
     "kernel_mnee.cu"
     "")
+  # Light Bender: photon caustics.
   cycles_optix_kernel_add(
     kernel_optix_photon
     "${cuda_nvcc_executable}" "${cuda_version}"

@@ -111,7 +111,7 @@ class DeviceQueue {
    * based on number of cores and/or available memory. */
   virtual int num_concurrent_states(const size_t state_size) const;
 
-  /* Total and free memory of the device. */
+  /* Light Bender: Total and free memory of the device. */
   void memory_info(size_t &total, size_t &free) const
   {
     get_memory_info(total, free);

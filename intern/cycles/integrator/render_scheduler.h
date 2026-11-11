@@ -167,6 +167,7 @@ class RenderScheduler {
    * requested for work to render the scheduler considers the work done. */
   int get_num_rendered_samples() const;
 
+  /* Light Bender: photon caustics. */
   /* The resolution divider of the final image (the Pixel Size): the render's divider is above it
    * while the viewport starts again after a change (the caustic photon pass's map cache). */
   int get_pixel_size() const

@@ -66,6 +66,7 @@ CPUKernels::CPUKernels(const bool photon_caustics)
 #undef REGISTER_KERNEL
 #undef REGISTER_KERNEL_FILM_CONVERT
 #undef KERNEL_FUNCTIONS
+/* Light Bender: photon caustics. */
 #undef KERNEL_FUNCTIONS_PHOTON
 
 CCL_NAMESPACE_END

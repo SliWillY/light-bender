@@ -457,6 +457,7 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
     }
   }
 
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass's GPU memory back to its reservation, so that the next view layer's
    * scene update finds what the passes grew into free (a no-op without photons). */
   session->photon_caustics_layer_finish();
@@ -493,6 +494,7 @@ void BlenderSession::render_frame_finish()
 
     session->device_free();
   }
+  /* Light Bender: photon caustics. */
   else {
     /* Persistent Data: the caustic photon pass's volume maps aren't kept between frames. */
     session->photon_caustics_frame_finish();

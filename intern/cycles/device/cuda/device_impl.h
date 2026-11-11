@@ -28,6 +28,7 @@ class CUDADevice : public GPUDevice {
   CUdevice cuDevice;
   CUcontext cuContext;
   CUmodule cuModule;
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass's kernels (load_photon_kernels()), or null; their binary's copy of
    * kernel_params, which const_copy_to() keeps equal to the main binary's, and its pointer to the
    * photon maps of the render call (photon_set_maps()). */
@@ -74,6 +75,7 @@ class CUDADevice : public GPUDevice {
   string compile_kernel(const string &cflags, const char *name, bool optix = false);
 
   bool load_kernels(uint64_t kernel_features) override;
+  /* Light Bender: photon caustics. */
   /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once, compiled for
    * kernel_features where kernels compile at run time. */
   bool load_photon_kernels(uint64_t kernel_features);

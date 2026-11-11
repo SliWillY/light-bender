@@ -37,6 +37,7 @@ bool OptiXDenoiser::is_device_supported(const DeviceInfo &device)
   return false;
 }
 
+/* Light Bender: photon caustics. */
 size_t OptiXDenoiser::photon_device_memory(const BufferParams &params, const bool on_host)
 {
   const size_t base = DenoiserGPU::photon_device_memory(params, on_host);

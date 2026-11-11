@@ -70,6 +70,7 @@ NODE_DEFINE(Shader)
 
   SOCKET_FLOAT(volume_step_rate, "Volume Step Rate", 1.0f);
 
+  /* Light Bender: photon caustics. */
   SOCKET_BOOLEAN(photon_caustics_cast, "Cast Photon Caustics", false);
   SOCKET_BOOLEAN(photon_caustics_emit, "Emit Photons", true);
 
@@ -109,6 +110,7 @@ Shader::Shader() : Node(get_node_type())
   has_aov_output_node = false;
   has_time_dependency = false;
   has_dispersion = false;
+  /* Light Bender: photon caustics. */
   has_volume_scatter = false;
   photon_cast_roughness = 0.0f;
   photon_sharp_roughness = 0.0f;
@@ -524,6 +526,7 @@ int ShaderManager::get_shader_id(const Shader *shader, bool smooth)
   return id;
 }
 
+/* Light Bender: photon caustics. */
 /* Caustic photon pass: whether the closures reaching the graph's Volume output can scatter: those
  * of Volume Scatter, Volume Coefficients and Principled Volume nodes, and those of OSL script
  * nodes, which can't be told before they run. Volume Absorption and Emission alone can't. Call
@@ -706,6 +709,7 @@ void ShaderManager::device_update_pre(Device * /*device*/,
 
   /* Preprocess shader graph. */
   bool has_volumes = false;
+  /* Light Bender: photon caustics. */
   bool has_volume_scatter = false;
 
   for (Shader *shader : scene->shaders) {
@@ -748,6 +752,7 @@ void ShaderManager::device_update_pre(Device * /*device*/,
           shader->has_time_dependency = true;
         }
       }
+      /* Light Bender: photon caustics. */
       shader->has_volume_scatter = shader_graph_volume_can_scatter(shader->graph.get());
       shader_graph_photon_roughness(shader->graph.get(),
                                     use_osl(),
@@ -768,6 +773,7 @@ void ShaderManager::device_update_pre(Device * /*device*/,
     kintegrator->use_volumes = has_volumes;
   }
 
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass: Volume Caustics act only in a scene with a volume that can scatter. */
   Integrator *integrator = scene->integrator;
   /* And on the GPU, photons need SVM shading for now. */
@@ -897,6 +903,7 @@ void ShaderManager::device_update_common(Device * /*device*/,
     kshader->constant_emission[1] = shader->emission_estimate.y;
     kshader->constant_emission[2] = shader->emission_estimate.z;
     kshader->cryptomatte_id = util_hash_to_float(cryptomatte_id);
+    /* Light Bender: photon caustics. */
     kshader->photon_flags = (shader->get_photon_caustics_cast() ? PHOTON_SHADER_CASTER : 0) |
                             (shader->has_volume_scatter ? PHOTON_SHADER_VOLUME_SCATTER : 0);
     kshader++;

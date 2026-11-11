@@ -21,6 +21,7 @@ class OIDNDenoiserGPU : public DenoiserGPU {
 
   static bool is_device_supported(const DeviceInfo &device);
 
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass: DenoiserGPU's, and the scratch memory the filters may take (their
    * maxMemoryMB, max_mem_; the color, output and guides are the render buffer's own). */
   size_t photon_device_memory(const BufferParams &params, bool on_host) override

@@ -149,6 +149,7 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
                                                                                           &offset);
         offset = svm_node_closure_bsdf<node_feature_mask, type>(
 #ifdef __PHOTON_HUNKS__
+            /* Light Bender (D63), SC3: the cut reads its own flag while photons render. */
             kg,
             sd,
             stack,

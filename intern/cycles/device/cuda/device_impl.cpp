@@ -148,6 +148,7 @@ CUDADevice::~CUDADevice()
   if (cuModule) {
     cuda_assert(cuModuleUnload(cuModule));
   }
+  /* Light Bender: photon caustics. */
   if (photon_general_pool_) {
     cuda_assert(cuMemFree(photon_general_pool_));
     stats.mem_free(photon_general_pool_bytes_);
@@ -494,6 +495,7 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   return (result == CUDA_SUCCESS);
 }
 
+/* Light Bender: photon caustics. */
 bool CUDADevice::load_photon_kernels(const uint64_t kernel_features)
 {
   if (cuPhotonModule) {
@@ -909,6 +911,7 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
     scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
   }
 
+  /* Light Bender: photon caustics. */
   /* Update data storage pointers in launch parameters. The caustic photon pass's binary, while
    * loaded, gets the same (load_photon_kernels()). */
 #  define KERNEL_DATA_ARRAY(data_type, data_name) \

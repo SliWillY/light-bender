@@ -281,6 +281,7 @@ class Scene : public NodeOwner {
 
   /* Get maximum number of closures to be used in kernel. */
   int get_max_closure_count();
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass on the GPU: the most closures one shader evaluation of the photon trace
    * can make, a surface's or a volume stack's (ShaderGraph::get_num_closures_photon()), which picks
    * the trace with the lean shader data (kernel_photon_lean.cu). */

@@ -21,6 +21,7 @@ void OptiXDeviceQueue::init_execution()
   CUDADeviceQueue::init_execution();
 }
 
+/* Light Bender: photon caustics. */
 static bool is_optix_specific_kernel(DeviceKernel kernel,
                                      bool osl_shading,
                                      bool osl_camera,
@@ -72,6 +73,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   const bool osl_camera = false;
 #  endif
 
+  /* Light Bender: photon caustics. */
   const bool photon_shading = optix_device->use_photon_shading;
   const bool photon_volume_shading = optix_device->use_photon_volume_shading;
   if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
@@ -105,6 +107,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 
   set_launch_param(offsetof(KernelParamsOptiX, path_index_array), sizeof(device_ptr), 0);
 
+  /* Light Bender: photon caustics. */
   if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST || device_kernel_has_shading(kernel) ||
       kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK)
   {
@@ -150,6 +153,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
+      /* Light Bender: photon caustics. */
       if (photon_shading) {
         pipeline = optix_device->pipelines[PIP_PHOTON_SHADE];
         sbt_params.raygenRecord = sbt_data_ptr +
@@ -253,6 +257,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   sbt_params.hitgroupRecordBase = sbt_data_ptr + HIT_PROGAM_GROUP_OFFSET * sizeof(SbtRecord);
   sbt_params.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
   sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS;
+  /* Light Bender: photon caustics. */
   if (pipeline == optix_device->pipelines[PIP_PHOTON_VOLUME]) {
     /* The caustic photon pass's beam rays use the hit group after the scene's. */
     sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS + 1;

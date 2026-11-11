@@ -27,7 +27,6 @@
 
 #  define __KERNEL_OPTIX__
 #  include "kernel/device/optix/globals.h"
-#  include "kernel/integrator/photon_caustics_types.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -123,15 +122,8 @@ OptiXDevice::~OptiXDevice()
   if (mnee_module != nullptr) {
     optixModuleDestroy(mnee_module);
   }
-  if (photon_module != nullptr) {
-    optixModuleDestroy(photon_module);
-  }
-  if (photon_lean_module != nullptr) {
-    optixModuleDestroy(photon_lean_module);
-  }
-  if (photon_volume_module != nullptr) {
-    optixModuleDestroy(photon_volume_module);
-  }
+  /* Light Bender: the caustic photon pass's modules. */
+  photon_modules_destroy();
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
   }
@@ -291,19 +283,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 #  endif
   const bool use_shader_raytrace = (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE);
   const bool use_mnee = (kernel_features & KERNEL_FEATURE_MNEE);
-  /* The caustic photon pass: never with OSL shading, for which the photon pass is off on the GPU
-   * (Integrator::get_photon_caustics_params()). */
-  const bool use_photons = (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS) && !use_osl_shading;
-  /* Its photon trace with the lean shader data, unless the scene's shaders have more closures
-   * than it holds (kernel_photon_lean.cu); the photon module for the trace with the full shader
-   * data and for shading with shader ray-tracing nodes. */
-  const bool use_photon_full = use_photons &&
-                               (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
-  const bool use_photon_module = use_photons && (use_photon_full || use_shader_raytrace);
-  const bool use_photon_lean_module = use_photons && !use_photon_full;
-  /* Volume Caustics: the beam estimate's module, with volume shading for camera paths. */
-  const bool use_photon_volume = use_photons &&
-                                 (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
+  /* Light Bender: which of the caustic photon pass's modules the scene needs
+   * (device_impl_photon.cpp). */
+  const PhotonModuleUse photon_use = photon_module_use(
+      kernel_features, use_osl_shading, use_shader_raytrace);
 
   /* Skip creating OptiX module if only doing denoising. */
   const bool need_optix_kernels = (kernel_features &
@@ -355,20 +338,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     optixModuleDestroy(mnee_module);
     mnee_module = nullptr;
   }
-  if (photon_module != nullptr) {
-    optixModuleDestroy(photon_module);
-    photon_module = nullptr;
-  }
-  if (photon_lean_module != nullptr) {
-    optixModuleDestroy(photon_lean_module);
-    photon_lean_module = nullptr;
-  }
-  if (photon_volume_module != nullptr) {
-    optixModuleDestroy(photon_volume_module);
-    photon_volume_module = nullptr;
-  }
-  use_photon_shading = false;
-  use_photon_volume_shading = false;
+  /* Light Bender: the caustic photon pass's modules, and no shading in them until they load. */
+  photon_modules_destroy();
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
     shader_raytrace_module = nullptr;
@@ -460,9 +431,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   if (kernel_features & (KERNEL_FEATURE_HAIR_RIBBON | KERNEL_FEATURE_POINTCLOUD)) {
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
   }
-  if (use_photon_volume) {
-    /* The caustic photon pass's volume photons are custom primitives of the beam estimate's
-     * acceleration structures (kernel_photon_volume.cu). */
+  if (photon_use.volume) {
+    /* Light Bender: the caustic photon pass's volume photons are custom primitives of the beam
+     * estimate's acceleration structures (kernel_photon_volume.cu). */
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
   }
 
@@ -520,20 +491,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     {
       return false;
     }
-    string photon_ptx_data;
-    if (use_photon_module && !load_optional_module("kernel_optix_photon", photon_ptx_data)) {
-      return false;
-    }
-    string photon_lean_ptx_data;
-    if (use_photon_lean_module &&
-        !load_optional_module("kernel_optix_photon_lean", photon_lean_ptx_data))
-    {
-      return false;
-    }
-    string photon_volume_ptx_data;
-    if (use_photon_volume &&
-        !load_optional_module("kernel_optix_photon_volume", photon_volume_ptx_data))
-    {
+    /* Light Bender: the caustic photon pass's modules (device_impl_photon.cpp). */
+    PhotonModuleLoad photon_load;
+    if (!photon_modules_read(photon_use, load_optional_module, photon_load)) {
       return false;
     }
     string shader_raytrace_ptx_data;
@@ -569,9 +529,6 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     OptixResult base_result = OPTIX_SUCCESS;
     OptixResult mnee_result = OPTIX_SUCCESS;
     OptixResult shader_raytrace_result = OPTIX_SUCCESS;
-    OptixResult photon_result = OPTIX_SUCCESS;
-    OptixResult photon_lean_result = OPTIX_SUCCESS;
-    OptixResult photon_volume_result = OPTIX_SUCCESS;
 #  ifdef WITH_OSL
     OptixResult osl_camera_result = OPTIX_SUCCESS;
     OptixResult osl_shadow_result = OPTIX_SUCCESS;
@@ -585,35 +542,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (use_mnee) {
       create_optix_module(pool, module_options, mnee_ptx_data, mnee_module, mnee_result);
     }
-    /* The photon modules with up to 168 registers per thread, as Cycles' CUDA kernels have
-     * (GPU_KERNEL_MAX_REGISTERS): OptiX's own choice is 128, at which the photon trace spills and
-     * runs a third slower (M4core T3, RTX 4070 Ti; 144 to 224 measured, 168 best).
-     * CYCLES_PHOTON_OPTIX_MAX_REGISTERS overrides it (a debug setting, 0 for OptiX's choice). */
-    OptixModuleCompileOptions photon_module_options = module_options;
-    photon_module_options.maxRegisterCount = 168;
-    if (const char *max_registers = getenv("CYCLES_PHOTON_OPTIX_MAX_REGISTERS")) {
-      photon_module_options.maxRegisterCount = std::max(atoi(max_registers), 0);
-      LOG_INFO << "OptiX: photon modules with at most " << photon_module_options.maxRegisterCount
-               << " registers (CYCLES_PHOTON_OPTIX_MAX_REGISTERS)";
-    }
-    if (use_photon_module) {
-      create_optix_module(
-          pool, photon_module_options, photon_ptx_data, photon_module, photon_result);
-    }
-    if (use_photon_lean_module) {
-      create_optix_module(pool,
-                          photon_module_options,
-                          photon_lean_ptx_data,
-                          photon_lean_module,
-                          photon_lean_result);
-    }
-    if (use_photon_volume) {
-      create_optix_module(pool,
-                          photon_module_options,
-                          photon_volume_ptx_data,
-                          photon_volume_module,
-                          photon_volume_result);
-    }
+    /* Light Bender: the caustic photon pass's modules, in the same pool. */
+    photon_modules_create(photon_use, pool, module_options, photon_load);
     if (use_shader_raytrace) {
       create_optix_module(pool,
                           module_options,
@@ -654,14 +584,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
           string_printf("Failed to load OptiX MNEE kernel (%s)", optixGetErrorName(mnee_result)));
       return false;
     }
-    if (photon_result != OPTIX_SUCCESS || photon_lean_result != OPTIX_SUCCESS ||
-        photon_volume_result != OPTIX_SUCCESS)
-    {
-      const OptixResult result = (photon_result != OPTIX_SUCCESS)      ? photon_result :
-                                 (photon_lean_result != OPTIX_SUCCESS) ? photon_lean_result :
-                                                                         photon_volume_result;
-      set_error(
-          string_printf("Failed to load OptiX photon kernel (%s)", optixGetErrorName(result)));
+    /* Light Bender: the caustic photon pass's modules. */
+    if (!photon_modules_created(photon_load)) {
       return false;
     }
     if (shader_raytrace_result != OPTIX_SUCCESS) {
@@ -852,36 +776,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     }
   }
 
-  if (use_photons) {
-    group_descs[PG_RGEN_PHOTON_TRACE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    group_descs[PG_RGEN_PHOTON_TRACE].raygen.module = use_photon_full ? photon_module :
-                                                                        photon_lean_module;
-    group_descs[PG_RGEN_PHOTON_TRACE].raygen.entryFunctionName =
-        "__raygen__kernel_optix_integrator_photon_trace";
-    if (use_shader_raytrace) {
-      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
-      group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.entryFunctionName =
-          "__raygen__kernel_optix_integrator_shade_surface_raytrace_photon";
-    }
-    if (use_photon_volume) {
-      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].raygen.module = photon_volume_module;
-      group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].raygen.entryFunctionName =
-          "__raygen__kernel_optix_integrator_shade_volume_photon";
-      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].raygen.module = photon_volume_module;
-      group_descs[PG_RGEN_PHOTON_BEAM_CHECK].raygen.entryFunctionName =
-          "__raygen__kernel_optix_photon_beam_check";
-      group_descs[PG_HIT_PHOTON_BEAM].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.moduleIS = photon_volume_module;
-      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.entryFunctionNameIS =
-          "__intersection__kernel_optix_photon_beam";
-      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.moduleAH = photon_volume_module;
-      group_descs[PG_HIT_PHOTON_BEAM].hitgroup.entryFunctionNameAH =
-          "__anyhit__kernel_optix_photon_beam";
-    }
-  }
+  /* Light Bender: the caustic photon pass's program groups (device_impl_photon.cpp). */
+  photon_program_groups(photon_use, use_shader_raytrace, group_descs);
 
   if (use_mnee) {
     group_descs[PG_RGEN_INTERSECT_MNEE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -1033,108 +929,19 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
         pipelines[PIP_SHADE], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
   }
 
-  if (use_photons) {
-    /* Caustic photon pass: the photon trace in a pipeline of its own, so its stack (which the
-     * shader data sets, kernel_photon_lean.cu) applies to it alone, and surface shading with the
-     * gather for camera paths at shaders with shader ray-tracing nodes in another
-     * (OptiXDeviceQueue::enqueue() runs it instead of the shader ray-tracing module's). Both call
-     * that module's direct callables for those nodes; other surface shading with the gather is a
-     * CUDA kernel of the photon binary. */
-    for (const int pipeline : {int(PIP_PHOTON_TRACE), int(PIP_PHOTON_SHADE)}) {
-      const int raygen = (pipeline == PIP_PHOTON_TRACE) ? PG_RGEN_PHOTON_TRACE :
-                                                          PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON;
-      if (pipeline == PIP_PHOTON_SHADE && !use_shader_raytrace) {
-        continue;
-      }
-      vector<OptixProgramGroup> pipeline_groups;
-      pipeline_groups.reserve(NUM_PROGRAM_GROUPS);
-      pipeline_groups.push_back(groups[raygen]);
-      if (use_shader_raytrace) {
-        pipeline_groups.push_back(groups[PG_CALL_SVM_AO]);
-        pipeline_groups.push_back(groups[PG_CALL_SVM_BEVEL]);
-      }
-      add_hit_miss_program_groups(groups, pipeline_groups);
-
-      optix_assert(optixPipelineCreate(context,
-                                       &pipeline_options,
-                                       &link_options,
-                                       pipeline_groups.data(),
-                                       pipeline_groups.size(),
-                                       nullptr,
-                                       nullptr,
-                                       &pipelines[pipeline]));
-
-      unsigned int trace_css;
-      vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
-          pipelines[pipeline], pipeline_groups, trace_css);
-      const unsigned int css = stack_size[raygen].cssRG + link_options.maxTraceDepth * trace_css;
-      const unsigned int dss = use_shader_raytrace ?
-                                   std::max(stack_size[PG_CALL_SVM_AO].dssDC,
-                                            stack_size[PG_CALL_SVM_BEVEL].dssDC) :
-                                   0;
-      if (pipeline == PIP_PHOTON_TRACE) {
-        LOG_INFO << "OptiX: photon trace pipeline with the "
-                 << (use_photon_full ? "full shader data (the scene's shaders have more than " :
-                                       "lean shader data (the scene's shaders have at most ")
-                 << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures), continuation stack " << css
-                 << " bytes";
-      }
-      else {
-        LOG_INFO << "OptiX: photon shading pipeline, continuation stack " << css << " bytes";
-      }
-      optix_assert(optixPipelineSetStackSize(
-          pipelines[pipeline], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
-    }
-
-    if (use_photon_volume) {
-      /* Volume Caustics: volume shading with the beam estimate and the beam's exactly-once check,
-       * whose only rays are beam rays through the volume photons' acceleration structures
-       * (PG_HIT_PHOTON_BEAM; optixTraverse() calls no miss program, which is here for the SBT). */
-      vector<OptixProgramGroup> pipeline_groups;
-      pipeline_groups.push_back(groups[PG_RGEN_SHADE_VOLUME_PHOTON]);
-      pipeline_groups.push_back(groups[PG_RGEN_PHOTON_BEAM_CHECK]);
-      pipeline_groups.push_back(groups[PG_MISS]);
-      pipeline_groups.push_back(groups[PG_HIT_PHOTON_BEAM]);
-      optix_assert(optixPipelineCreate(context,
-                                       &pipeline_options,
-                                       &link_options,
-                                       pipeline_groups.data(),
-                                       pipeline_groups.size(),
-                                       nullptr,
-                                       nullptr,
-                                       &pipelines[PIP_PHOTON_VOLUME]));
-      unsigned int scene_trace_css;
-      vector<OptixStackSizes> stack_size = get_pipeline_stack_size(
-          pipelines[PIP_PHOTON_VOLUME], pipeline_groups, scene_trace_css);
-      const unsigned int trace_css = stack_size[PG_HIT_PHOTON_BEAM].cssIS +
-                                     stack_size[PG_HIT_PHOTON_BEAM].cssAH;
-      const unsigned int css = std::max(stack_size[PG_RGEN_SHADE_VOLUME_PHOTON].cssRG,
-                                        stack_size[PG_RGEN_PHOTON_BEAM_CHECK].cssRG) +
-                               link_options.maxTraceDepth * trace_css;
-      LOG_INFO << "OptiX: photon volume pipeline, continuation stack " << css
-               << " bytes (volume shading " << stack_size[PG_RGEN_SHADE_VOLUME_PHOTON].cssRG
-               << ", beam any-hit " << stack_size[PG_HIT_PHOTON_BEAM].cssAH << ")";
-      optix_assert(optixPipelineSetStackSize(
-          pipelines[PIP_PHOTON_VOLUME], 0, 0, css, pipeline_options.usesMotionBlur ? 3 : 2));
-      use_photon_volume_shading = true;
-    }
-
-    /* The CUDA kernels that order the photon trace's output, build the grid and shade. */
-    if (!load_photon_kernels(kernel_features)) {
-      return false;
-    }
-    /* No photon map, emission or batch until PhotonCausticsGPU sets them, once: they keep their
-     * values when the kernels load again (in the viewport). */
-    if (!photon_launch_params_set) {
-      void *null_pointer = nullptr;
-      update_launch_params(offsetof(KernelParamsOptiX, photon_map), &null_pointer, sizeof(void *));
-      update_launch_params(
-          offsetof(KernelParamsOptiX, photon_emit), &null_pointer, sizeof(void *));
-      update_launch_params(
-          offsetof(KernelParamsOptiX, photon_batch), &null_pointer, sizeof(void *));
-      photon_launch_params_set = true;
-    }
-    use_photon_shading = true;
+  /* Light Bender: the caustic photon pass's pipelines, CUDA kernels and first launch parameters
+   * (device_impl_photon.cpp). */
+  if (photon_use.photons && !photon_pipelines_create(
+                                photon_use,
+                                kernel_features,
+                                use_shader_raytrace,
+                                link_options,
+                                [&](vector<OptixProgramGroup> &pipeline_groups) {
+                                  add_hit_miss_program_groups(groups, pipeline_groups);
+                                },
+                                get_pipeline_stack_size))
+  {
+    return false;
   }
 
   { /* Create intersection-only pipeline. */
@@ -1196,212 +1003,6 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
         pipelines[PIP_INTERSECT], 0, 0, css, pipeline_options.usesMotionBlur ? 3 : 2));
   }
 
-  return !have_error();
-}
-
-bool OptiXDevice::has_photon_caustics_kernels() const
-{
-  /* Once per device: the card and the build don't change. Called while the scene updates, after
-   * the debug flags are known. */
-  std::call_once(photon_kernels_once_, [this]() {
-    int major = 0;
-    int minor = 0;
-    cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevId);
-    cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevId);
-    string reason;
-    if (major * 10 + minor < 75) {
-      /* The photon kernels use warp instructions of Turing (RTX 20) and newer cards, which the
-       * build makes them for only (kernel/device/cuda/CMakeLists.txt, decision D52). */
-      reason = string_printf(
-          "compute capability %d.%d, the photon pass needs 7.5 (Turing) or newer", major, minor);
-    }
-    else if (!DebugFlags().cuda.adaptive_compile && have_precompiled_kernels()) {
-      /* The build's kernels, found as loading finds them: the photon pass's CUDA binary as
-       * CUDADevice::compile_kernel() searches for the closest binary or PTX, its OptiX modules as
-       * load_kernels() does. Without them loading would fail, so the pass is off instead. */
-      bool found = false;
-      for (int cubin_minor = minor; cubin_minor >= 0 && !found; cubin_minor--) {
-        found = path_exists(
-            path_get(string_printf("lib/kernel_photon_sm_%d%d.cubin.zst", major, cubin_minor)));
-      }
-      for (int ptx_major = major, ptx_minor = minor; ptx_major >= 5 && !found;) {
-        found = path_exists(path_get(
-            string_printf("lib/kernel_photon_compute_%d%d.ptx.zst", ptx_major, ptx_minor)));
-        if (ptx_minor > 0) {
-          ptx_minor--;
-        }
-        else {
-          ptx_major--;
-          ptx_minor = 9;
-        }
-      }
-      if (!found) {
-        reason = string_printf(
-            "the build has no photon kernels for compute capability %d.%d", major, minor);
-      }
-      else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
-      {
-        reason = "the build has no OptiX photon modules";
-      }
-    }
-    /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. The
-     * photon volume module is needed with Volume Caustics only (has_photon_volume_kernels()). */
-    photon_kernels_available_ = reason.empty();
-    if (!photon_kernels_available_) {
-      LOG_WARNING << "Caustic photons: off on " << info.description << " (" << reason
-                  << "); the scene renders as without them";
-    }
-  });
-  return photon_kernels_available_;
-}
-
-bool OptiXDevice::has_photon_volume_kernels() const
-{
-  if (!has_photon_caustics_kernels()) {
-    return false;
-  }
-  /* Once per device, at the first scene that asks for Volume Caustics. Loading would fail without
-   * the module (load_kernels()), so Volume Caustics are off instead. */
-  std::call_once(photon_volume_kernels_once_, [this]() {
-    photon_volume_kernels_available_ =
-        DebugFlags().cuda.adaptive_compile || !have_precompiled_kernels() ||
-        path_file_size(path_get("lib/kernel_optix_photon_volume.ptx.zst")) != -1;
-    if (!photon_volume_kernels_available_) {
-      LOG_WARNING << "Caustic photons: Volume Caustics off on " << info.description
-                  << " (the build has no OptiX photon volume module); volumes only dim photons "
-                     "there, as without the setting";
-    }
-  });
-  return photon_volume_kernels_available_;
-}
-
-/* The caustic photon pass's beam estimate (PhotonCausticsGPU::build_volume_accel()). */
-static_assert(sizeof(KernelPhotonAccelInstance) == sizeof(OptixInstance) &&
-                  offsetof(KernelPhotonAccelInstance, instance_id) ==
-                      offsetof(OptixInstance, instanceId) &&
-                  offsetof(KernelPhotonAccelInstance, visibility_mask) ==
-                      offsetof(OptixInstance, visibilityMask) &&
-                  offsetof(KernelPhotonAccelInstance, traversable) ==
-                      offsetof(OptixInstance, traversableHandle),
-              "photon beam instances are OptiX instances");
-static_assert(PG_HIT_PHOTON_BEAM - PG_HITD == PHOTON_BEAM_SBT_OFFSET,
-              "the beam instances' SBT offset selects the photon beam's hit group");
-
-/* The build input of a GAS over `num` custom primitives whose boxes are at *input, with any-hit
- * called once per primitive (the beam's exactly-once rule), or of an IAS over `num` instances. */
-static OptixBuildInput photon_accel_input(const bool instances,
-                                          const CUdeviceptr *input,
-                                          const int num,
-                                          const unsigned int *flags)
-{
-  OptixBuildInput build_input = {};
-  if (instances) {
-    build_input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-    build_input.instanceArray.instances = *input;
-    build_input.instanceArray.numInstances = num;
-  }
-  else {
-    build_input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
-    build_input.customPrimitiveArray.aabbBuffers = input;
-    build_input.customPrimitiveArray.numPrimitives = num;
-    build_input.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
-    build_input.customPrimitiveArray.flags = flags;
-    build_input.customPrimitiveArray.numSbtRecords = 1;
-  }
-  return build_input;
-}
-
-static OptixAccelBuildOptions photon_accel_options(const bool instances, const bool compact)
-{
-  OptixAccelBuildOptions options = {};
-  options.operation = OPTIX_BUILD_OPERATION_BUILD;
-  /* A pass's structures are built once and traced by that pass's sample: the faster trace, unless
-   * CYCLES_PHOTON_BEAM_FAST_BUILD=1 (a debug setting, for measurements). The instance AS is
-   * small. */
-  static const bool fast_build = []() {
-    const char *value = getenv("CYCLES_PHOTON_BEAM_FAST_BUILD");
-    return value && atoi(value) != 0;
-  }();
-  options.buildFlags = (instances || fast_build) ? OPTIX_BUILD_FLAG_PREFER_FAST_BUILD :
-                                                   OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
-  if (compact) {
-    options.buildFlags |= OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
-  }
-  return options;
-}
-
-bool OptiXDevice::photon_accel_sizes(const bool instances,
-                                     const int num,
-                                     size_t &r_output,
-                                     size_t &r_temp,
-                                     const bool compact)
-{
-  const CUDAContextScope scope(this);
-  const CUdeviceptr input = 0;
-  const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
-  const OptixBuildInput build_input = photon_accel_input(instances, &input, num, &flags);
-  const OptixAccelBuildOptions options = photon_accel_options(instances, compact);
-  OptixAccelBufferSizes sizes = {};
-  optix_assert(optixAccelComputeMemoryUsage(context, &options, &build_input, 1, &sizes));
-  r_output = sizes.outputSizeInBytes;
-  r_temp = sizes.tempSizeInBytes;
-  return !have_error();
-}
-
-bool OptiXDevice::photon_accel_build(DeviceQueue *queue,
-                                     const bool instances,
-                                     const device_ptr input,
-                                     const int num,
-                                     const device_ptr temp,
-                                     const size_t temp_size,
-                                     const device_ptr output,
-                                     const size_t output_size,
-                                     uint64_t &r_handle,
-                                     const bool compact,
-                                     const device_ptr compacted_size)
-{
-  const CUDAContextScope scope(this);
-  const CUdeviceptr input_ptr = input;
-  const unsigned int flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
-  const OptixBuildInput build_input = photon_accel_input(instances, &input_ptr, num, &flags);
-  const OptixAccelBuildOptions options = photon_accel_options(instances, compact);
-  OptixAccelEmitDesc emit = {};
-  emit.result = CUdeviceptr(compacted_size);
-  emit.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
-  const bool emit_size = compact && compacted_size != 0;
-  OptixTraversableHandle handle = 0;
-  optix_assert(optixAccelBuild(context,
-                               static_cast<CUDADeviceQueue *>(queue)->stream(),
-                               &options,
-                               &build_input,
-                               1,
-                               temp,
-                               temp_size,
-                               output,
-                               output_size,
-                               &handle,
-                               emit_size ? &emit : nullptr,
-                               emit_size ? 1 : 0));
-  r_handle = uint64_t(handle);
-  return !have_error();
-}
-
-bool OptiXDevice::photon_accel_compact(DeviceQueue *queue,
-                                       const uint64_t handle,
-                                       const device_ptr output,
-                                       const size_t output_size,
-                                       uint64_t &r_handle)
-{
-  const CUDAContextScope scope(this);
-  OptixTraversableHandle compacted = 0;
-  optix_assert(optixAccelCompact(context,
-                                 static_cast<CUDADeviceQueue *>(queue)->stream(),
-                                 OptixTraversableHandle(handle),
-                                 output,
-                                 output_size,
-                                 &compacted));
-  r_handle = uint64_t(compacted);
   return !have_error();
 }
 
@@ -2477,25 +2078,9 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
     return;
   }
 
-  /* Caustic photon pass: which binary's surface shading the render call's camera paths use, an
-   * int (PhotonCausticsGPU::use_maps(), M3.IQF): 1 the coop binary's, with the general gather. */
-  if (strcmp(name, "photon_coop") == 0) {
-    kernels.set_photon_coop(size == sizeof(int) && *static_cast<const int *>(host) != 0);
-    return;
-  }
-  /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA
-   * photon kernels' surface shading. */
-  if (strcmp(name, "photon_map") == 0) {
-    update_launch_params(offsetof(KernelParamsOptiX, photon_map), host, size);
-    photon_set_maps(host, size);
-    return;
-  }
-  if (strcmp(name, "photon_emit") == 0) {
-    update_launch_params(offsetof(KernelParamsOptiX, photon_emit), host, size);
-    return;
-  }
-  if (strcmp(name, "photon_batch") == 0) {
-    update_launch_params(offsetof(KernelParamsOptiX, photon_batch), host, size);
+  /* Light Bender: the caustic photon pass's launch parameters and its choice of shading binary
+   * (device_impl_photon.cpp). */
+  if (photon_const_copy_to(name, host, size)) {
     return;
   }
 

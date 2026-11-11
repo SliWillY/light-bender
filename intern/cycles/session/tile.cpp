@@ -639,6 +639,7 @@ void TileManager::finish_write_tiles()
 
 bool TileManager::read_full_buffer_from_disk(const string_view filename,
                                              RenderBuffers *buffers,
+                                             /* Light Bender: photon caustics. */
                                              DenoiseParams *denoise_params,
                                              bool *photon_caustics_active)
 {

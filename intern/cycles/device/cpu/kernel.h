@@ -12,6 +12,7 @@ CCL_NAMESPACE_BEGIN
 struct ThreadKernelGlobalsCPU;
 struct KernelFilmConvert;
 struct IntegratorStateCPU;
+/* Light Bender: photon caustics. */
 struct KernelPhoton;
 struct KernelPhotonEmit;
 struct TileInfo;
@@ -34,7 +35,7 @@ class CPUKernels {
   IntegratorInitFunction integrator_init_from_bake;
   IntegratorShadeFunction integrator_megakernel;
 
-  /* Caustic photon pass. */
+  /* Light Bender: Caustic photon pass. */
   using IntegratorPhotonTraceFunction = CPUKernelFunction<int (*)(const ThreadKernelGlobalsCPU *kg,
                                                                   IntegratorStateCPU *state,
                                                                   const KernelPhotonEmit *emit,

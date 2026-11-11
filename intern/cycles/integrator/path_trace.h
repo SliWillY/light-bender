@@ -6,6 +6,7 @@
 
 #include <functional>
 
+/* Light Bender: photon caustics. */
 #include "integrator/adaptive_sampling.h"
 #include "integrator/denoiser.h"
 #include "integrator/guiding.h"
@@ -104,7 +105,7 @@ class PathTrace {
    * Use to setup the guiding structures before each rendering iteration. */
   void set_guiding_params(const GuidingParams &params, const bool reset);
 
-  /* Set and get the parameters of the caustic photon pass. */
+  /* Light Bender: Set and get the parameters of the caustic photon pass. */
   void set_photon_caustics_params(const PhotonCausticsParams &params);
   const PhotonCausticsParams &get_photon_caustics_params() const
   {
@@ -195,6 +196,7 @@ class PathTrace {
    * that the buffer is "uniformly" sampled at the moment of this callback). */
   std::function<void(void)> progress_update_cb;
 
+  /* Light Bender: photon caustics. */
   /* Free the memory of the caustic photon pass's volume maps (Volume Caustics): after a final
    * render (device_free()), and at the end of each frame with Persistent Data
    * (Session::photon_caustics_frame_finish()). */
@@ -250,6 +252,7 @@ class PathTrace {
    * pointers to the global Field and SegmentStorage)*/
   void guiding_prepare_structures();
 
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass: whether it runs for this render, and the path tracing loop that traces
    * a photon pass and builds its grid before every sample. */
   bool photon_caustics_active() const;
@@ -417,7 +420,7 @@ class PathTrace {
   int guiding_update_count = 0;
 #endif
 
-  /* Caustic photon pass. */
+  /* Light Bender: Caustic photon pass. */
   PhotonCausticsParams photon_caustics_params_;
   PhotonCausticsPass photon_caustics_pass_;
   vector<KernelPhoton> photon_caustics_buffer_;

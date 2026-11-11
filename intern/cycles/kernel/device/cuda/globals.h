@@ -19,7 +19,7 @@ CCL_NAMESPACE_BEGIN
 /* Not actually used, just a nullptr pointer that gets passed everywhere, which we
  * hope gets optimized out by the compiler.
  *
- * GPU code must not read through it: the CUDA photon binary's surface kernel
+ * Light Bender: GPU code must not read through it: the CUDA photon binary's surface kernel
  * (kernel/device/cuda/kernel_photon.cu, integrator_shade_surface_photon) passes the address of a
  * per-thread slot of its deferred photon gather as this pointer. */
 struct KernelGlobalsGPU {

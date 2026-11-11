@@ -46,6 +46,7 @@ struct KernelParamsOptiX {
 
   void *osl_colorsystem;
 
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass (kernel_photon.cu): the photon maps of the render call's samples
    * (KernelPhotonMapsGPU) for the gather, and the emission parameters (KernelPhotonEmit) and
    * output (KernelPhotonBatch) of the photon trace. At the end, so the other members' offsets are

@@ -225,6 +225,7 @@ enum_view3d_shading_render_pass = (
 
     ('VOLUME_DIRECT', "Volume Direct", "Show the Volume Direct render pass"),
     ('VOLUME_INDIRECT', "Volume Indirect", "Show the Volume Indirect render pass"),
+    # Light Bender: photon caustics.
     ('CAUSTICS', "Caustics", "Show the Caustics render pass"),
 
     ('', "Data", ""),
@@ -724,6 +725,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    # Light Bender: photon caustics.
     use_photon_caustics: BoolProperty(
         name="Photon Caustics",
         description="Render caustics from glass, water and metal with photons traced from the lights, "
@@ -1389,6 +1391,7 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
         min=0.001, max=1000.0, soft_min=0.1, soft_max=10.0, precision=4
     )
 
+    # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
         description="Cast photon caustics from surfaces with this material. With Casters set to All, "
@@ -1445,6 +1448,7 @@ class CyclesLightSettings(bpy.types.PropertyGroup):
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
     )
+    # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
         description="Cast photon caustics from this light. When disabled, this light casts no caustics "
@@ -1483,6 +1487,7 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
         "Lights, caster and receiver objects must have shadow caustics options set to enable this",
         default=False,
     )
+    # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
         description="Cast photon caustics from the world's light. When disabled, the world casts no "
@@ -1701,6 +1706,7 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
         default=False,
     )
 
+    # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
         description="Cast photon caustics from this object, or from all objects of an instanced "
@@ -1797,6 +1803,7 @@ class CyclesRenderLayerSettings(bpy.types.PropertyGroup):
         default=False,
         update=update_render_passes,
     )
+    # Light Bender: photon caustics.
     use_pass_caustics: BoolProperty(
         name="Caustics",
         description="Deliver photon caustics pass",

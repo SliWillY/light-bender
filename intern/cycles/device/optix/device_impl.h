@@ -13,6 +13,8 @@
 
 #  include "util/task.h"
 
+/* Light Bender: photon caustics. */
+#  include <functional>
 #  include <mutex>
 
 CCL_NAMESPACE_BEGIN
@@ -43,7 +45,7 @@ enum {
   PG_RGEN_EVAL_CURVE_SHADOW_TRANSPARENCY,
   PG_RGEN_INIT_FROM_CAMERA,
   PG_RGEN_EVAL_VOLUME_DENSITY,
-  /* Caustic photon pass (kernel_photon.cu, kernel_photon_volume.cu). */
+  /* Light Bender: Caustic photon pass (kernel_photon.cu, kernel_photon_volume.cu). */
   PG_RGEN_PHOTON_TRACE,
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
   PG_RGEN_SHADE_VOLUME_PHOTON,
@@ -77,6 +79,7 @@ enum {
   PG_HITS_POINTCLOUD,
   PG_HITV_POINTCLOUD,
   PG_HITL_POINTCLOUD,
+  /* Light Bender: photon caustics. */
   /* The caustic photon pass's beam estimate (kernel_photon_volume.cu): after the scene's hit
    * groups, in the SBT only of the launches of PIP_PHOTON_VOLUME (PHOTON_BEAM_SBT_OFFSET). */
   PG_HIT_PHOTON_BEAM,
@@ -96,6 +99,7 @@ static const int CALLABLE_PROGRAM_GROUPS_BASE = PG_CALL_SVM_AO;
 static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 
 /* List of OptiX pipelines. */
+/* Light Bender: photon caustics. */
 /* PIP_PHOTON_TRACE: the caustic photon pass's photon trace, in a pipeline of its own so that its
  * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes;
  * PIP_PHOTON_VOLUME: volume shading with its beam estimate (Volume Caustics). */
@@ -120,6 +124,7 @@ class OptiXDevice : public CUDADevice {
   OptixModule optix_module = nullptr;
   OptixModule mnee_module = nullptr;
   OptixModule shader_raytrace_module = nullptr;
+  /* Light Bender: photon caustics. */
   /* Caustic photon pass: its modules, the photon trace with the lean shader data in its own
    * (kernel_photon_lean.cu), and whether surface shading runs there (load_kernels()). */
   OptixModule photon_module = nullptr;
@@ -153,7 +158,7 @@ class OptiXDevice : public CUDADevice {
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
-  /* Caustic photon pass: whether the card and the build have its kernels, found once
+  /* Light Bender: Caustic photon pass: whether the card and the build have its kernels, found once
    * (has_photon_caustics_kernels()). */
   mutable std::once_flag photon_kernels_once_;
   mutable bool photon_kernels_available_ = false;
@@ -178,6 +183,56 @@ class OptiXDevice : public CUDADevice {
   bool load_kernels(uint64_t kernel_features) override;
 
   bool load_osl_kernels() override;
+
+  /* Light Bender: the caustic photon pass's part of load_kernels(), of the destructor and of
+   * const_copy_to() (device_impl_photon.cpp). */
+  /* Which of its modules the scene's kernel features need. */
+  struct PhotonModuleUse {
+    /* The photon pass renders on this device. */
+    bool photons = false;
+    /* The photon trace with the full shader data (else the lean one, kernel_photon_lean.cu). */
+    bool full = false;
+    /* The photon module, the lean photon module, the volume module (Volume Caustics). */
+    bool module = false;
+    bool lean_module = false;
+    bool volume = false;
+  };
+  /* The modules' PTX and the results of creating them, alive until the pool's tasks are done. */
+  struct PhotonModuleLoad {
+    string ptx_data;
+    string lean_ptx_data;
+    string volume_ptx_data;
+    OptixModuleCompileOptions module_options = {};
+    OptixResult result = OPTIX_SUCCESS;
+    OptixResult lean_result = OPTIX_SUCCESS;
+    OptixResult volume_result = OPTIX_SUCCESS;
+  };
+  static PhotonModuleUse photon_module_use(uint64_t kernel_features,
+                                           bool use_osl_shading,
+                                           bool use_shader_raytrace);
+  void photon_modules_destroy();
+  bool photon_modules_read(
+      const PhotonModuleUse &use,
+      const std::function<bool(const string &, string &)> &load_optional_module,
+      PhotonModuleLoad &load);
+  void photon_modules_create(const PhotonModuleUse &use,
+                             TaskPool &pool,
+                             const OptixModuleCompileOptions &module_options,
+                             PhotonModuleLoad &load);
+  bool photon_modules_created(const PhotonModuleLoad &load);
+  void photon_program_groups(const PhotonModuleUse &use,
+                             bool use_shader_raytrace,
+                             OptixProgramGroupDesc *group_descs);
+  bool photon_pipelines_create(
+      const PhotonModuleUse &use,
+      uint64_t kernel_features,
+      bool use_shader_raytrace,
+      const OptixPipelineLinkOptions &link_options,
+      const std::function<void(vector<OptixProgramGroup> &)> &add_hit_miss_program_groups,
+      const std::function<vector<OptixStackSizes>(OptixPipeline,
+                                                  const vector<OptixProgramGroup> &,
+                                                  unsigned int &)> &get_pipeline_stack_size);
+  bool photon_const_copy_to(const char *name, void *host, size_t size);
 
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;

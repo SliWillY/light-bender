@@ -24,6 +24,7 @@
 #include "util/task.h"
 #include "util/time.h"
 
+/* Light Bender: photon caustics. */
 #include <atomic>
 
 CCL_NAMESPACE_BEGIN
@@ -165,6 +166,7 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(caustics_refractive, "Refractive Caustics", true);
   SOCKET_FLOAT(filter_glossy, "Filter Glossy", 1.0f);
 
+  /* Light Bender: photon caustics. */
   SOCKET_BOOLEAN(use_photon_caustics, "Photon Caustics", false);
   SOCKET_INT(photon_caustics_photons, "Photon Caustics Photons", 1000000);
   static NodeEnum photon_caustics_radius_mode_enum;
@@ -659,6 +661,7 @@ DenoiseParams Integrator::get_denoise_params() const
   return denoise_params;
 }
 
+/* Light Bender: photon caustics. */
 PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device) const
 {
   PhotonCausticsParams params;

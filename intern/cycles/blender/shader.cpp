@@ -1768,6 +1768,7 @@ void BlenderSync::sync_materials(blender::Depsgraph &b_depsgraph,
       shader->set_volume_sampling_method(get_volume_sampling(cmat));
       shader->set_volume_interpolation_method(get_volume_interpolation(cmat));
       shader->set_volume_step_rate(get_float(cmat, "volume_step_rate"));
+      /* Light Bender: photon caustics. */
       shader->set_photon_caustics_cast(get_boolean(cmat, "photon_caustics_cast"));
       shader->set_photon_caustics_emit(get_boolean(cmat, "photon_caustics_emit"));
       shader->set_displacement_method(get_displacement_method(b_mat));
@@ -1923,7 +1924,7 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
 
       background->set_visibility(visibility);
 
-      /* Caustic photon pass: the world emits photons with Casters: Selected. */
+      /* Light Bender: Caustic photon pass: the world emits photons with Casters: Selected. */
       blender::PointerRNA cworld = RNA_pointer_get(&world_rna_ptr, "cycles");
       background->set_photon_caustics_cast(get_boolean(cworld, "photon_caustics_cast"));
     }
