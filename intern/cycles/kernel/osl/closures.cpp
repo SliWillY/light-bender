@@ -40,6 +40,10 @@ static_assert(sizeof(ShaderGlobals) >= sizeof(OSL::ShaderGlobals) &&
 
 /* Registration */
 
+/* Light Bender: defined once, by the copy with the photon pass (closures_photon_free.cpp includes
+ * this file for the shader evaluation below). */
+#ifndef __KERNEL_PHOTON_FREE__
+
 #define OSL_CLOSURE_STRUCT_BEGIN(Upper, lower) \
   static OSL::ClosureParam *osl_closure_##lower##_params() \
   { \
@@ -76,6 +80,8 @@ void OSLRenderServices::register_closures(OSL::ShadingSystem *ss)
   ss->register_closure(
       "layer", OSL_CLOSURE_LAYER_ID, osl_closure_layer_params(), nullptr, nullptr);
 }
+
+#endif /* !__KERNEL_PHOTON_FREE__ */
 
 /* Surface & Background */
 
@@ -189,11 +195,15 @@ void osl_eval_nodes_surface(const ThreadKernelGlobalsCPU *kg,
 
   /* flatten closure tree */
   if (kg->osl.shader_globals.Ci) {
+#ifdef __PHOTON_HUNKS__
     flatten_closure_tree(kg,
                          sd,
                          CAUSTICS_CUT_VISIBILITY(path_flag, path_visibility),
                          path_flag,
                          kg->osl.shader_globals.Ci);
+#else
+    flatten_closure_tree(kg, sd, path_visibility, path_flag, kg->osl.shader_globals.Ci);
+#endif
   }
 }
 

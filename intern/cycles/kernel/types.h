@@ -301,6 +301,7 @@ enum PathRayFlag : uint32_t {
 
   /* Path has associated wavelength. */
   PATH_RAY_SPECTRAL = (1U << 27U),
+#ifdef __PHOTON_LAYOUT__
 
   /* Caustic photon pass with Volume Caustics: the path has had a volume scatter (in any volume),
    * so the caustics cut applies to the ray that leaves it (CAUSTICS_CUT_VISIBILITY()) and the path
@@ -317,7 +318,9 @@ enum PathRayFlag : uint32_t {
    * sample is a probe, which keeps no photon light (photon_nt_init_sample(), photon_nt_write()).
    * Holds for the whole path; set only under PASS_PHOTON_NT. */
   PATH_RAY_PHOTON_NT_PROBE = (1U << 30U),
+#endif
 };
+#ifdef __PHOTON_LAYOUT__
 
 /* The visibility that closures read for the caustics cut. Light Bender (D63), M3.T8-B (S1): while
  * photons render its Diffuse bit is the cut's own, not the ray's: set for a ray that leaves a
@@ -340,6 +343,7 @@ enum PathRayFlag : uint32_t {
          PathRayVisibility(visibility))
 #else
 #  define CAUSTICS_CUT_VISIBILITY(path_flag, visibility) (visibility)
+#endif
 #endif
 
 // 8bit enum, just in case we need to move more variables in it
@@ -432,8 +436,10 @@ enum PassType {
   PASS_VOLUME_INDIRECT,
   PASS_VOLUME_SCATTER,
   PASS_VOLUME_TRANSMIT,
+#ifdef __PHOTON_LAYOUT__
   /* Light gathered from the caustic photon pass. */
   PASS_CAUSTICS,
+#endif
   PASS_CATEGORY_LIGHT_END = 31,
 
   /* Data passes */
@@ -484,6 +490,7 @@ enum PassType {
    * When reading this pass, it is converted to majorant transmittance */
   PASS_VOLUME_MAJORANT,
   PASS_VOLUME_MAJORANT_SAMPLE_COUNT,
+#ifdef __PHOTON_LAYOUT__
   /* Caustic photon pass under Noise Threshold (M3.GF, internal): per pixel the photon light
    * written to Combined, summed over RGB, which the stop test leaves out
    * (photon_film_write_combined()). */
@@ -502,6 +509,9 @@ enum PassType {
   /* Light Bender (D63): stock's `= 63` left off, so that the category's end is the sentinel of
    * the check below. */
   PASS_CATEGORY_DATA_END,
+#else
+  PASS_CATEGORY_DATA_END = 63,
+#endif
 
   /* Denoising passes */
   PASS_DENOISING_ALBEDO,
@@ -522,12 +532,14 @@ enum PassType {
 
   PASS_NUM,
 };
+#ifdef __PHOTON_LAYOUT__
 
 /* Light Bender (D63), M3.STF-B, M3.5.T0F-C: the data-pass category is full with our passes in it.
  * Its end follows the last data pass, so a data pass added upstream before our passes or after
  * them moves it past 63, onto the first denoising pass, with no other compile error (the version
  * move, M1 guide section 10). */
 static_assert(PASS_CATEGORY_DATA_END == 63);
+#endif
 
 #define PASS_ANY (~0)  // NOLINT
 
@@ -1109,10 +1121,12 @@ enum ShaderDataObjectFlag : uint {
   SD_OBJECT_HAS_VOLUME_MOTION = (1u << 11),
   /* Geometry has per-corner normals instead of per-vertex. */
   SD_OBJECT_HAS_CORNER_NORMALS = (1u << 12),
+#ifdef __PHOTON_LAYOUT__
   /* Caustic photon pass: object is a photon caster (Cast). */
   SD_OBJECT_PHOTON_CASTER = (1u << 13),
   /* Caustic photon pass: object doesn't receive photons with Casters: Selected (Receive off). */
   SD_OBJECT_PHOTON_NO_RECEIVE = (1u << 14),
+#endif
 
   /* object is using caustics */
   SD_OBJECT_CAUSTICS = (SD_OBJECT_CAUSTICS_CASTER | SD_OBJECT_CAUSTICS_RECEIVER),
@@ -1121,8 +1135,12 @@ enum ShaderDataObjectFlag : uint {
                      SD_OBJECT_NEGATIVE_SCALE | SD_OBJECT_HAS_VOLUME |
                      SD_OBJECT_INTERSECTS_VOLUME | SD_OBJECT_SHADOW_CATCHER |
                      SD_OBJECT_HAS_VOLUME_ATTRIBUTES | SD_OBJECT_CAUSTICS |
+#ifdef __PHOTON_LAYOUT__
                      SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS |
                      SD_OBJECT_PHOTON_CASTER | SD_OBJECT_PHOTON_NO_RECEIVE)
+#else
+                     SD_OBJECT_HAS_VOLUME_MOTION | SD_OBJECT_HAS_CORNER_NORMALS)
+#endif
 };
 
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
@@ -1400,6 +1418,7 @@ struct KernelFilmConvert {
 
   int is_denoised;
 
+#ifdef __PHOTON_LAYOUT__
   /* Light Bender (D63), M3.STF (took the place of a padding member): while caustic photons render
    * with Noise Threshold, their light stays apart from path-traced light, weighted by photon counts
    * (kernel/integrator/photon_caustics_types.h, PHOTON_NT_*). The read of a noisy pass adds
@@ -1412,6 +1431,10 @@ struct KernelFilmConvert {
   int photon_nt_only;
   int pass_photon_nt_combined;
   int photon_nt_pad;
+#else
+  /* Padding. */
+  int pad1;
+#endif
 };
 static_assert_align(KernelFilmConvert, 16);
 
@@ -1660,10 +1683,14 @@ struct KernelLight {
   float max_bounces;
   float strength[3];
   int use_caustics;
+#ifdef __PHOTON_LAYOUT__
   /* Light Bender (D63): the light's shader_id as the caustic photon pass reads it (Light::
    * copy_to_kernel()). It differs from shader_id only for a Caustics Only light (M3.T8-C, D68 B),
    * whose shader_id hides it from camera paths while photons render. */
   int photon_shader_id;
+#else
+  int pad;
+#endif
   union {
     KernelSpotLight spot;
     KernelAreaLight area;
@@ -1812,9 +1839,13 @@ struct KernelShader {
   float cryptomatte_id;
   int flags;
   int pass_id;
+#ifdef __PHOTON_LAYOUT__
   /* Caustic photon pass: PHOTON_SHADER_* flags (takes the place of a padding member). */
   int photon_flags;
   int pad3;
+#else
+  int pad2, pad3;
+#endif
 };
 static_assert_align(KernelShader, 16);
 
@@ -1845,11 +1876,13 @@ struct KernelWorkTile {
   /* Precalculated parameters used by init_from_camera kernel on GPU. */
   int path_index_offset;
   int work_size;
+#ifdef __PHOTON_LAYOUT__
 
   /* Light Bender (D63), M3.STF: on the GPU, the device address of the render call's photon map
    * table (KernelPhotonMapsGPU) while caustic photons render with Noise Threshold, so that a
    * sample's start finds its map's weight (photon_nt_init_sample()); 0 otherwise. */
   uint64_t photon_maps;
+#endif
 };
 
 /* Shader Evaluation.
@@ -1974,6 +2007,7 @@ enum DeviceKernel : int {
 
   DEVICE_KERNEL_PREFIX_SUM,
 
+#ifdef __PHOTON_LAYOUT__
   /* Caustic photon pass on the GPU: the photon trace, an OptiX ray generation program
    * (kernel/device/optix/kernel_photon.cu), and the kernels that put its output in order, build
    * the photon grid and shade surfaces with the gather (kernel/device/cuda/kernel_photon.cu, a
@@ -2004,6 +2038,7 @@ enum DeviceKernel : int {
   DEVICE_KERNEL_PHOTON_VOLUME_COEFFS,
   DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON,
 
+#endif
   DEVICE_KERNEL_NUM,
 };
 

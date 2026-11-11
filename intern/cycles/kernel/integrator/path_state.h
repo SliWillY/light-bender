@@ -162,8 +162,12 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
   /* Light Bender (D63), M3.T8: PATH_RAY_PHOTON_CUT holds for one ray only, as the visibility does
    * (set after a rough bounce while photons render, never otherwise: a no-op without photons). */
   flag &= ~(PATH_RAY_REFLECT | PATH_RAY_SINGULAR | PATH_RAY_TRANSPARENT |
+#ifdef __PHOTON_HUNKS__
             PATH_RAY_IMPORTANCE_BAKE | PATH_RAY_MIS_SKIP | PATH_RAY_MIS_HAD_TRANSMISSION |
             PATH_RAY_PHOTON_CUT);
+#else
+            PATH_RAY_IMPORTANCE_BAKE | PATH_RAY_MIS_SKIP | PATH_RAY_MIS_HAD_TRANSMISSION);
+#endif
 
 #ifdef __VOLUME__
   if (label & LABEL_VOLUME_SCATTER) {

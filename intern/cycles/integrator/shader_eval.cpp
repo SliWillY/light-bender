@@ -87,7 +87,9 @@ bool ShaderEval::eval_cpu(Device *device,
   SCOPED_DEFER(device->release_cpu_kernel_thread_globals());
 
   /* Find required kernel function. */
-  const CPUKernels &kernels = Device::get_cpu_kernels();
+  /* Light Bender (decision D94 A): the kernel's copy without the photon pass unless the scene's
+   * Photon Caustics setting is on. */
+  const CPUKernels &kernels = Device::get_cpu_kernels(device_->photon_caustics_setting);
 
   /* Simple parallel_for over all work items. */
   KernelShaderEvalInput *input_data = input.data();

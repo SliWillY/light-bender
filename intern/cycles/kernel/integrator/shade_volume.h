@@ -1722,6 +1722,7 @@ ccl_device_inline void volume_integrate_result_init(
 
   /* Equiangular sampling: compute distance and PDF in advance. */
   if (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) {
+#ifdef __PHOTON_HUNKS__
 #  ifdef __PHOTON_CAUSTICS__
     /* Light Bender (D63): while photon caustics render. */
     if (UNLIKELY(equiangular_coeffs.below_half_pi)) {
@@ -1734,6 +1735,10 @@ ccl_device_inline void volume_integrate_result_init(
       result.direct_t = volume_equiangular_sample(
           ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
     }
+#else
+    result.direct_t = volume_equiangular_sample(
+        ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+#endif
   }
 
 #  if defined(__PATH_GUIDING__)
@@ -2455,6 +2460,7 @@ ccl_device_forceinline void volume_integrate_ray_marching(
 
   /* Equiangular sampling: compute distance and PDF in advance. */
   if (vstate.direct_sample_method == VOLUME_SAMPLE_EQUIANGULAR) {
+#ifdef __PHOTON_HUNKS__
 #  ifdef __PHOTON_CAUSTICS__
     /* Light Bender (D63): while photon caustics render. */
     if (UNLIKELY(equiangular_coeffs.below_half_pi)) {
@@ -2467,6 +2473,10 @@ ccl_device_forceinline void volume_integrate_ray_marching(
       result.direct_t = volume_equiangular_sample(
           ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
     }
+#else
+    result.direct_t = volume_equiangular_sample(
+        ray, equiangular_coeffs, vstate.rscatter, &vstate.equiangular_pdf);
+#endif
   }
 #  if defined(__PATH_GUIDING__)
   result.direct_sample_method = vstate.direct_sample_method;

@@ -261,6 +261,7 @@ set(SRC_KERNEL_TYPES_HEADERS
   data_arrays.h
   data_template.h
   features.h
+  photon_caustics_features.h
   globals.h
   image.h
   tables.h

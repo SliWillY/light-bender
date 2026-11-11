@@ -53,17 +53,25 @@ ccl_device_forceinline void osl_zero_albedo(float3 *layer_albedo)
  * for every other closure, and without photons the test is false: a no-op. */
 ccl_device_forceinline bool osl_closure_skip(KernelGlobals kg,
                                              const PathRayVisibility path_visibility,
+#ifdef __PHOTON_HUNKS__
                                              const int scattering,
                                              const float alpha_x = 0.0f,
                                              const float alpha_y = 0.0f)
+#else
+                                             const int scattering)
+#endif
 {
   /* Caustic options */
   if ((scattering & LABEL_GLOSSY) && (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE)) {
     const bool has_reflect = (scattering & LABEL_REFLECT);
     const bool has_transmit = (scattering & LABEL_TRANSMIT);
+#ifdef __PHOTON_HUNKS__
     const bool reflect_caustics_disabled = !kernel_data.integrator.caustics_reflective &&
                                            !(has_reflect &&
                                              photon_lobe_is_rough(kg, alpha_x, alpha_y));
+#else
+    const bool reflect_caustics_disabled = !kernel_data.integrator.caustics_reflective;
+#endif
     const bool refract_caustics_disabled = !kernel_data.integrator.caustics_refractive;
 
     /* Reflective Caustics */
@@ -290,6 +298,7 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
@@ -297,6 +306,9 @@ ccl_device void osl_closure_coat_bsdf_setup(KernelGlobals kg,
                        sqr(closure->roughness),
                        sqr(closure->roughness)))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+#endif
     return;
   }
 
@@ -324,6 +336,7 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
 {
   osl_zero_albedo(layer_albedo);
 
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
@@ -331,6 +344,9 @@ ccl_device void osl_closure_dielectric_bsdf_setup(KernelGlobals kg,
                        is_zero(closure->transmission_tint) ? closure->alpha_x : 0.0f,
                        is_zero(closure->transmission_tint) ? closure->alpha_y : 0.0f))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+#endif
     return;
   }
 
@@ -384,10 +400,14 @@ ccl_device void osl_closure_conductor_bsdf_setup(KernelGlobals kg,
                                                  const ccl_private ConductorBSDFClosure *closure,
                                                  float3 * /*layer_albedo*/)
 {
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+#endif
     return;
   }
 
@@ -447,6 +467,7 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
     label |= LABEL_TRANSMIT;
   }
 
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
@@ -454,6 +475,9 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
                        has_reflection ? closure->alpha_x : 0.0f,
                        has_reflection ? closure->alpha_y : 0.0f))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, label)) {
+#endif
     return;
   }
 
@@ -521,8 +545,12 @@ ccl_device void osl_closure_generalized_schlick_bsdf_setup(
   /* Light Bender (D63), M3.T8: while photons render, a rough reflection stays under the cut
    * (photon_lobe_is_rough(), false otherwise); the transmission is cut at any roughness. */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+#ifdef __PHOTON_HUNKS__
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
                                     photon_lobe_is_rough(kg, closure->alpha_x, closure->alpha_y));
+#else
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#endif
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 
@@ -573,6 +601,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
     label |= LABEL_REFLECT;
   }
 
+#ifdef __PHOTON_HUNKS__
   /* Caustic photon pass: smooth thin glass is a transparent closure for non-camera rays
    * (bsdf_thin_glass_transmission_setup()), which the caustics switches (both off with photons)
    * would remove with the rest. It stays, so light still goes straight through thin windows; only
@@ -610,15 +639,22 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
                        has_reflection ? closure->roughness : 0.0f,
                        has_reflection ? closure->roughness : 0.0f))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, label)) {
+#endif
     return;
   }
 
   /* Light Bender (D63), M3.T8: while photons render, a rough reflection stays under the cut
    * (photon_lobe_is_rough(), false otherwise); the transmission is cut at any roughness. */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+#ifdef __PHOTON_HUNKS__
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
                                     photon_lobe_is_rough(
                                         kg, closure->roughness, closure->roughness));
+#else
+                                    (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#endif
   const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 
@@ -678,6 +714,7 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
   osl_zero_albedo(layer_albedo);
 
   const int label = (closure->refract) ? LABEL_TRANSMIT : LABEL_REFLECT;
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(kg,
                        path_visibility,
@@ -685,6 +722,9 @@ ccl_device void osl_closure_microfacet_setup(KernelGlobals kg,
                        (closure->refract == 0) ? closure->alpha_x : 0.0f,
                        (closure->refract == 0) ? closure->alpha_y : 0.0f))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | label)) {
+#endif
     return;
   }
 
@@ -757,10 +797,14 @@ ccl_device void osl_closure_microfacet_f82_tint_setup(
     const ccl_private MicrofacetF82TintClosure *closure,
     float3 * /*layer_albedo*/)
 {
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+#endif
     return;
   }
 
@@ -848,10 +892,14 @@ ccl_device void osl_closure_microfacet_multi_ggx_aniso_setup(
 {
   osl_zero_albedo(layer_albedo);
 
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8 (SC2): the reflection lobe's alphas, kept by the cut if rough. */
   if (osl_closure_skip(
           kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT, closure->alpha_x, closure->alpha_y))
   {
+#else
+  if (osl_closure_skip(kg, path_visibility, LABEL_GLOSSY | LABEL_REFLECT)) {
+#endif
     return;
   }
 

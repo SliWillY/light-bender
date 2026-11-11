@@ -85,21 +85,6 @@ CCL_NAMESPACE_BEGIN
 /* Gaussian splats. */
 #define KERNEL_FEATURE_GSPLATS (1ULL << 32ULL)
 
-/* Caustic photon pass on the GPU (OptiX): loads the photon module and routes surface shading to
- * it. Never set on the CPU, which has the pass in its kernels. */
-#define KERNEL_FEATURE_PHOTON_CAUSTICS (1ULL << 33ULL)
-/* With the photon pass on the GPU: a scene's shaders have more closures than the lean photon
- * trace's shader data holds (PHOTON_GPU_LEAN_MAX_CLOSURE), so the trace with the full shader data
- * runs, which needs a larger stack. */
-#define KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES (1ULL << 34ULL)
-/* With the photon pass on the GPU: Volume Caustics. Loads the photon volume module
- * (kernel/device/optix/kernel_photon_volume.cu) with the beam estimate's programs and routes volume
- * shading to it. */
-#define KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME (1ULL << 35ULL)
-/* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
- */
-#define PHOTON_GPU_LEAN_MAX_CLOSURE 16
-
 /* Shader node feature mask, to specialize shader evaluation for kernels. */
 
 #define KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT \
@@ -180,24 +165,11 @@ CCL_NAMESPACE_BEGIN
 #    define __PATH_GUIDING__
 #  endif
 #  define __VOLUME_RECORD_ALL__
-/* Caustic photon pass. */
-#  define __PHOTON_CAUSTICS__
 #endif /* !__KERNEL_GPU__ */
-/* On the GPU only in OptiX's photon module (kernel/device/optix/kernel_photon.cu) and the CUDA
- * photon kernels (kernel/device/cuda/kernel_photon.cu): every other module and the CUDA kernels
- * are built without the photon pass. */
-#if (defined(__KERNEL_OPTIX__) && defined(__KERNEL_OPTIX_PHOTON__)) || \
-    (defined(__KERNEL_CUDA__) && defined(__KERNEL_CUDA_PHOTON__))
-#  define __PHOTON_CAUSTICS__
-#endif
-/* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera
- * sample and tests convergence. On the GPU that code runs in the main CUDA binary, for photon
- * renders on OptiX too, so this isn't __PHOTON_CAUSTICS__: the CPU and CUDA have it, and backends
- * without caustic photons (HIP, Metal, oneAPI) compile that code as stock. OptiX's modules don't
- * start samples. */
-#if !defined(__KERNEL_GPU__) || defined(__KERNEL_CUDA__)
-#  define __PHOTON_NT__
-#endif
+
+/* Light Bender: the caustic photon pass's feature bits and the macros its code sits under. The one
+ * photon line of this file (checkpoint0/suite/tools/check_stock_text.py). */
+#include "kernel/photon_caustics_features.h"
 
 /* Scene-based selective features compilation. */
 

@@ -14,6 +14,9 @@ set(SRC_KERNEL_DEVICE_CPU
   globals.cpp
   kernel.cpp
   kernel_avx2.cpp
+  # Light Bender: the kernel without the caustic photon pass (photon_caustics_features.h).
+  kernel_photon_free.cpp
+  kernel_avx2_photon_free.cpp
 )
 
 set(SRC_KERNEL_DEVICE_CPU_HEADERS
@@ -23,6 +26,7 @@ set(SRC_KERNEL_DEVICE_CPU_HEADERS
   kernel.h
   kernel_arch.h
   kernel_arch_impl.h
+  kernel_photon_free.h
 )
 
 set(LIB
@@ -37,10 +41,12 @@ include_directories(SYSTEM ${INC_SYS})
 
 if(DEFINED CYCLES_KERNEL_FLAGS)
   set_source_files_properties(kernel.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
+  set_source_files_properties(kernel_photon_free.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
 endif()
 
 if(CXX_HAS_AVX2 AND CXX_HAS_F16C)
   set_source_files_properties(kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
+  set_source_files_properties(kernel_avx2_photon_free.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
 endif()
 
 # Warnings to avoid using doubles in the kernel.

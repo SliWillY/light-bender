@@ -143,7 +143,10 @@ class CPUKernels {
 
 #undef KERNEL_FILM_CONVERT_FUNCTION
 
-  CPUKernels();
+  /* Light Bender (decision D94 A): the CPU kernel exists twice, with the caustic photon pass and
+   * without it (kernel/photon_caustics_features.h). `photon_caustics` picks the copy; the copy
+   * without the pass has no integrator_photon_trace. */
+  explicit CPUKernels(const bool photon_caustics);
 };
 
 CCL_NAMESPACE_END

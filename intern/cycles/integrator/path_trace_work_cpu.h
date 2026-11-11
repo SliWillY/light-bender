@@ -96,7 +96,13 @@ class PathTraceWorkCPU : public PathTraceWork {
                                     const int samples_num);
 
   /* CPU kernels. */
-  const CPUKernels &kernels_;
+  /* Light Bender (decision D94 A): the kernel exists twice, with the caustic photon pass and
+   * without it (kernel/photon_caustics_features.h); kernels() is the copy for the scene as it is
+   * on the device now. The functions below that call kernels read it once, into a local
+   * `kernels_`. */
+  const CPUKernels &kernels_photon_;
+  const CPUKernels &kernels_photon_free_;
+  const CPUKernels &kernels() const;
 
   /* Pointer to device-owned kernel globals which is suitable for concurrent access from multiple
    * threads. This allows dynamic updates to image_info when textures are loaded on demand. */

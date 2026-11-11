@@ -153,6 +153,7 @@ KERNEL_STRUCT_MEMBER(film, int, use_approximate_shadow_catcher)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_color)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_probability)
 KERNEL_STRUCT_MEMBER(film, int, pass_guiding_avg_roughness)
+#ifdef __PHOTON_LAYOUT__
 /* Photon caustics (takes the place of a padding member). */
 KERNEL_STRUCT_MEMBER(film, int, pass_caustics)
 /* Photon caustics under Noise Threshold (M3.GF, PASS_PHOTON_ADAPTIVE), padded to 16 bytes. */
@@ -174,6 +175,10 @@ KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_lightgroup)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad4)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad5)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad6)
+#else
+/* Padding. */
+KERNEL_STRUCT_MEMBER(film, int, pad1)
+#endif
 KERNEL_STRUCT_END(KernelFilm)
 
 /* Integrator. */
@@ -255,6 +260,7 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_surface_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_volume_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
+#ifdef __PHOTON_LAYOUT__
 /* Photon caustics, PhotonCausticsKernelFlag bits (takes the place of a padding member). */
 KERNEL_STRUCT_MEMBER(integrator, int, use_photon_caustics)
 /* Photon caustics (M3.T8, D67): the roughness threshold T as T^4 times 0.9999 (so that ties count
@@ -265,6 +271,9 @@ KERNEL_STRUCT_MEMBER(integrator, float, photon_rough_threshold)
  * path-traced light doesn't converge before this many samples (256, at most the render's samples;
  * film_adaptive_sampling_convergence_check()). */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_nt_hold)
+#else
+KERNEL_STRUCT_MEMBER(integrator, int, pad1)
+#endif
 
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)

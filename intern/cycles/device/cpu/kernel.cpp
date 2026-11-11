@@ -5,22 +5,32 @@
 #include "device/cpu/kernel.h"
 
 #include "kernel/device/cpu/kernel.h"
+#include "kernel/device/cpu/kernel_photon_free.h"
 
 CCL_NAMESPACE_BEGIN
 
-#define KERNEL_FUNCTIONS(name) KERNEL_NAME_EVAL(cpu, name), KERNEL_NAME_EVAL(cpu_avx2, name)
+/* Light Bender (decision D94 A): each function from the copy of the kernel with the caustic photon
+ * pass or from the copy without it. */
+#define KERNEL_FUNCTIONS(name) \
+  (photon_caustics ? KERNEL_NAME_EVAL(cpu, name) : KERNEL_NAME_EVAL(cpu_photon_free, name)), \
+      (photon_caustics ? KERNEL_NAME_EVAL(cpu_avx2, name) : \
+                         KERNEL_NAME_EVAL(cpu_avx2_photon_free, name))
+/* A function only the copy with the pass has. */
+#define KERNEL_FUNCTIONS_PHOTON(name) \
+  (photon_caustics ? KERNEL_NAME_EVAL(cpu, name) : nullptr), \
+      (photon_caustics ? KERNEL_NAME_EVAL(cpu_avx2, name) : nullptr)
 
 #define REGISTER_KERNEL(name) name(KERNEL_FUNCTIONS(name))
 #define REGISTER_KERNEL_FILM_CONVERT(name) \
   film_convert_##name(KERNEL_FUNCTIONS(film_convert_##name)), \
       film_convert_half_rgba_##name(KERNEL_FUNCTIONS(film_convert_half_rgba_##name))
 
-CPUKernels::CPUKernels()
+CPUKernels::CPUKernels(const bool photon_caustics)
     : /* Integrator. */
       REGISTER_KERNEL(integrator_init_from_camera),
       REGISTER_KERNEL(integrator_init_from_bake),
       REGISTER_KERNEL(integrator_megakernel),
-      REGISTER_KERNEL(integrator_photon_trace),
+      integrator_photon_trace(KERNEL_FUNCTIONS_PHOTON(integrator_photon_trace)),
       /* Shader evaluation. */
       REGISTER_KERNEL(shader_eval_displace),
       REGISTER_KERNEL(shader_eval_background),
@@ -56,5 +66,6 @@ CPUKernels::CPUKernels()
 #undef REGISTER_KERNEL
 #undef REGISTER_KERNEL_FILM_CONVERT
 #undef KERNEL_FUNCTIONS
+#undef KERNEL_FUNCTIONS_PHOTON
 
 CCL_NAMESPACE_END

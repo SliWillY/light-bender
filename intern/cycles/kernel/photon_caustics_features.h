@@ -1,0 +1,70 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* The caustic photon pass's kernel features and the macros its code sits under in stock kernel files
+ * (included by kernel/features.h; M3.6.T3, decision D94 A).
+ *
+ * The CPU kernel is compiled twice: kernel.cpp / kernel_avx2.cpp as always, with the photon pass,
+ * and kernel_photon_free.cpp / kernel_avx2_photon_free.cpp (with OSL's
+ * osl/closures_photon_free.cpp), which define __KERNEL_PHOTON_FREE__ and render every scene whose
+ * photon pass is off. In that copy none of the macros below except __PHOTON_LAYOUT__ is defined,
+ * so the text of every stock kernel function is the base commit's, token for token: "photons off =
+ * stock" then holds by construction, whatever the compiler does with floating point around a
+ * photon hunk (MSVC's /fp:fast changed the rounding of stock code that shared a function with a
+ * hunk, M3.6.T0's F1). checkpoint0/suite/tools/check_stock_text.py proves it from the text; the
+ * suite stage featureoff_sweep from renders.
+ *
+ * - __PHOTON_LAYOUT__: always defined. Declarations that both copies and the host share: struct
+ *   members, enum values, pass and flag constants. Never code.
+ * - __PHOTON_HUNKS__: photon code in a stock function or file, with stock's text in its #else
+ *   branch. Defined everywhere but in the photon-free copy (the GPU kernels all have it: their
+ *   photons-off identity is judged by the featureoff stage, D56 / D60 B).
+ * - __PHOTON_CAUSTICS__: the photon pass itself (trace, gather, the cut's photon rules): the CPU's
+ *   photon copy, OptiX's photon modules and the CUDA photon kernels.
+ * - __PHOTON_NT__: Noise Threshold's probe test where a camera sample starts and convergence is
+ *   tested: the CPU's photon copy and CUDA.
+ *
+ * A new photon line in a stock kernel file goes under one of these, or the text check fails. */
+
+#pragma once
+
+/* Caustic photon pass on the GPU (OptiX): loads the photon module and routes surface shading to
+ * it. Never set on the CPU, which has the pass in its kernels. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS (1ULL << 33ULL)
+/* With the photon pass on the GPU: a scene's shaders have more closures than the lean photon
+ * trace's shader data holds (PHOTON_GPU_LEAN_MAX_CLOSURE), so the trace with the full shader data
+ * runs, which needs a larger stack. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES (1ULL << 34ULL)
+/* With the photon pass on the GPU: Volume Caustics. Loads the photon volume module
+ * (kernel/device/optix/kernel_photon_volume.cu) with the beam estimate's programs and routes volume
+ * shading to it. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME (1ULL << 35ULL)
+/* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
+ */
+#define PHOTON_GPU_LEAN_MAX_CLOSURE 16
+
+#define __PHOTON_LAYOUT__
+
+#ifndef __KERNEL_PHOTON_FREE__
+#  define __PHOTON_HUNKS__
+
+/* Caustic photon pass: on the CPU; on the GPU only in OptiX's photon module
+ * (kernel/device/optix/kernel_photon.cu) and the CUDA photon kernels
+ * (kernel/device/cuda/kernel_photon.cu): every other module and the CUDA kernels are built
+ * without the photon pass. */
+#  if !defined(__KERNEL_GPU__) || \
+      (defined(__KERNEL_OPTIX__) && defined(__KERNEL_OPTIX_PHOTON__)) || \
+      (defined(__KERNEL_CUDA__) && defined(__KERNEL_CUDA_PHOTON__))
+#    define __PHOTON_CAUSTICS__
+#  endif
+
+/* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera
+ * sample and tests convergence. On the GPU that code runs in the main CUDA binary, for photon
+ * renders on OptiX too, so this isn't __PHOTON_CAUSTICS__: the CPU and CUDA have it, and backends
+ * without caustic photons (HIP, Metal, oneAPI) compile that code as stock. OptiX's modules don't
+ * start samples. */
+#  if !defined(__KERNEL_GPU__) || defined(__KERNEL_CUDA__)
+#    define __PHOTON_NT__
+#  endif
+#endif /* !__KERNEL_PHOTON_FREE__ */

@@ -25,5 +25,12 @@
 
 #include "kernel/device/cpu/globals.h"
 #include "kernel/device/cpu/kernel.h"
-#define KERNEL_ARCH cpu_avx2
+/* Light Bender: the photon-free copy of this file (kernel_avx2_photon_free.cpp) has entry points
+ * of its own, kernel_cpu_avx2_photon_free_*. */
+#ifdef __PHOTON_HUNKS__
+#  define KERNEL_ARCH cpu_avx2
+#else
+#  include "kernel/device/cpu/kernel_photon_free.h"
+#  define KERNEL_ARCH cpu_avx2_photon_free
+#endif
 #include "kernel/device/cpu/kernel_arch_impl.h"

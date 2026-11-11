@@ -83,11 +83,13 @@ KERNEL_STRUCT_MEMBER(path,
 /* Shader sorting. */
 /* TODO: compress as uint16? or leave out entirely and recompute key in sorting code? */
 KERNEL_STRUCT_MEMBER(path, uint32_t, shader_sort_key, KERNEL_FEATURE_PATH_TRACING)
+#ifdef __PHOTON_LAYOUT__
 /* Light Bender (D63), M3.STF: caustic photons under Noise Threshold (PASS_PHOTON_NT): for a probe
  * sample (PATH_RAY_PHOTON_NT_PROBE), which keeps no photon light, the photon light (RGB sum, of
  * any sign) its gathers have found so far, so that the stop test's sums square the sample's total
  * (photon_nt_write()). Set at the sample's start (photon_nt_init_sample()); unused otherwise. */
 KERNEL_STRUCT_MEMBER(path, float, photon_probe, KERNEL_FEATURE_PHOTON_CAUSTICS)
+#endif
 KERNEL_STRUCT_END(path)
 
 /************************************** Ray ***********************************/

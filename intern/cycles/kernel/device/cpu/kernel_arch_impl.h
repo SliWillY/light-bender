@@ -25,7 +25,9 @@
 #    include "kernel/integrator/init_from_camera.h"
 #    include "kernel/integrator/init_from_bake.h"
 #    include "kernel/integrator/megakernel.h"
+#ifdef __PHOTON_HUNKS__
 #    include "kernel/integrator/photon_trace.h"
+#endif
 
 #    include "kernel/film/adaptive_sampling.h"
 #    include "kernel/film/cryptomatte_passes.h"
@@ -82,6 +84,7 @@ CCL_NAMESPACE_BEGIN
 DEFINE_INTEGRATOR_INIT_KERNEL(init_from_camera)
 DEFINE_INTEGRATOR_INIT_KERNEL(init_from_bake)
 DEFINE_INTEGRATOR_SHADE_KERNEL(megakernel)
+#ifdef __PHOTON_HUNKS__
 
 int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobalsCPU *kg,
                                                        IntegratorStateCPU *state,
@@ -105,6 +108,7 @@ int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobals
   return integrator_photon_trace(kg, state, emit, photon_index, photons, max_photons, r_capped);
 #endif
 }
+#endif
 
 /* --------------------------------------------------------------------
  * Shader evaluation.
@@ -205,6 +209,7 @@ bool KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
   (void)stride;
   return false;
 #else
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.STF: with the bounds of the probe test's pool. */
   return film_adaptive_sampling_convergence_check(kg,
                                                   render_buffer,
@@ -218,6 +223,10 @@ bool KERNEL_FUNCTION_FULL_NAME(adaptive_sampling_convergence_check)(
                                                   kg->photon_nt_bounds[1],
                                                   kg->photon_nt_bounds[2],
                                                   kg->photon_nt_bounds[3]);
+#else
+  return film_adaptive_sampling_convergence_check(
+      kg, render_buffer, x, y, threshold, reset, offset, stride);
+#endif
 #endif
 }
 

@@ -148,6 +148,7 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
         const ccl_global SVMNodeClosureBsdf &bsdf_node = svm_node_get<SVMNodeClosureBsdf>(kg,
                                                                                           &offset);
         offset = svm_node_closure_bsdf<node_feature_mask, type>(
+#ifdef __PHOTON_HUNKS__
             kg,
             sd,
             stack,
@@ -156,6 +157,9 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
             CAUSTICS_CUT_VISIBILITY(path_flag, path_visibility),
             path_flag,
             offset);
+#else
+            kg, sd, stack, closure_weight, bsdf_node, path_visibility, path_flag, offset);
+#endif
       }
       break;
       SVM_CASE(NODE_CLOSURE_EMISSION)

@@ -282,7 +282,15 @@ class Device {
    * These may not be used on GPU or multi-devices. */
 
   /* Get CPU kernel functions for native instruction set. */
-  static const CPUKernels &get_cpu_kernels();
+  /* Light Bender (decision D94 A): the CPU kernel's copy with the caustic photon pass, or the one
+   * without it, which renders whenever the pass is off (kernel/photon_caustics_features.h). */
+  static const CPUKernels &get_cpu_kernels(const bool photon_caustics);
+  /* Light Bender (decision D94 A): the scene's Photon Caustics setting, set by
+   * Scene::device_update() before anything is evaluated on the device. Shader evaluation on the CPU
+   * (displacement, the background's importance map, curve shadow transparency, volume density)
+   * takes its kernel copy by it: with the setting off, always the copy without the photon pass.
+   * Path tracing goes by the kernel data's use_photon_caustics (PathTraceWorkCPU::kernels()). */
+  bool photon_caustics_setting = false;
   /* Acquire thread globals for CPU kernel execution. Creates them if needed,
    * and updates all data pointers from the device's kernel globals. */
   virtual vector<ThreadKernelGlobalsCPU> *acquire_cpu_kernel_thread_globals();

@@ -81,9 +81,14 @@ inline void PassAccessorCPU::run_get_pass_kernel_processor_half_rgba(
                                         const BufferParams &buffer_params, \
                                         const Destination &destination) const \
   { \
-    const CPUKernels &kernels = Device::get_cpu_kernels(); \
     KernelFilmConvert kfilm_convert; \
     init_kernel_film_convert(&kfilm_convert, buffer_params, destination); \
+    /* Light Bender (decision D94 A): the kernel's copy with the caustic photon pass only where the \
+     * pass reads photon light kept apart (Noise Threshold with photons, kernel/film/read.h); every \
+     * other read is the copy without the pass, stock's text. */ \
+    const CPUKernels &kernels = Device::get_cpu_kernels( \
+        kfilm_convert.pass_photon_nt_part != PASS_UNUSED || \
+        kfilm_convert.pass_photon_nt_combined != PASS_UNUSED); \
 \
     if (destination.pixels) { \
       run_get_pass_kernel_processor_float(&kfilm_convert, \

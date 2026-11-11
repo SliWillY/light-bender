@@ -12,6 +12,8 @@ set(INC_SYS
 
 set(SRC
   closures.cpp
+  # Light Bender: closures.cpp again, without the caustic photon pass.
+  closures_photon_free.cpp
   globals.cpp
   services.cpp
 )

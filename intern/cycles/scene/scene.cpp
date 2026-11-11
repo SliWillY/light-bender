@@ -179,6 +179,10 @@ void Scene::device_update(Device *device_, Progress &progress)
     device = device_;
   }
 
+  /* Light Bender (decision D94 A): which copy of the CPU kernel evaluates shaders during this
+   * update (Device::photon_caustics_setting). */
+  device->photon_caustics_setting = integrator->get_use_photon_caustics();
+
   const bool print_stats = need_data_update();
   bool kernels_reloaded = false;
 

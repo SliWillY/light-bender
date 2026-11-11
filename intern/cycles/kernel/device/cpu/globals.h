@@ -6,9 +6,13 @@
 
 #pragma once
 
-#include "kernel/integrator/photon_caustics_types.h"
 #include "kernel/types.h"
 #include "kernel/util/profiler.h"
+
+/* Light Bender: after kernel/types.h, which defines the macro (kernel/photon_caustics_features.h). */
+#ifdef __PHOTON_LAYOUT__
+#  include "kernel/integrator/photon_caustics_types.h"
+#endif
 
 #ifdef __OSL__
 #  include "kernel/osl/globals.h"
@@ -94,6 +98,7 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
   unique_ptr<openpgl::cpp::VolumeSamplingDistribution> opgl_volume_sampling_distribution;
 #endif
 
+#ifdef __PHOTON_LAYOUT__
   /* Photon map of the current sample pass, shared by all threads (read only). */
   const KernelPhotonMap *photon_map = nullptr;
   /* The marks of caustic pixels of the current pass (photon_gather_write(), KernelPhotonMap's
@@ -105,6 +110,7 @@ struct ThreadKernelGlobalsCPU : public KernelGlobalsCPU {
    * checks. */
   int photon_nt_bounds[4] = {0, 0, 0, 0};
 
+#endif
  protected:
   Profiler &cpu_profiler_;
 };

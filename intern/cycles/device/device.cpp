@@ -542,11 +542,12 @@ unique_ptr<DeviceQueue> Device::gpu_queue_create()
   return nullptr;
 }
 
-const CPUKernels &Device::get_cpu_kernels()
+const CPUKernels &Device::get_cpu_kernels(const bool photon_caustics)
 {
   /* Initialize CPU kernels once and reuse. */
-  static const CPUKernels kernels;
-  return kernels;
+  static const CPUKernels kernels(true);
+  static const CPUKernels kernels_photon_free(false);
+  return photon_caustics ? kernels : kernels_photon_free;
 }
 
 vector<ThreadKernelGlobalsCPU> *Device::acquire_cpu_kernel_thread_globals()

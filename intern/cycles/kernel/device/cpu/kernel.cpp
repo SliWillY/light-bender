@@ -46,8 +46,18 @@
 #include "kernel/device/cpu/globals.h"
 
 #include "kernel/device/cpu/kernel.h"
-#define KERNEL_ARCH cpu
+/* Light Bender: the photon-free copy of this file (kernel_photon_free.cpp) has entry points of its
+ * own, kernel_cpu_photon_free_*. */
+#ifdef __PHOTON_HUNKS__
+#  define KERNEL_ARCH cpu
+#else
+#  include "kernel/device/cpu/kernel_photon_free.h"
+#  define KERNEL_ARCH cpu_photon_free
+#endif
 #include "kernel/device/cpu/kernel_arch_impl.h"
+
+/* Light Bender: defined once, by the copy with the photon pass. */
+#ifndef __KERNEL_PHOTON_FREE__
 
 CCL_NAMESPACE_BEGIN
 
@@ -85,3 +95,5 @@ void kernel_global_memory_copy(KernelGlobalsCPU *kg,
 }
 
 CCL_NAMESPACE_END
+
+#endif /* !__KERNEL_PHOTON_FREE__ */

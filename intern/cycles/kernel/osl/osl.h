@@ -281,8 +281,12 @@ ccl_device_inline void osl_eval_nodes(KernelGlobals kg,
     sd->P = globals.P;
   }
   else if (globals.Ci) {
+#ifdef __PHOTON_HUNKS__
     flatten_closure_tree(
         kg, sd, CAUSTICS_CUT_VISIBILITY(path_flag, path_visibility), path_flag, globals.Ci);
+#else
+    flatten_closure_tree(kg, sd, path_visibility, path_flag, globals.Ci);
+#endif
   }
 }
 

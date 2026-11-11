@@ -25,6 +25,7 @@
 CCL_NAMESPACE_BEGIN
 
 /* Closure Nodes */
+#ifdef __PHOTON_HUNKS__
 
 /* Light Bender (D63), M3.T8: whether a Glossy, Glass (aniso_metallic false) or Metallic node's
  * reflection lobe is rough for the photon pass (photon_lobe_is_rough()), from its alphas as the
@@ -57,6 +58,7 @@ ccl_device_noinline bool svm_photon_lobe_is_rough(KernelGlobals kg,
   }
   return photon_lobe_is_rough(kg, ax, ay);
 }
+#endif
 
 ccl_device_inline int svm_node_closure_bsdf_skip(int offset, const uint type)
 {
@@ -285,8 +287,12 @@ ccl_device
        * these alphas; the thin wall's reflection has isotropic ones and its own flag below,
        * thin_reflective_caustics). Transmission is cut at any roughness. A no-op otherwise. */
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+#ifdef __PHOTON_HUNKS__
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
                                         photon_lobe_is_rough(kg, alpha_x, alpha_y));
+#else
+                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#endif
       const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 #else
@@ -329,6 +335,7 @@ ccl_device
       }
 
       const bool thin_wall = stack_load(stack, data.thin_wall);
+#ifdef __PHOTON_HUNKS__
 #ifdef __CAUSTICS_TRICKS__
       /* Light Bender (D63), M3.GF (gate review A-n1): the thin wall's reflection gets isotropic
        * alphas, sqr(roughness) (bsdf_thin_glass_setup()), and its class is frozen from those: the
@@ -344,10 +351,12 @@ ccl_device
 #else
       const bool wall_reflective_caustics = reflective_caustics;
 #endif
+#endif
 
       /* Transmission component */
       const float transmission_weight = saturatef(stack_load(stack, data.transmission_weight));
       if (transmission_weight > CLOSURE_WEIGHT_CUTOFF) {
+#ifdef __PHOTON_HUNKS__
         /* Caustic photon pass: smooth thin glass is a transparent closure for non-camera rays
          * (bsdf_thin_glass_transmission_setup()), which the caustics switches would remove with
          * the rest. It stays, so light still goes straight through thin windows; only the
@@ -425,11 +434,18 @@ ccl_device
           bsdf_transparent_setup(sd, fresnel.transmittance * transparent_weight, path_flag);
         }
         else if (wall_reflective_caustics || refractive_caustics) {
+#else
+        if (reflective_caustics || refractive_caustics) {
+#endif
           FresnelThinFilm thinfilm = {thinfilm_thickness, thinfilm_ior};
           if (thin_wall) {
             bsdf_thin_glass_setup(kg,
                                   sd,
+#ifdef __PHOTON_HUNKS__
                                   wall_reflective_caustics,
+#else
+                                  reflective_caustics,
+#endif
                                   refractive_caustics,
                                   {specular_tint, clamped_base_color},
                                   transmission_weight * weight,
@@ -628,6 +644,7 @@ ccl_device
       if (!kernel_data.integrator.caustics_reflective &&
           (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
       {
+#ifdef __PHOTON_HUNKS__
         /* Light Bender (D63), M3.T8: while photons render, a rough lobe stays (its alphas as set
          * up below; svm_photon_lobe_is_rough(), false otherwise). */
         if (!svm_photon_lobe_is_rough(
@@ -635,6 +652,9 @@ ccl_device
         {
           break;
         }
+#else
+        break;
+#endif
       }
 #endif
       ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)bsdf_alloc(
@@ -738,6 +758,7 @@ ccl_device
       if (!kernel_data.integrator.caustics_reflective &&
           (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE))
       {
+#ifdef __PHOTON_HUNKS__
         /* Light Bender (D63), M3.T8: while photons render, a rough lobe stays (its alphas as set
          * up below; svm_photon_lobe_is_rough(), false otherwise). */
         if (!svm_photon_lobe_is_rough(kg,
@@ -749,6 +770,9 @@ ccl_device
         {
           break;
         }
+#else
+        break;
+#endif
       }
 #endif
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -860,17 +884,24 @@ ccl_device
           kg, &offset);
 
 #ifdef __CAUSTICS_TRICKS__
+#ifdef __PHOTON_HUNKS__
       /* Light Bender (D63), M3.T8: while photons render, a rough reflection lobe stays under the
        * cut (its alphas as set up below; photon_lobe_is_rough(), false otherwise); the
        * refraction is cut at any roughness, through the Fresnel tint below. */
       bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
                                   (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#else
+      const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+                                        (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#endif
       const bool refractive_caustics = (kernel_data.integrator.caustics_refractive ||
                                         (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#ifdef __PHOTON_HUNKS__
       if (!reflective_caustics) {
         reflective_caustics = svm_photon_lobe_is_rough(
             kg, stack, bsdf_data.roughness, bsdf_data.anisotropy, bsdf_data.tangent_offset, false);
       }
+#endif
       if (!(reflective_caustics || refractive_caustics)) {
         break;
       }

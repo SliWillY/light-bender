@@ -51,9 +51,18 @@ PathTraceWorkCPU::PathTraceWorkCPU(Device *device,
                                    DeviceScene *device_scene,
                                    const bool *cancel_requested_flag)
     : PathTraceWork(device, film, device_scene, cancel_requested_flag),
-      kernels_(Device::get_cpu_kernels())
+      kernels_photon_(Device::get_cpu_kernels(true)),
+      kernels_photon_free_(Device::get_cpu_kernels(false))
 {
   DCHECK_EQ(device->info.type, DEVICE_CPU);
+}
+
+/* Light Bender (decision D94 A): the kernel's copy with the caustic photon pass while the pass
+ * renders, else the copy without it. */
+const CPUKernels &PathTraceWorkCPU::kernels() const
+{
+  return device_scene_->data.integrator.use_photon_caustics ? kernels_photon_ :
+                                                              kernels_photon_free_;
 }
 
 void PathTraceWorkCPU::init_execution()
@@ -124,6 +133,8 @@ void PathTraceWorkCPU::render_samples_full_pipeline(ThreadKernelGlobalsCPU *kern
                                                     const KernelWorkTile &work_tile,
                                                     const int samples_num)
 {
+  /* Light Bender (decision D94 A): the kernel's copy for this scene. */
+  const CPUKernels &kernels_ = kernels();
   const bool has_bake = device_scene_->data.bake.use;
 
   IntegratorStateCPU integrator_states[2];
@@ -256,6 +267,8 @@ bool PathTraceWorkCPU::zero_render_buffers()
 int PathTraceWorkCPU::adaptive_sampling_converge_filter_count_active(const float threshold,
                                                                      bool reset)
 {
+  /* Light Bender (decision D94 A): the kernel's copy for this scene. */
+  const CPUKernels &kernels_ = kernels();
   const int full_x = effective_buffer_params_.full_x;
   const int full_y = effective_buffer_params_.full_y;
   const int width = effective_buffer_params_.width;
@@ -317,6 +330,8 @@ int PathTraceWorkCPU::adaptive_sampling_converge_filter_count_active(const float
 
 void PathTraceWorkCPU::cryptomatte_postproces()
 {
+  /* Light Bender (decision D94 A): the kernel's copy for this scene. */
+  const CPUKernels &kernels_ = kernels();
   const int width = effective_buffer_params_.width;
   const int height = effective_buffer_params_.height;
 
@@ -339,6 +354,8 @@ void PathTraceWorkCPU::cryptomatte_postproces()
 
 void PathTraceWorkCPU::denoise_volume_guiding_buffers()
 {
+  /* Light Bender (decision D94 A): the kernel's copy for this scene. */
+  const CPUKernels &kernels_ = kernels();
   const int min_x = effective_buffer_params_.full_x;
   const int min_y = effective_buffer_params_.full_y;
   const int max_x = effective_buffer_params_.width + min_x;
@@ -482,6 +499,8 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
                                     vector<KernelPhoton> &photons,
                                     int &r_paths_kept)
 {
+  /* Light Bender (decision D94 A): the kernel's copy for this scene. */
+  const CPUKernels &kernels_ = kernels();
   /* Fixed chunks, appended in chunk order: the result does not depend on the number of threads or
    * on scheduling. The chunks are traced in waves, so that a pass that stores more than
    * max_photons keeps the photons of its first chunks that fit (its first paths, as on the GPU)

@@ -16,6 +16,7 @@
 #include "util/math_fast.h"
 
 CCL_NAMESPACE_BEGIN
+#ifdef __PHOTON_HUNKS__
 
 /* Caustic photon pass (M3.T8, D67): whether a reflection lobe with alphas ax, ay (as its setup
  * leaves them) is rough, i.e. of roughness T or more: sat(ax) * sat(ay) >= T^4, ties counting as
@@ -41,6 +42,7 @@ ccl_device_inline bool photon_lobe_is_rough(KernelGlobals kg, const float ax, co
   return false;
 #endif
 }
+#endif
 
 enum MicrofacetType {
   BECKMANN,
@@ -142,12 +144,14 @@ struct MicrofacetBsdf {
   /* Fresnel model to apply, as well as the extra data for it.
    * For NONE and DIELECTRIC, no extra storage is needed, so the pointer is nullptr for them. */
   int fresnel_type;
+#ifdef __PHOTON_HUNKS__
   /* Light Bender (D63), M3.T8: 1 if the reflection lobe is rough for the photon pass
    * (photon_lobe_is_rough()), frozen when the shader's evaluation ends
    * (photon_closures_freeze_rough()), so that Filter Glossy's later blur doesn't change it. Only
    * written and read while photons render with the threshold; it takes padding that the struct
    * has anyway, before the pointer. */
   int photon_rough;
+#endif
   ccl_private void *fresnel;
 
   float3 T;
@@ -1602,9 +1606,13 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
   /* Light Bender (D63), M3.T8: while photons render, a rough coat stays under the cut
    * (photon_lobe_is_rough(); no-op otherwise). */
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
+#ifdef __PHOTON_HUNKS__
                                     (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
                                     photon_lobe_is_rough(
                                         kg, sqr(coat.roughness), sqr(coat.roughness)));
+#else
+                                    (ray_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
+#endif
 #else
   const bool reflective_caustics = true;
 #endif
@@ -1647,6 +1655,7 @@ ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
   return (1.0f - coat.tint * (1.0f - albedo)) * coat.weight;
 }
 
+#ifdef __PHOTON_HUNKS__
 /* Caustic photon pass (M3.T8): whether a microfacet closure's reflection lobe can be kept apart
  * from its transmission by the cut. Reflection-only closures can; a glass closure only with the
  * generalized Schlick Fresnel, whose tint the cut sets to keep the reflection only (SVM's Glass
@@ -1704,4 +1713,5 @@ ccl_device_inline bool photon_closure_is_rough(KernelGlobals kg,
 #endif
 }
 
+#endif
 CCL_NAMESPACE_END
