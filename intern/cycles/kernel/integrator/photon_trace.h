@@ -549,6 +549,48 @@ CCL_NAMESPACE_BEGIN
 /* Upper bound on surface interactions along one photon path, transparent ones included. */
 #define PHOTON_MAX_PATH_STEPS 1024
 
+/* The origin of a photon's next ray (M3.6.T3 item 4; M3.6.T0's F2). Stock's
+ * integrate_surface_ray_offset() tests whether the ray from the float-rounded hit point P still
+ * passes through P's own triangle. Where it doesn't, it moves P along sd->Ng, the side the path
+ * arrived from, by up to 256 float steps per axis (ray_offset()). A refracted ray then starts on
+ * the wrong side and crosses the surface once more. A camera path only loses sharpness by that
+ * (glass weighs 1 per crossing), but a photon's power takes 1/eta^2 per refraction, so an
+ * unpaired crossing gives x0.44 or x2.25. The test fails about never near the origin and often
+ * far from it: stored power x1.08 at 10 km, x1.32 at 30 km (M3.6.T2).
+ *
+ * A photon's ray is moved to the side it leaves by instead, and by 16 steps: stock's 256 are
+ * 0.5 m at 30 km. Where stock's test passes, P is unchanged, as in stock. */
+#define PHOTON_RAY_OFFSET_STEPS 16.0f
+
+ccl_device_inline float3 photon_ray_offset_steps(const float3 P, const float3 Ng)
+{
+  /* ray_offset() with PHOTON_RAY_OFFSET_STEPS in place of its 256. */
+  const float int_scale = PHOTON_RAY_OFFSET_STEPS;
+  const int3 of_i = make_int3(
+      (int)(int_scale * Ng.x), (int)(int_scale * Ng.y), (int)(int_scale * Ng.z));
+  const float3 p_i = make_float3(
+      __int_as_float(__float_as_int(P.x) + ((P.x < 0) ? -of_i.x : of_i.x)),
+      __int_as_float(__float_as_int(P.y) + ((P.y < 0) ? -of_i.y : of_i.y)),
+      __int_as_float(__float_as_int(P.z) + ((P.z < 0) ? -of_i.z : of_i.z)));
+  const float origin = 1.0f / 32.0f;
+  const float float_scale = int_scale / (256.0f * 65536.0f);
+  return make_float3(fabsf(P.x) < origin ? P.x + float_scale * Ng.x : p_i.x,
+                     fabsf(P.y) < origin ? P.y + float_scale * Ng.y : p_i.y,
+                     fabsf(P.z) < origin ? P.z + float_scale * Ng.z : p_i.z);
+}
+
+ccl_device_inline float3 photon_surface_ray_offset(KernelGlobals kg,
+                                                   const ccl_private ShaderData *sd,
+                                                   const float3 P,
+                                                   const float3 D)
+{
+  const float3 stock = integrate_surface_ray_offset(kg, sd, P, D);
+  if (stock.x == P.x && stock.y == P.y && stock.z == P.z) {
+    return stock;
+  }
+  return photon_ray_offset_steps(P, (dot(D, sd->Ng) >= 0.0f) ? sd->Ng : -sd->Ng);
+}
+
 #ifdef __KERNEL_OPTIX__
 /* The photon trace on OptiX (kernel/device/optix/kernel_photon.cu): one ray generation thread per
  * photon path, which appends its photons to the batch's output with their keys
@@ -5246,7 +5288,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
 #endif
       const bool moved = len_squared(sd.P - pc->P) > 1e-9f;
-      ray.P = moved ? pc->P : integrate_surface_ray_offset(kg, &sd, pc->P, pc->D);
+      ray.P = moved ? pc->P : photon_surface_ray_offset(kg, &sd, pc->P, pc->D);
       ray.D = pc->D;
       /* From another place the photon may hit the same polygon again, but not the surface it
        * comes out on: that is the portal at the other end, which the camera path hits as its
@@ -5316,7 +5358,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const int prim = sd.prim;
     const bool transparent = (label & LABEL_TRANSPARENT);
     const float3 D = normalize(wo);
-    const float3 next_P = transparent ? P : integrate_surface_ray_offset(kg, &sd, P, D);
+    const float3 next_P = transparent ? P : photon_surface_ray_offset(kg, &sd, P, D);
 
     /* At the photon's first scattering vertex camera paths connect to the light: a Soft Falloff
      * light and a shader that isn't constant are evaluated there, and if the light's ray
