@@ -11,7 +11,15 @@
 
 /* Light Bender: after kernel/types.h, which defines the macro (kernel/photon_caustics_features.h). */
 #ifdef __PHOTON_LAYOUT__
-#  include "kernel/integrator/photon_caustics_types.h"
+/* The copy without the photon pass needs the pointer's type only. Without the header its
+ * translation unit keeps stock's order of definitions (the header brings util/hash.h forward) and
+ * holds no photon function (checkpoint0/suite/tools/check_stock_tu.py compares the two). */
+CCL_NAMESPACE_BEGIN
+struct KernelPhotonMap;
+CCL_NAMESPACE_END
+#  ifndef __KERNEL_PHOTON_FREE__
+#    include "kernel/integrator/photon_caustics_types.h"
+#  endif
 #endif
 
 #ifdef __OSL__
