@@ -564,10 +564,46 @@ CCL_NAMESPACE_BEGIN
  * neighbouring triangle that the rounding of P put in its way. Steps along the normal (stock's
  * 256, or 16 to the leaving side) move the ray sideways: a float step is 2 mm at 30 km and far
  * coarser in x and y than in z there, so 16 of them shift a ray by up to 3 cm and a glass
- * sphere's focus by 7 mm. Where stock's test passes, P is unchanged, as in stock. */
+ * sphere's focus by 7 mm. Where stock's test passes, P is unchanged, as in stock. A float step
+ * here is that of the largest coordinate of P and of the triangle left
+ * (photon_ray_start_size()). */
 #define PHOTON_RAY_START_STEPS 2.0f
 /* A grazing ray starts at most this many times further along. */
 #define PHOTON_RAY_START_MAX_SLOPE 32.0f
+
+/* The size whose float step sizes a photon's ray start where stock's self test fails: the largest
+ * coordinate of P and of the triangle's vertices in world space (M3.6.T3F item 6). A ray's
+ * crossing of a triangle is computed from the triangle's vertices, so it is right only to their
+ * float step. On a large triangle near the origin (a tilted water plane of 40 m to 4 km through
+ * it) P's own step, 1e-7 m at 1 m, lay far inside that error, and 2% to 10% of these starts hit
+ * the coplanar neighbour again at t < 1e-5. Far from the origin P and the vertices share a float
+ * step: the start is unchanged there. The vertices are read as stock's test reads them (its
+ * failing branch is a triangle's: stock returns P for every other primitive).
+ *
+ * Out of line (ccl_photon_outline): stock's test fails about never near the origin (148 of 45
+ * million starts on the sphere scene), and with this read inline in photon_surface_ray_offset()
+ * the CPU compiled the whole trace's float math in another order (16% of one pass's photon records
+ * moved by a few float steps); out of line the CPU's photon records are c666f9b8dad's bit for bit
+ * wherever the step is unchanged. */
+ccl_photon_outline float photon_ray_start_size(KernelGlobals kg,
+                                               const ccl_private ShaderData *sd,
+                                               const float3 P)
+{
+  float3 verts[3];
+  if (sd->type == PRIMITIVE_TRIANGLE) {
+    triangle_vertices(kg, sd->object, sd->prim, verts);
+  }
+  else {
+    motion_triangle_vertices(kg, sd->object, sd->prim, sd->time, verts);
+  }
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    const Transform tfm = object_get_transform(kg, sd);
+    verts[0] = transform_point(&tfm, verts[0]);
+    verts[1] = transform_point(&tfm, verts[1]);
+    verts[2] = transform_point(&tfm, verts[2]);
+  }
+  return reduce_max(max(max(fabs(P), fabs(verts[0])), max(fabs(verts[1]), fabs(verts[2]))));
+}
 
 /* Forced inline (M3.6.T3 item 4e), as stock's test is. In the OptiX photon module
  * ccl_device_inline is a hint (device/optix/kernel_photon.cu), and the compiler kept this function
@@ -583,9 +619,7 @@ ccl_device_forceinline float3 photon_surface_ray_offset(KernelGlobals kg,
   if (stock.x == P.x && stock.y == P.y && stock.z == P.z) {
     return stock;
   }
-  /* The float step of P's largest coordinate, 2^(exponent - 23). */
-  const float step = __uint_as_float(__float_as_uint(reduce_max(fabs(P))) & 0x7f800000u) *
-                     1.1920929e-7f;
+  const float step = photon_float_step(photon_ray_start_size(kg, sd, P));
   const float slope = 1.0f / max(fabsf(dot(D, sd->Ng)), 1.0f / PHOTON_RAY_START_MAX_SLOPE);
   return P + D * (PHOTON_RAY_START_STEPS * step * slope);
 }
