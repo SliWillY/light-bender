@@ -199,6 +199,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
   # Light Bender: photon caustics.
   integrator/photon_caustics.h
   integrator/photon_caustics_types.h
+  integrator/photon_time_slab.h
   integrator/photon_trace.h
   integrator/shade_background.h
   integrator/shade_light.h
