@@ -239,6 +239,7 @@ class OptiXDevice : public CUDADevice {
 
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;
+  bool has_photon_camera_kernel() const override;
 
   bool photon_accel_sizes(
       bool instances, int num, size_t &r_output, size_t &r_temp, bool compact) override;

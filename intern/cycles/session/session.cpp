@@ -373,7 +373,8 @@ RenderWork Session::run_update_for_next_iteration()
       /* Time slabs (M3.6.T3 item 7, decision D94 D): decided per frame, from what moves in the
        * scene and whether the camera does. */
       photon_caustics_params.time_slabs = photon_caustics_time_slabs(scene.get(),
-                                                                     photon_caustics_params);
+                                                                     photon_caustics_params) &&
+                                          device->has_photon_camera_kernel();
       if (photon_caustics_params.time_slabs ?
               (!previous_params.time_slabs || reset_scene || !previous_params.use) :
               (previous_params.use && previous_params.time_slabs))

@@ -51,8 +51,20 @@ void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
     CUDADeviceKernel &kernel = kernels_[i];
     const std::string function_name = std::string("kernel_gpu_") +
                                       device_kernel_as_string((DeviceKernel)i);
-    cuda_device_assert(device,
-                       cuModuleGetFunction(&kernel.function, module, function_name.c_str()));
+    if (i == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON) {
+      /* The camera kernel of frames with time slabs is optional: a photon binary without it
+       * renders such frames without slabs (Device::has_photon_camera_kernel()). */
+      if (cuModuleGetFunction(&kernel.function, module, function_name.c_str()) != CUDA_SUCCESS) {
+        kernel.function = nullptr;
+        LOG_WARNING << "Caustic photons: the photon kernels have no " << function_name
+                    << "; motion blur renders without time slabs";
+        continue;
+      }
+    }
+    else {
+      cuda_device_assert(device,
+                         cuModuleGetFunction(&kernel.function, module, function_name.c_str()));
+    }
     if (kernel.function) {
       cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
       if (i == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON ||

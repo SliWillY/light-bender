@@ -224,6 +224,15 @@ class Device {
     return false;
   }
 
+  /* Time slabs of the caustic photon pass (M3.6.T3 item 7): whether the device can start camera
+   * paths in the slab of their photon map. The CPU kernel always can; OptiXDevice needs the photon
+   * binary's camera kernel. Without it the frame renders without slabs, photons and camera alike
+   * (Session::update_scene()). */
+  virtual bool has_photon_camera_kernel() const
+  {
+    return true;
+  }
+
   /* The caustic photon pass's beam estimate on OptiX (PhotonCausticsGPU): acceleration structures
    * over the volume photons. Without `instances` a GAS of `num` custom primitives whose boxes (six
    * floats each, as OptixAabb) are at `input`, with any-hit called once per primitive; with

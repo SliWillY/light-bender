@@ -388,6 +388,13 @@ bool OptiXDevice::has_photon_volume_kernels() const
   return photon_volume_kernels_available_;
 }
 
+bool OptiXDevice::has_photon_camera_kernel() const
+{
+  /* CYCLES_PHOTON_NO_CAMERA_KERNEL, a test setting: as a photon binary without the kernel. */
+  static const bool forced_off = getenv("CYCLES_PHOTON_NO_CAMERA_KERNEL") != nullptr;
+  return !forced_off && kernels.available(DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON);
+}
+
 /* The caustic photon pass's beam estimate (PhotonCausticsGPU::build_volume_accel()). */
 static_assert(sizeof(KernelPhotonAccelInstance) == sizeof(OptixInstance) &&
                   offsetof(KernelPhotonAccelInstance, instance_id) ==
