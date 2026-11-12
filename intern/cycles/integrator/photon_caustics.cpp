@@ -15,6 +15,7 @@
 #include "scene/scene.h"
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
+#include "scene/volume.h"
 
 #include "util/algorithm.h"
 #include "util/hash.h"
@@ -808,8 +809,15 @@ static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData 
 /* Time slabs (M3.6.T3 item 7): what moves during the shutter (PhotonCausticsSceneData::motion_any,
  * motion_receiver). Object::use_motion() and Geometry::has_motion_blur() hold only real motion
  * (Object::update_motion() clears equal steps; a mesh has motion positions only where they
- * differ). A moving object counts as a receiver unless it can't gather: Receive off (no photon
- * is stored on it), or none of its materials has a lobe that gathers. */
+ * differ). A volume moved by its velocity field has neither: it moves if it has a velocity
+ * attribute and a Velocity Scale other than 0, the rule of the kernel's
+ * SD_OBJECT_HAS_VOLUME_MOTION (ObjectManager::device_update_object_transform()).
+ *
+ * A moving object counts as a receiver unless it can't gather: Receive off (no photon is stored
+ * on it or in it), or none of its materials has a surface lobe that gathers and, with Volume
+ * Caustics, none has a volume that scatters, where the beam estimate gathers (M3.6.T3F item 4: a
+ * moving fog object or smoke puff read dark over its sweep, as a moving floor did before the
+ * slabs). */
 static void photon_caustics_motion(const Scene *scene,
                                    const PhotonCausticsParams &params,
                                    PhotonCausticsSceneData &data)
@@ -821,7 +829,10 @@ static void photon_caustics_motion(const Scene *scene,
   }
   for (const Object *object : scene->objects) {
     const Geometry *geom = object->get_geometry();
-    if (!(object->use_motion() || geom->has_motion_blur())) {
+    const bool velocity_motion = geom->is_volume() &&
+                                 geom->attributes.find(ATTR_STD_VOLUME_VELOCITY) != nullptr &&
+                                 static_cast<const Volume *>(geom)->get_velocity_scale() != 0.0f;
+    if (!(object->use_motion() || geom->has_motion_blur() || velocity_motion)) {
       continue;
     }
     data.motion_any = true;
@@ -829,8 +840,11 @@ static void photon_caustics_motion(const Scene *scene,
       continue;
     }
     for (const Node *node : geom->get_used_shaders()) {
-      const float roughness = static_cast<const Shader *>(node)->photon_gather_roughness;
-      if (roughness >= 0.0f && !photon_caustics_roughness_sharp(roughness, params.rough_threshold))
+      const Shader *shader = static_cast<const Shader *>(node);
+      const float roughness = shader->photon_gather_roughness;
+      if ((roughness >= 0.0f &&
+           !photon_caustics_roughness_sharp(roughness, params.rough_threshold)) ||
+          (params.use_volume && shader->has_volume_scatter))
       {
         data.motion_receiver = true;
         break;
