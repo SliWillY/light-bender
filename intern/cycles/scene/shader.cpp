@@ -114,6 +114,7 @@ Shader::Shader() : Node(get_node_type())
   has_volume_scatter = false;
   photon_cast_roughness = 0.0f;
   photon_sharp_roughness = 0.0f;
+  photon_gather_roughness = FLT_MAX;
 
   emission_estimate = zero_float3();
   emission_sampling = EMISSION_SAMPLING_NONE;
@@ -683,6 +684,100 @@ static void shader_graph_photon_roughness(ShaderGraph *graph,
   }
 }
 
+/* A microfacet lobe's roughness for Shader::photon_gather_roughness: as
+ * shader_node_photon_lobe_roughness(), but FLT_MAX where that can't tell (a linked roughness or
+ * anisotropy), since such a lobe may gather. */
+static float shader_node_photon_gather_roughness(ShaderNode *node,
+                                                 const char *roughness_name,
+                                                 const char *anisotropy_name,
+                                                 const bool aniso_metallic)
+{
+  const ShaderInput *roughness = node->input(roughness_name);
+  const ShaderInput *anisotropy = anisotropy_name ? node->input(anisotropy_name) : nullptr;
+  if (roughness == nullptr || roughness->link || (anisotropy && anisotropy->link)) {
+    return FLT_MAX;
+  }
+  return shader_node_photon_lobe_roughness(node, roughness_name, anisotropy_name, aniso_metallic);
+}
+
+/* Whether a Principled BSDF input that weighs a lobe is 1 for certain (unlinked, at least 1). */
+static bool shader_node_photon_weight_full(ShaderNode *node, const char *name)
+{
+  const ShaderInput *input = node->input(name);
+  return input && !input->link && node->get_float(input->socket_type) >= 1.0f;
+}
+
+/* Caustic photon pass (M3.6.T3 item 7): Shader::photon_gather_roughness, over the closures
+ * reaching the graph's Surface output. Call after finalize(). By node type, as
+ * shader_graph_photon_roughness(); every node it doesn't know counts as one that gathers. */
+static float shader_graph_photon_gather_roughness(ShaderGraph *graph)
+{
+  float gather_roughness = -1.0f;
+  vector<ShaderNode *> todo;
+  ShaderNodeSet done;
+  const ShaderInput *surface = graph->output()->input("Surface");
+  if (surface->link) {
+    todo.push_back(surface->link->parent);
+  }
+  while (!todo.empty()) {
+    ShaderNode *node = todo.back();
+    todo.pop_back();
+    if (!done.insert(node).second) {
+      continue;
+    }
+    const NodeType *type = node->type;
+    if (type == MixClosureNode::get_node_type() || type == AddClosureNode::get_node_type() ||
+        type == EmissionNode::get_node_type() || type == BackgroundNode::get_node_type() ||
+        type == HoldoutNode::get_node_type() || type == TransparentBsdfNode::get_node_type())
+    {
+      /* No lobe of their own. */
+    }
+    else if (type == GlassBsdfNode::get_node_type() ||
+             type == RefractionBsdfNode::get_node_type())
+    {
+      gather_roughness = max(
+          gather_roughness,
+          shader_node_photon_gather_roughness(node, "Roughness", nullptr, false));
+    }
+    else if (type == GlossyBsdfNode::get_node_type() || type == MetallicBsdfNode::get_node_type())
+    {
+      gather_roughness = max(gather_roughness,
+                             shader_node_photon_gather_roughness(
+                                 node,
+                                 "Roughness",
+                                 "Anisotropy",
+                                 type == MetallicBsdfNode::get_node_type()));
+    }
+    else if (type == PrincipledBsdfNode::get_node_type()) {
+      /* The diffuse or subsurface base is gone only under full Metallic or Transmission; sheen is
+       * a diffuse-like lobe. */
+      if (!(shader_node_photon_weight_full(node, "Metallic") ||
+            shader_node_photon_weight_full(node, "Transmission Weight")) ||
+          shader_node_photon_weight(node, "Sheen Weight"))
+      {
+        return FLT_MAX;
+      }
+      gather_roughness = max(
+          gather_roughness,
+          shader_node_photon_gather_roughness(node, "Roughness", "Anisotropic", true));
+      if (shader_node_photon_weight(node, "Coat Weight")) {
+        gather_roughness = max(
+            gather_roughness,
+            shader_node_photon_gather_roughness(node, "Coat Roughness", nullptr, false));
+      }
+    }
+    else {
+      return FLT_MAX;
+    }
+    for (const ShaderInput *input : node->inputs) {
+      if (input->link && input->type() == SocketType::CLOSURE) {
+        todo.push_back(input->link->parent);
+      }
+    }
+  }
+  return gather_roughness;
+}
+
 void ShaderManager::device_update_pre(Device * /*device*/,
                                       DeviceScene *dscene,
                                       Scene *scene,
@@ -758,6 +853,7 @@ void ShaderManager::device_update_pre(Device * /*device*/,
                                     use_osl(),
                                     shader->photon_cast_roughness,
                                     shader->photon_sharp_roughness);
+      shader->photon_gather_roughness = shader_graph_photon_gather_roughness(shader->graph.get());
     }
 
     if (shader->reference_count()) {

@@ -143,6 +143,14 @@ class Shader : public Node {
    * both are 0, as for a shader that can make caustics. */
   float photon_cast_roughness;
   float photon_sharp_roughness;
+  /* Caustic photon pass (M3.6.T3 item 7, time slabs), set with them: the highest roughness of the
+   * surface's lobes, for "can a surface with this shader gather photons": FLT_MAX with any lobe
+   * that gathers at every threshold or can't be told (diffuse, subsurface, sheen, hair, toon, OSL
+   * scripts, a linked roughness or weight, any other closure), -1 without a BSDF (emission,
+   * transparent, holdout, no surface). A surface gathers where this is not sharp
+   * (photon_caustics_roughness_sharp()): the rough rule's lobes at or above the threshold gather.
+   * Until the first compile FLT_MAX, as for a shader that can gather. */
+  float photon_gather_roughness;
 
   float3 emission_estimate;
   EmissionSampling emission_sampling;

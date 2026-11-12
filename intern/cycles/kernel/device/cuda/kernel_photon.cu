@@ -49,6 +49,13 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
 
 #  include "kernel/integrator/shade_surface.h"
 
+/* The camera kernel of frames with time slabs (integrator_init_from_camera_photon, below). */
+#  ifndef __KERNEL_CUDA_PHOTON_COOP__
+#    include "kernel/device/gpu/work_stealing.h"
+
+#    include "kernel/integrator/init_from_camera.h"
+#  endif
+
 /* --------------------------------------------------------------------------------------------
  * The surface gather of the CUDA photon kernels. integrate_surface_photon_gather() hands every
  * gathering camera vertex to photon_gather_cuda():
@@ -1430,6 +1437,61 @@ ccl_gpu_kernel_postfix
 
 /* The other photon kernels, in the main photon binary only. */
 #  ifndef __KERNEL_CUDA_PHOTON_COOP__
+
+/* --------------------------------------------------------------------------------------------
+ * The start of camera paths in frames with time slabs (M3.6.T3 item 7, decision D94 D;
+ * photon_time_slab_of_index()): integrator_init_from_camera() as the main binary's kernel of the
+ * same name compiles it (kernel/device/gpu/kernel.h), with the photon pass, so that a sample's time
+ * lies in the slab of the photon map it gathers from (photon_camera_time_rand()).
+ * OptiXDeviceQueue::enqueue() runs it instead of that kernel while the render call's maps have
+ * slabs (PhotonCausticsGPU::use_maps()), and only then: the main binary's camera kernel holds no
+ * slab code, so every other frame starts its samples in the same code as before. */
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_init_from_camera_photon,
+                             ccl_global KernelWorkTile *tiles,
+                             const int num_tiles,
+                             ccl_global float *render_buffer,
+                             const int max_tile_work_size,
+                             const ccl_global int *path_index_array,
+                             const int num_active_paths)
+{
+  const int work_index = ccl_gpu_global_id_x();
+
+  if (tiles) {
+    if (work_index >= max_tile_work_size * num_tiles) {
+      return;
+    }
+
+    const int tile_index = work_index / max_tile_work_size;
+    const int tile_work_index = work_index - tile_index * max_tile_work_size;
+
+    const ccl_global KernelWorkTile *tile = &tiles[tile_index];
+
+    if (tile_work_index >= tile->work_size) {
+      return;
+    }
+
+    const int state = tile->path_index_offset + tile_work_index;
+
+    uint x, y, sample;
+    ccl_gpu_kernel_call(get_work_pixel(tile, tile_work_index, &x, &y, &sample));
+
+    ccl_gpu_kernel_call(
+        integrator_init_from_camera(nullptr, state, tile, render_buffer, x, y, sample));
+  }
+  else {
+    if (work_index >= num_active_paths) {
+      return;
+    }
+
+    const int state = (path_index_array) ? path_index_array[work_index] : work_index;
+
+    ccl_gpu_kernel_call(
+        integrator_init_from_camera(nullptr, state, nullptr, render_buffer, 0, 0, 0));
+  }
+}
+ccl_gpu_kernel_postfix
 
 /* Threads per block of every kernel here (CUDADeviceKernels::load_photon() launches them so). */
 #    define PHOTON_GPU_BLOCK_SIZE 256

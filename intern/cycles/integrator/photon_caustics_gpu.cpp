@@ -2499,6 +2499,9 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   }
 
   KernelPhotonMap map = entry->map;
+  /* Time slabs: the slab of the pass (the one the entry was traced in: a frame's slabs don't
+   * change within a cache generation). */
+  PhotonCausticsPass::set_map_time_slab(map, emit);
   /* The grid serves gathers up to the radius it was built for (cells of twice that), the beam's
    * acceleration structure those up to the radius its boxes are grown by. */
   const bool grid_serves = entry->num_surface == 0 || radius <= entry->radius;
@@ -3574,6 +3577,14 @@ void PhotonCausticsGPU::use_maps(const int first_sample,
   }();
   int use_coop = (coop_binary >= 0) ? int(coop_binary != 0) : int(interactive);
   device_->const_copy_to("photon_coop", &use_coop, sizeof(use_coop));
+  /* Time slabs (M3.6.T3 item 7): where the call's maps have slabs, its camera paths start in the
+   * photon binary's camera kernel, which draws a sample's time in the slab of its map
+   * (OptiXDeviceQueue::enqueue()). A frame's passes all have slabs or none. */
+  int use_camera = 0;
+  for (int i = 0; i < num_maps_; i++) {
+    use_camera |= int(maps_.data()[i].time_slab_width > 0.0f);
+  }
+  device_->const_copy_to("photon_camera", &use_camera, sizeof(use_camera));
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);
   KernelPhotonMapsGPU &table = *maps_table_.data();
@@ -3727,6 +3738,11 @@ void PhotonCausticsGPU::build_volume(const device_ptr order,
 
 void PhotonCausticsGPU::clear_map()
 {
+  if (map_pointer_set_) {
+    /* Time slabs: camera paths start in the main binary's kernel again. */
+    int use_camera = 0;
+    device_->const_copy_to("photon_camera", &use_camera, sizeof(use_camera));
+  }
   if (map_pointer_set_) {
     maps_table_.data()->num_maps = 0;
     queue_->copy_to_device(maps_table_);

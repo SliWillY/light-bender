@@ -445,7 +445,63 @@ struct KernelPhotonMap {
    * paths), never from photon values. A kept sample's photon light counts w times, divided by the
    * pixel's sum of w (photon_nt_write()). Set by the host for every map; 1 at Photons paths. */
   float nt_weight = 1.0f;
+  /* Time slabs (M3.6.T3 item 7, decision D94 D; photon_time_slab_of_index()): the slab of the shutter that
+   * the map's pass shares with the camera samples that gather from it, as its start and width in
+   * the shutter's random number; width 0 without slabs (a camera sample then keeps its own time).
+   * The same two numbers as its pass's KernelPhotonEmit. */
+  float time_slab_start = 0.0f;
+  float time_slab_width = 0.0f;
 };
+
+/* Time slabs for motion blur (M3.6.T3 item 7, decision D94 D; Light Bender (D63) on the camera's
+ * side, docs/lead/stock-changes.md). Without them every photon and every camera sample draws its
+ * own time in the shutter (decision D42), so a pass's map holds the caustic averaged over the
+ * shutter while a camera sample sees the scene at one instant: wrong where the two must agree (a
+ * receiver that moves, a camera that follows a moving caustic). With slabs, pass k's photons and
+ * the camera samples that gather from its map draw their times in one slab of the shutter: the
+ * random number that reads the shutter table is start + rand x width instead of rand.
+ *
+ * The slabs halve as the passes double: slab index 0 and 1 are the whole shutter, indices
+ * 2^l .. 2^(l + 1) - 1 are the 2^l slabs of width 1 / 2^l, each once, in bit-reversed order, so
+ * any number of passes covers the shutter about evenly, and exactly at powers of two. A pass's
+ * slab index is its number from 0. With Noise Threshold's probe test (PHOTON_NT_*) the kept
+ * passes and the probe passes each take their own sequence, by their rank among the kept passes
+ * and among the probes: in one sequence the probes, every 16th index, would all fall in one
+ * sixteenth of the shutter, which no kept sample would then ever see.
+ *
+ * The host decides per frame whether slabs are on (photon_caustics_time_slabs()) and sets each
+ * pass's slab in its KernelPhotonEmit and KernelPhotonMap (PhotonCausticsPass::time_slab()), so
+ * the kernels only read two floats: the photons in photon_time_sample(), the camera in
+ * photon_camera_time_rand() (kernel/integrator/photon_time_slab.h). */
+ccl_device_inline void photon_time_slab_of_index(const uint index,
+                                                 ccl_private float *r_start,
+                                                 ccl_private float *r_width)
+{
+  if (index < 2u) {
+    *r_start = 0.0f;
+    *r_width = 1.0f;
+    return;
+  }
+  uint l = 0;
+  while ((2u << l) <= index) {
+    l++;
+  }
+  const uint n = 1u << l;
+  const uint j = index - n;
+  uint r = 0;
+  for (uint b = 0; b < l; b++) {
+    r = (r << 1) | ((j >> b) & 1u);
+  }
+  /* Exact in float: powers of two. */
+  *r_width = 1.0f / float(n);
+  *r_start = float(r) / float(n);
+}
+
+/* The shutter's random number of a photon or camera sample inside a slab. */
+ccl_device_inline float photon_time_slab_rand(const float start, const float width, const float rand)
+{
+  return fminf(start + rand * width, 0.99999994f);
+}
 
 /* Noise Threshold with caustic photons, the probe test (Light Bender (D63), M3.STF; design
  * M3.ST to M3.ST-D, docs/progress.md). One sample in PHOTON_NT_PERIOD, the one whose index from the
@@ -598,15 +654,15 @@ ccl_device_inline const ccl_global KernelPhotonMap *photon_gpu_map(
  * (kernel/device/optix/kernel_photon.cu) and a constant in the CUDA photon kernels
  * (kernel/device/cuda/kernel_photon.cu). */
 #if defined(__KERNEL_OPTIX__)
-#  define photon_kernel_map(kg, state) \
-    photon_gpu_map((const ccl_global KernelPhotonMapsGPU *)kernel_params.photon_map, \
-                   INTEGRATOR_STATE(state, path, sample))
+#  define photon_kernel_map_of_sample(kg, sample) \
+    photon_gpu_map((const ccl_global KernelPhotonMapsGPU *)kernel_params.photon_map, sample)
 #elif defined(__KERNEL_CUDA_PHOTON__)
-#  define photon_kernel_map(kg, state) \
-    photon_gpu_map(kernel_photon_maps, INTEGRATOR_STATE(state, path, sample))
+#  define photon_kernel_map_of_sample(kg, sample) photon_gpu_map(kernel_photon_maps, sample)
 #else
-#  define photon_kernel_map(kg, state) ((kg)->photon_map)
+#  define photon_kernel_map_of_sample(kg, sample) ((kg)->photon_map)
 #endif
+#define photon_kernel_map(kg, state) \
+  photon_kernel_map_of_sample(kg, INTEGRATOR_STATE(state, path, sample))
 
 /* The beam estimate on the GPU (photon_beam_trace()): the SBT offset of the photon beam's hit group
  * from OptiX's first hit group (PG_HIT_PHOTON_BEAM - PG_HITD, checked in device/optix). The beam's
@@ -814,6 +870,10 @@ struct KernelPhotonEmit {
   const float *mesh_cdf = nullptr;
   /* Pass number, starting at 1. */
   uint pass = 0;
+  /* Time slabs (M3.6.T3 item 7, photon_time_slab_of_index()): the pass's slab of the shutter, as in its
+   * KernelPhotonMap; width 0 without slabs (photon_time_sample()). */
+  float time_slab_start = 0.0f;
+  float time_slab_width = 0.0f;
   /* Seed for the random numbers of this pass. */
   uint seed = 0;
   /* 1 / number of photon paths emitted in this pass. */

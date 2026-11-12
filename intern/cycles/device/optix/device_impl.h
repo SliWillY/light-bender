@@ -130,6 +130,9 @@ class OptiXDevice : public CUDADevice {
   OptixModule photon_module = nullptr;
   OptixModule photon_lean_module = nullptr;
   bool use_photon_shading = false;
+  /* Time slabs (M3.6.T3 item 7): the render call's camera paths start in the CUDA photon binary's
+   * camera kernel (PhotonCausticsGPU::use_maps(), photon_const_copy_to()). */
+  bool use_photon_camera = false;
   /* Volume Caustics: the module with the beam estimate, and whether volume shading runs there. */
   OptixModule photon_volume_module = nullptr;
   bool use_photon_volume_shading = false;

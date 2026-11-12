@@ -91,6 +91,13 @@ struct PhotonCausticsSceneData {
    * a volume object (photon_caustics_volumes()). */
   vector<bool> light_in_volume;
   vector<bool> mesh_in_volume;
+  /* Time slabs (M3.6.T3 item 7, decision D94 D; photon_caustics_time_slabs()), with motion blur
+   * on: whether any object moves or deforms during the shutter, and whether one of them can
+   * receive caustics (Receive on, and a material with a lobe that gathers photons,
+   * Shader::photon_gather_roughness). Lamps and the world have no motion within a frame in
+   * Cycles. */
+  bool motion_any = false;
+  bool motion_receiver = false;
 };
 
 /* Settings of the caustic photon pass. */
@@ -125,6 +132,10 @@ struct PhotonCausticsParams {
    * the rule without it, as while surface Path Guiding is on (Integrator::
    * get_photon_caustics_params()). */
   float rough_threshold = 0.0f;
+  /* Time slabs (decision D94 D): in this frame pass k's photons and the camera samples that
+   * gather them draw their times in one slab of the shutter (photon_time_slab_of_index()). Set by
+   * the session from the scene and the camera (photon_caustics_time_slabs()). */
+  bool time_slabs = false;
   /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
   PhotonCausticsSceneData scene;
   /* The photon map cache's generation (Session::run_update_for_next_iteration()): a new one
@@ -316,6 +327,15 @@ struct PhotonCancelCheck {
  * a caster, that no photon is aimed. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
+/* Time slabs (M3.6.T3 item 7, decision D94 D), once per frame and again when the scene or the
+ * camera changes: on only with motion blur, and where a pass's time-averaged photon map can be
+ * wrong for a camera sample's instant: a moving object can receive caustics, or the camera moves
+ * while any object moves (a caster, a mesh emitter, a receiver, anything that shadows photons).
+ * Every other frame keeps a time of its own per photon and per camera sample (decision D42),
+ * with less noise in moving caustics. Off with a rolling shutter, a custom camera and while
+ * baking, whose samples can't follow a slab. Call after the scene's device update. */
+bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params);
+
 /* Radius Mode Auto: the first pass's gather radius is Detail times the median pixel footprint of
  * the first pass's first PHOTON_AUTO_RADIUS_MAX_SURFACE surface photons (in path order, among its
  * first PHOTON_AUTO_RADIUS_MAX_RECORDS photons) that lie in the image: the same photons on the CPU
@@ -362,6 +382,13 @@ class PhotonCausticsPass {
    * sample index and the scene's seed (KernelIntegrator::seed), so a different seed or animated
    * seed gives independent photon maps. */
   KernelPhotonEmit emit_params(int pass, int sample, uint scene_seed, int num_paths) const;
+
+  /* Time slabs: the slab of the shutter of pass `pass` (starting at 1) as its start and width in
+   * the shutter's random number, width 0 in a frame without slabs (KernelPhotonEmit and
+   * KernelPhotonMap::time_slab_start, time_slab_width; emit_params() sets the emission's). With
+   * Noise Threshold's probe test the kept passes and the probe passes each take the slab sequence
+   * by their own rank (photon_time_slab_of_index()). */
+  void time_slab(int pass, float &r_start, float &r_width) const;
 
   /* Radius of pass `pass`, with Radius Mode Fixed; with a first radius `first_radius`. */
   static float pass_radius(const PhotonCausticsParams &params, int pass);
@@ -457,6 +484,17 @@ class PhotonCausticsPass {
   {
     kernel_map_.nt_weight = weight;
   }
+  /* Time slabs: the slab of the pass of `emit` for the camera samples that gather from `map`, or
+   * from the map built last. */
+  static void set_map_time_slab(KernelPhotonMap &map, const KernelPhotonEmit &emit)
+  {
+    map.time_slab_start = emit.time_slab_start;
+    map.time_slab_width = emit.time_slab_width;
+  }
+  void set_time_slab(const KernelPhotonEmit &emit)
+  {
+    set_map_time_slab(kernel_map_, emit);
+  }
 
  private:
   vector<int> light_ids_;
@@ -467,6 +505,10 @@ class PhotonCausticsPass {
   vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;
   bool casters_selected_ = false;
+  /* Time slabs: PhotonCausticsParams::time_slabs, and whether Noise Threshold's probe test runs
+   * (the film has PASS_PHOTON_NT), for time_slab(). */
+  bool time_slabs_ = false;
+  bool nt_probes_ = false;
   /* Intensity (PhotonCausticsParams), before a pass's scale (build()). */
   float intensity_ = 1.0f;
   /* PhotonCausticsParams::interactive: the gather cap of the maps build() builds. */

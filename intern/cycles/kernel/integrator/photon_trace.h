@@ -31,10 +31,10 @@
  * emissive triangles whose material has Emit Photons on, and are stored only on objects that
  * receive, with Casters: All and Selected (decision D62): the light of an unticked emitter, and
  * the caustics on an object with Receive off, drop out, as with the caustics cut alone. With
- * Casters: Selected all photons aim at the casters, and only light that has left a caster
- * surface by a glossy, transmission or transparent bounce is stored: what a caster scatters
- * diffusely makes no caustics in that mode. So a caster that a ticked light reaches only
- * indirectly (via a wall or an unticked mirror) gets no caustic in that mode.
+ * Casters: Selected photons aim with the same share as with All (M3.6.T3 item 6, decision D94 B),
+ * and only light that has left a caster surface by a glossy, transmission or transparent bounce
+ * is stored: what a caster scatters diffusely makes no caustics in that mode. The unaimed share
+ * carries the light that reaches a caster indirectly (off a wall, through fog or a ray portal).
  *
  * Photons use Cycles' own shading (shader_setup_from_ray, surface_shader_eval) and closure
  * sampling, so they see the same materials as camera paths, including dispersion: like a camera
@@ -935,7 +935,8 @@ ccl_device_inline uint photon_rng_bounce(const int bounce, const uint dimension)
 /* The photon's time (decision D42): with motion blur on, drawn once from the camera's shutter
  * distribution, the table camera_sample() reads, and with rolling shutter for a row picked
  * uniformly, by camera_sample()'s formula: over all photons, the frame's mix of times. Without
- * motion blur 0.5, as for camera rays. */
+ * motion blur 0.5, as for camera rays. In frames with time slabs (decision D94 D) the pass's
+ * photons draw it inside the pass's slab of the shutter. */
 ccl_device_inline float photon_time_sample(KernelGlobals kg,
                                            const ccl_private KernelPhotonEmit *emit,
                                            const uint photon_index)
@@ -944,8 +945,14 @@ ccl_device_inline float photon_time_sample(KernelGlobals kg,
     return 0.5f;
   }
   const float2 rand = photon_rng_2D(emit, photon_index, PHOTON_RNG_TIME);
+  /* Time slabs (M3.6.T3 item 7, photon_time_slab_of_index()): inside the pass's slab of the
+   * shutter, which the camera samples that gather this pass's map share. */
+  const float rand_time = (emit->time_slab_width > 0.0f) ?
+                              photon_time_slab_rand(
+                                  emit->time_slab_start, emit->time_slab_width, rand.x) :
+                              rand.x;
   float time = lookup_table_read(
-      kg, rand.x, kernel_data.cam.shutter_table_offset, SHUTTER_TABLE_SIZE);
+      kg, rand_time, kernel_data.cam.shutter_table_offset, SHUTTER_TABLE_SIZE);
   if (kernel_data.cam.rolling_shutter_type) {
     const int height = kernel_data.cam.height;
     const int y = min(int(rand.y * float(height)), height - 1);
@@ -1603,7 +1610,9 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
         total += photon_area_aim_box(emit, &frame, k, &box);
       }
       if (!(total > 0.0f) && a >= 1.0f) {
-        /* Casters: Selected, and no point of the light reaches a caster in its cone. */
+        /* Every photon aims, and no point of the light reaches a caster in its cone. Not reached
+         * since M3.6.T3 item 6: the aim share is below 1 in both Casters modes (the host's
+         * PHOTON_AIM_PROBABILITY), or 0 for a light that can't aim. */
         return false;
       }
     }

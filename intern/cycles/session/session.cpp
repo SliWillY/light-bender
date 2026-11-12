@@ -370,6 +370,19 @@ RenderWork Session::run_update_for_next_iteration()
       else {
         photon_caustics_params.scene = previous_params.scene;
       }
+      /* Time slabs (M3.6.T3 item 7, decision D94 D): decided per frame, from what moves in the
+       * scene and whether the camera does. */
+      photon_caustics_params.time_slabs = photon_caustics_time_slabs(scene.get(),
+                                                                     photon_caustics_params);
+      if (photon_caustics_params.time_slabs ?
+              (!previous_params.time_slabs || reset_scene || !previous_params.use) :
+              (previous_params.use && previous_params.time_slabs))
+      {
+        LOG_INFO << "Caustic photons: time slabs "
+                 << (photon_caustics_params.time_slabs ?
+                         "on (each pass's photons and camera samples share a slab of the shutter)" :
+                         "off");
+      }
       /* The maps kept by the map cache stay valid while only the camera changes: a new generation
        * whenever a pass's photons, or what they are kept with, can differ. With motion blur the
        * photons' times come from the camera's shutter (D42). */
@@ -384,6 +397,7 @@ RenderWork Session::run_update_for_next_iteration()
           photon_caustics_params.radius_auto != previous_params.radius_auto ||
           photon_caustics_params.detail != previous_params.detail ||
           photon_caustics_params.radius != previous_params.radius || seed != photon_cache_seed_ ||
+          photon_caustics_params.time_slabs != previous_params.time_slabs ||
           (camera_modified && scene->need_motion() == Scene::MOTION_BLUR);
       if (photons_changed) {
         photon_cache_generation_++;

@@ -82,6 +82,15 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
     return CUDADeviceQueue::enqueue(
         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON, work_size, args);
   }
+  if (photon_shading && optix_device->use_photon_camera && !osl_camera &&
+      kernel == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA)
+  {
+    /* Time slabs (M3.6.T3 item 7): the photon binary's camera kernel, compiled as the main
+     * binary's with the slab of the sample's photon map. The paths' queued kernel stays the main
+     * one's name, as with surface shading. */
+    return CUDADeviceQueue::enqueue(
+        DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON, work_size, args);
+  }
   if (!is_optix_specific_kernel(
           kernel, osl_shading, osl_camera, photon_shading, photon_volume_shading))
   {

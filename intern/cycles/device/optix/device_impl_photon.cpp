@@ -64,6 +64,7 @@ void OptiXDevice::photon_modules_destroy()
     photon_volume_module = nullptr;
   }
   use_photon_shading = false;
+  use_photon_camera = false;
   use_photon_volume_shading = false;
 }
 
@@ -280,6 +281,15 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
    * int (PhotonCausticsGPU::use_maps(), M3.IQF): 1 the coop binary's, with the general gather. */
   if (strcmp(name, "photon_coop") == 0) {
     kernels.set_photon_coop(size == sizeof(int) && *static_cast<const int *>(host) != 0);
+    return true;
+  }
+  /* Caustic photon pass, time slabs (M3.6.T3 item 7): whether the render call's camera paths
+   * start in the photon binary's camera kernel, an int (PhotonCausticsGPU::use_maps(); 0 again
+   * from clear_map()). */
+  if (strcmp(name, "photon_camera") == 0) {
+    use_photon_camera = use_photon_shading && size == sizeof(int) &&
+                        *static_cast<const int *>(host) != 0 &&
+                        kernels.available(DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON);
     return true;
   }
   /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA

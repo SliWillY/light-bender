@@ -51,7 +51,7 @@ bool device_kernel_has_gpu_function(DeviceKernel kernel)
 bool device_kernel_is_photon_cuda(DeviceKernel kernel)
 {
   return (kernel >= DEVICE_KERNEL_PHOTON_SCAN_TILES &&
-          kernel <= DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON);
+          kernel <= DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON);
 }
 
 const char *device_kernel_as_string(DeviceKernel kernel)
@@ -248,6 +248,8 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_beam_check";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:
       return "integrator_shade_surface_photon";
+    case DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON:
+      return "integrator_init_from_camera_photon";
 
     case DEVICE_KERNEL_NUM:
       break;

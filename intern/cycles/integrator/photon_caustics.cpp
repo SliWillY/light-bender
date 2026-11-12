@@ -7,6 +7,7 @@
 #include "kernel/camera/projection.h"
 
 #include "scene/background.h"
+#include "scene/bake.h"
 #include "scene/devicescene.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -779,9 +780,72 @@ static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData 
   }
 }
 
+/* Time slabs (M3.6.T3 item 7): what moves during the shutter (PhotonCausticsSceneData::motion_any,
+ * motion_receiver). Object::use_motion() and Geometry::has_motion_blur() hold only real motion
+ * (Object::update_motion() clears equal steps; a mesh has motion positions only where they
+ * differ). A moving object counts as a receiver unless it can't gather: Receive off (no photon
+ * is stored on it), or none of its materials has a lobe that gathers. */
+static void photon_caustics_motion(const Scene *scene,
+                                   const PhotonCausticsParams &params,
+                                   PhotonCausticsSceneData &data)
+{
+  data.motion_any = false;
+  data.motion_receiver = false;
+  if (scene->need_motion() != Scene::MOTION_BLUR) {
+    return;
+  }
+  for (const Object *object : scene->objects) {
+    const Geometry *geom = object->get_geometry();
+    if (!(object->use_motion() || geom->has_motion_blur())) {
+      continue;
+    }
+    data.motion_any = true;
+    if (!object->get_photon_caustics_receive()) {
+      continue;
+    }
+    for (const Node *node : geom->get_used_shaders()) {
+      const float roughness = static_cast<const Shader *>(node)->photon_gather_roughness;
+      if (roughness >= 0.0f && !photon_caustics_roughness_sharp(roughness, params.rough_threshold))
+      {
+        data.motion_receiver = true;
+        break;
+      }
+    }
+    if (data.motion_receiver) {
+      break;
+    }
+  }
+  LOG_DEBUG << "Caustic photons: motion blur, "
+            << (data.motion_any ? "an object moves" : "no object moves")
+            << (data.motion_receiver ? ", a moving object can receive caustics" : "");
+}
+
+bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params)
+{
+  /* CYCLES_PHOTON_TIME_SLABS, a test setting: 0 never, 1 or 2 in every frame with motion blur
+   * (2: one slab sequence also with Noise Threshold, PhotonCausticsPass::time_slab()). */
+  static const int forced = []() {
+    const char *value = getenv("CYCLES_PHOTON_TIME_SLABS");
+    return value ? atoi(value) : -1;
+  }();
+  const KernelCamera &cam = scene->dscene.data.cam;
+  if (!params.use || forced == 0 || scene->need_motion() != Scene::MOTION_BLUR ||
+      cam.shuttertime == -1.0f || cam.rolling_shutter_type != 0 || cam.type == CAMERA_CUSTOM ||
+      scene->bake_manager->get_baking())
+  {
+    return false;
+  }
+  if (forced > 0) {
+    return true;
+  }
+  const bool camera_moves = cam.num_motion_steps != 0 || cam.have_perspective_motion != 0;
+  return params.scene.motion_receiver || (camera_moves && params.scene.motion_any);
+}
+
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params)
 {
   PhotonCausticsSceneData &data = params.scene;
+  photon_caustics_motion(scene, params, data);
   photon_caustics_world(scene, data);
   photon_caustics_scene_bounds(scene, params.use_volume, data);
   photon_caustics_casters(scene, params, data);
@@ -963,6 +1027,8 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   light_aim_probability_.clear();
   scene_ = params.scene;
   casters_selected_ = params.casters_selected;
+  time_slabs_ = params.time_slabs;
+  nt_probes_ = device_scene->data.film.pass_photon_nt != PASS_UNUSED;
   intensity_ = params.intensity;
   interactive_ = params.interactive;
   kernel_map_.intensity = params.intensity;
@@ -1232,6 +1298,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.volume_keys = scene_.volume_keys.data();
   emit.num_volume_slots = uint(scene_.volume_keys.size());
   emit.pass = uint(pass);
+  time_slab(pass, emit.time_slab_start, emit.time_slab_width);
   emit.seed = hash_uint3(uint(sample), scene_seed, 0x7a3c9e51);
   emit.inv_num_paths = (num_paths > 0) ? 1.0f / float(num_paths) : 0.0f;
   emit.bounds_center = scene_.bounds_center;
@@ -1247,6 +1314,31 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.roulette_ref = roulette.ref;
   emit.roulette_ref_volume = roulette.volume;
   return emit;
+}
+
+void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_width) const
+{
+  r_start = 0.0f;
+  r_width = 0.0f;
+  if (!time_slabs_ || pass < 1) {
+    return;
+  }
+  /* The slab index of the pass: its number from 0. With Noise Threshold's probe test the samples
+   * of every PHOTON_NT_PERIOD-th pass are probes, whose photon light only the stop test reads: in
+   * one sequence they would all lie in one sixteenth of the shutter (the bit reversal of indices
+   * with equal low bits), which the kept samples would never see. So the kept passes and the
+   * probe passes each take the sequence by their own rank. CYCLES_PHOTON_TIME_SLABS=2 keeps one
+   * sequence, to show that failing. */
+  static const bool one_sequence = []() {
+    const char *value = getenv("CYCLES_PHOTON_TIME_SLABS");
+    return value && atoi(value) == 2;
+  }();
+  uint index = uint(pass - 1);
+  if (nt_probes_ && !one_sequence) {
+    index = photon_nt_is_probe(index) ? index / PHOTON_NT_PERIOD :
+                                        index - photon_nt_probe_count(index);
+  }
+  photon_time_slab_of_index(index, &r_start, &r_width);
 }
 
 /* Volume photons a pass may store per photon path, on average (update_volume_budget()). */

@@ -14,6 +14,11 @@
 #include "kernel/integrator/state_util.h"
 #include "kernel/sample/pattern.h"
 
+/* Light Bender (D63), M3.6.T3 item 7: time slabs of the caustic photon pass. */
+#ifdef __PHOTON_CAUSTICS__
+#  include "kernel/integrator/photon_time_slab.h"
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 ccl_device_inline Spectrum integrate_camera_sample(KernelGlobals kg,
@@ -44,7 +49,15 @@ ccl_device_inline Spectrum integrate_camera_sample(KernelGlobals kg,
    * best, since x,y are the best stratified.  Since it's not entirely
    * clear why this is, this is probably worth revisiting at some point
    * to investigate further. */
+#ifdef __PHOTON_CAUSTICS__
+  /* Light Bender (D63), M3.6.T3 item 7 (decision D94 D): in a frame with time slabs the sample's
+   * time lies in the slab of the shutter that the photon pass it gathers from traced its photons
+   * in (photon_camera_time_rand()). Without slabs, and while no photon map is set, it returns
+   * rand_time_lens.x. */
+  const float rand_time = photon_camera_time_rand(kg, uint(sample), rand_time_lens.x);
+#else
   const float rand_time = rand_time_lens.x;
+#endif
   const float2 rand_lens = make_float2(rand_time_lens.y, rand_time_lens.z);
 
   /* Generate camera ray. */
