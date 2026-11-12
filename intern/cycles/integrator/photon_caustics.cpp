@@ -859,14 +859,21 @@ static void photon_caustics_motion(const Scene *scene,
             << (data.motion_receiver ? ", a moving object can receive caustics" : "");
 }
 
-bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params)
+/* CYCLES_PHOTON_TIME_SLABS, a test setting, read here only: 0 never, 1 or 2 in every frame with
+ * motion blur (2: one slab sequence also with Noise Threshold, PhotonCausticsPass::time_slab());
+ * -1 if it isn't set. */
+static int photon_caustics_time_slabs_setting()
 {
-  /* CYCLES_PHOTON_TIME_SLABS, a test setting: 0 never, 1 or 2 in every frame with motion blur
-   * (2: one slab sequence also with Noise Threshold, PhotonCausticsPass::time_slab()). */
-  static const int forced = []() {
+  static const int setting = []() {
     const char *value = getenv("CYCLES_PHOTON_TIME_SLABS");
     return value ? atoi(value) : -1;
   }();
+  return setting;
+}
+
+bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params)
+{
+  const int forced = photon_caustics_time_slabs_setting();
   const KernelCamera &cam = scene->dscene.data.cam;
   if (!params.use || forced == 0 || scene->need_motion() != Scene::MOTION_BLUR ||
       cam.shuttertime == -1.0f || cam.rolling_shutter_type != 0 || cam.type == CAMERA_CUSTOM ||
@@ -1372,10 +1379,7 @@ void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_widt
    * with equal low bits), which the kept samples would never see. So the kept passes and the
    * probe passes each take the sequence by their own rank. CYCLES_PHOTON_TIME_SLABS=2 keeps one
    * sequence, to show that failing. */
-  static const bool one_sequence = []() {
-    const char *value = getenv("CYCLES_PHOTON_TIME_SLABS");
-    return value && atoi(value) == 2;
-  }();
+  const bool one_sequence = photon_caustics_time_slabs_setting() == 2;
   uint index = uint(pass - 1);
   if (nt_probes_ && !one_sequence) {
     index = photon_nt_is_probe(index) ? index / PHOTON_NT_PERIOD :

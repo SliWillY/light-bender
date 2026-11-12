@@ -346,8 +346,9 @@ class PhotonCausticsGPU {
                               int num_paths,
                               device_ptr d_emits,
                               uint paths_per_pass);
-  /* The order's and the sort's memory for passes of `num_paths` paths, where the device has it. */
-  void alloc_path_sort(size_t num_paths);
+  /* The order's and the sort's memory for passes of `num_paths` paths, where the device has it
+   * and it is a small share of the photon budget `budget` (PHOTON_GPU_SORT_BUDGET_SHARE). */
+  void alloc_path_sort(size_t num_paths, size_t budget);
   /* Stable sort of n (key, value) pairs by the low `bits` bits of the key: in the a arrays to
    * begin with, returns whether the result is in the b arrays. */
   bool sort_pairs(device_ptr keys_a,
@@ -629,7 +630,8 @@ class PhotonCausticsGPU {
   device_only_memory<uint> path_counts_;
   device_only_memory<uint> path_offsets_;
   /* The sorted megakernel: the order of the largest batch's paths, and one chunk's keys with the
-   * sort's second buffers (sort_batch_paths()). path_sort_chunk_ is 0 without them. */
+   * sort's second buffers (sort_batch_paths()). path_sort_chunk_ is the paths those hold (a chunk,
+   * or the largest batch if that is smaller), 0 without them. */
   device_only_memory<uint> path_perm_;
   device_only_memory<uint> path_sort_keys_;
   device_only_memory<uint> path_sort_keys_b_;

@@ -243,9 +243,9 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
     LOG_TRACE << "GPU SoA state size: " << string_human_readable_size(total_soa_size);
   }
-#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 }
 
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 void PathTraceWorkGPU::free_integrator_soa()
 {
@@ -263,8 +263,8 @@ void PathTraceWorkGPU::free_integrator_soa()
   min_num_active_main_paths_ = 0;
   max_active_main_path_index_ = 0;
   states_sized_with_photons_ = false;
-#endif
 }
+#endif
 
 void PathTraceWorkGPU::alloc_integrator_queue()
 {

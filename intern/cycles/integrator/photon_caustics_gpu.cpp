@@ -36,6 +36,21 @@ static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
 #define PHOTON_GPU_SCAN_TILE (PHOTON_GPU_BLOCK_SIZE * 8)
 #define PHOTON_GPU_SORT_TILE (PHOTON_GPU_BLOCK_SIZE * 16)
 #define PHOTON_GPU_SORT_RADIX 256
+/* Passes traced without host round trips (trace_pass_fast()): at most this many paths in one
+ * group's batch (the memory of the paths' photon counts and offsets, claimed once). A pass of more
+ * paths costs far more than a round trip. */
+#define PHOTON_GPU_FAST_MAX_PATHS (1 << 20)
+static_assert(PHOTON_GPU_FAST_MAX_PATHS <= PHOTON_GPU_SORT_CHUNK,
+              "a group of passes is one chunk of the path order (sort_batch_paths())");
+/* The sorted megakernel's order and keys (alloc_path_sort()) take at most this share of the photon
+ * budget; a smaller budget traces in index order (M3.6.T3F item 7). The order is at most 76 MB (64
+ * for the largest batch's 2^24 paths, 12 for a chunk's keys and second buffers), the room of 0.8M
+ * photons at 96 bytes each. Under a sixteenth of the budget a pass that outgrows its arrays keeps
+ * at most 6% fewer paths than index order would, for a trace 1.3 to 2 times faster; an idle card
+ * of 8 GB or more keeps the order at every path count (its budget is 1.7 GB or more), and a card
+ * with most of its memory held, or a small CYCLES_PHOTON_GPU_MEMORY, keeps every photon that
+ * index order kept before the sort existed. */
+#define PHOTON_GPU_SORT_BUDGET_SHARE 16
 /* The sorted megakernel (sort_batch_paths()): batches of fewer paths are traced in index order. */
 #define PHOTON_GPU_SORT_MIN_PATHS 1024
 /* CYCLES_PHOTON_SORT (a debug setting, and the speed stage's control): 0 traces every batch in
@@ -769,7 +784,7 @@ bool PhotonCausticsGPU::alloc_batch_output(const size_t capacity)
   return !device_->have_error();
 }
 
-void PhotonCausticsGPU::alloc_path_sort(const size_t num_paths)
+void PhotonCausticsGPU::alloc_path_sort(const size_t num_paths, const size_t budget)
 {
   if (photon_gpu_sort_setting() < 0) {
     LOG_INFO << "Caustic photons (GPU): CYCLES_PHOTON_SORT=0, photon paths are traced in index "
@@ -777,17 +792,23 @@ void PhotonCausticsGPU::alloc_path_sort(const size_t num_paths)
     return;
   }
   /* The order holds the largest batch: a pass may grow to twice the reserved paths before the
-   * memory is reserved anew (reservation_holds()), and a group of small passes holds up to a
-   * chunk's paths (trace_pass_fast()). The keys and the sort's second buffers are a chunk's.
+   * memory is reserved anew (reservation_holds()), and a group of small passes holds max_maps()
+   * of them, at most a chunk's paths (trace_pass_fast()). The keys and the sort's second buffers
+   * hold one chunk of it (M3.6.T3F item 7: a pass of 10k paths took 16 MB, now 5 MB).
    * Allocated here once and never after, so that no kernel in the queue loses them. */
-  const size_t order = std::clamp(2 * num_paths,
-                                  size_t(PHOTON_GPU_SORT_CHUNK),
-                                  size_t(PHOTON_GPU_MAX_BATCH_PATHS));
-  const size_t chunk = PHOTON_GPU_SORT_CHUNK;
-  if (!device_has_memory((order + 3 * chunk) * sizeof(uint))) {
+  const size_t pass_paths = 2 * num_paths;
+  const size_t group_paths = std::min(size_t(max_maps()) * pass_paths,
+                                      size_t(PHOTON_GPU_FAST_MAX_PATHS));
+  const size_t order = std::min(std::max(pass_paths, group_paths),
+                                size_t(PHOTON_GPU_MAX_BATCH_PATHS));
+  const size_t chunk = std::min(order, size_t(PHOTON_GPU_SORT_CHUNK));
+  const size_t bytes = (order + 3 * chunk) * sizeof(uint);
+  /* Inside the photon budget, and no order where it would take more than a sixteenth of it
+   * (PHOTON_GPU_SORT_BUDGET_SHARE): the order is speed, the pass arrays after it are light. */
+  if (bytes > budget / PHOTON_GPU_SORT_BUDGET_SHARE || !device_has_memory(bytes)) {
     LOG_INFO << "Caustic photons (GPU): no memory for the order of the photon paths ("
-             << string_human_readable_size((order + 3 * chunk) * sizeof(uint))
-             << "): they are traced in index order";
+             << string_human_readable_size(bytes) << ", photon budget "
+             << string_human_readable_size(budget) << "): they are traced in index order";
     return;
   }
   path_perm_.alloc_to_device(order, false);
@@ -805,8 +826,8 @@ void PhotonCausticsGPU::alloc_path_sort(const size_t num_paths)
            << ((photon_gpu_sort_setting() == 0) ?
                    string("a layout per emitter") :
                    string_printf("CYCLES_PHOTON_SORT: layout %d", photon_gpu_sort_setting()))
-           << "; " << string_human_readable_size((order + 3 * chunk) * sizeof(uint))
-           << " for batches of up to " << order << " paths)";
+           << "; " << string_human_readable_size(bytes) << " for batches of up to " << order
+           << " paths)";
 }
 
 void PhotonCausticsGPU::launch_room_seen(const size_t free_before, const size_t free_after)
@@ -883,7 +904,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
   const size_t batch_paths = std::min(size_t(max(num_paths, 1)),
                                       size_t(PHOTON_GPU_MAX_BATCH_PATHS));
   /* The sorted megakernel's memory, inside the budget like the batch output after it. */
-  alloc_path_sort(size_t(max(num_paths, 1)));
+  alloc_path_sort(size_t(max(num_paths, 1)), budget_);
   alloc_batch_output(
       std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
   const size_t batch_memory = memory_size() - launch_memory_;
@@ -1706,12 +1727,6 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   return !device_->have_error();
 }
 
-/* Passes traced without host round trips (trace_pass_fast()): at most this many paths in one
- * group's batch (the memory of the paths' photon counts and offsets, claimed once). A pass of more
- * paths costs far more than a round trip. */
-#define PHOTON_GPU_FAST_MAX_PATHS (1 << 20)
-static_assert(PHOTON_GPU_FAST_MAX_PATHS <= PHOTON_GPU_SORT_CHUNK,
-              "a group of passes is one chunk of the path order (sort_batch_paths())");
 /* Counter blocks of call_counters_: one per map, then one per group's batch. */
 #define PHOTON_GPU_FAST_GROUP_BLOCKS PHOTON_GPU_MAX_MAPS_LIMIT
 
