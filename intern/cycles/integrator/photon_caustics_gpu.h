@@ -332,6 +332,22 @@ class PhotonCausticsGPU {
 
   /* Exclusive scan of n uints from `in` to `out` (in place allowed). */
   void scan(device_ptr in, device_ptr out, int n, int level = 0);
+  /* The memory of a scan of n uints, allocated ahead: a scan that allocates it between kernels
+   * already in the queue would free memory they use (flush_group()). */
+  void scan_reserve(int n);
+
+  /* The sorted megakernel (M3.6.T3 item 5). The batch's paths in the order of their emission
+   * keys: per chunk of PHOTON_GPU_SORT_CHUNK paths a key launch of the trace kernel and a sort
+   * by key, all enqueued and not waited for. `d_emits` and `paths_per_pass` as
+   * KernelPhotonBatch::emits and paths_per_pass. Returns the order's device pointer
+   * (KernelPhotonBatch::perm), or 0 where the batch is traced in index order: the sort off, no
+   * memory for it, a batch of few paths. The photons are the same either way. */
+  device_ptr sort_batch_paths(uint path_offset,
+                              int num_paths,
+                              device_ptr d_emits,
+                              uint paths_per_pass);
+  /* The order's and the sort's memory for passes of `num_paths` paths, where the device has it. */
+  void alloc_path_sort(size_t num_paths);
   /* Stable sort of n (key, value) pairs by the low `bits` bits of the key: in the a arrays to
    * begin with, returns whether the result is in the b arrays. */
   bool sort_pairs(device_ptr keys_a,
@@ -612,6 +628,13 @@ class PhotonCausticsGPU {
   double fast_enqueue_time_ = 0.0;
   device_only_memory<uint> path_counts_;
   device_only_memory<uint> path_offsets_;
+  /* The sorted megakernel: the order of the largest batch's paths, and one chunk's keys with the
+   * sort's second buffers (sort_batch_paths()). path_sort_chunk_ is 0 without them. */
+  device_only_memory<uint> path_perm_;
+  device_only_memory<uint> path_sort_keys_;
+  device_only_memory<uint> path_sort_keys_b_;
+  device_only_memory<uint> path_sort_order_b_;
+  size_t path_sort_chunk_ = 0;
   device_vector<uint> call_counters_;
   device_vector<KernelPhotonEmit> group_emits_;
 

@@ -36,6 +36,37 @@ static_assert(PHOTON_GPU_MAX_BATCH_PATHS <= PHOTON_GPU_MAX_BATCH_KEY_PATHS,
 #define PHOTON_GPU_SCAN_TILE (PHOTON_GPU_BLOCK_SIZE * 8)
 #define PHOTON_GPU_SORT_TILE (PHOTON_GPU_BLOCK_SIZE * 16)
 #define PHOTON_GPU_SORT_RADIX 256
+/* The sorted megakernel (sort_batch_paths()): batches of fewer paths are traced in index order. */
+#define PHOTON_GPU_SORT_MIN_PATHS 1024
+/* CYCLES_PHOTON_SORT (a debug setting, and the speed stage's control): 0 traces every batch in
+ * index order; 1, 2 or 3 gives every emitter that key layout (PhotonSortLayout). Unset: the paths
+ * are ordered, each emitter by its own layout (photon_sort_emitter_narrow()). Returns -1 for
+ * off, else the layout to force (0: per emitter). */
+static int photon_gpu_sort_setting()
+{
+  static const int setting = []() {
+    const char *value = getenv("CYCLES_PHOTON_SORT");
+    if (value == nullptr) {
+      return 0;
+    }
+    const int layout = atoi(value);
+    return (layout >= PHOTON_SORT_DIRECTION && layout <= PHOTON_SORT_BALANCED) ? layout : -1;
+  }();
+  return setting;
+}
+/* An area lamp with a spread under this many degrees takes the position key of the sorted
+ * megakernel (photon_sort_emitter_layout(); KernelPhotonBatch::sort_narrow_tan).
+ * CYCLES_PHOTON_SORT_NARROW_DEG sets another (a debug setting, for the layout sweep). */
+#define PHOTON_GPU_SORT_NARROW_DEG 1.5f
+static float photon_gpu_sort_narrow_tan()
+{
+  static const float narrow_tan = []() {
+    const char *value = getenv("CYCLES_PHOTON_SORT_NARROW_DEG");
+    const float degrees = value ? float(atof(value)) : PHOTON_GPU_SORT_NARROW_DEG;
+    return tanf(0.5f * clamp(degrees, 0.0f, 179.0f) * (M_PI_F / 180.0f));
+  }();
+  return narrow_tan;
+}
 /* Times a batch is traced again after its shaders missed the image cache, before the pass goes on
  * with what it has. */
 #define PHOTON_GPU_MAX_CACHE_RETRIES 4
@@ -146,6 +177,10 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
       launch_room_(device, "photon_launch_room"),
       path_counts_(device, "photon_path_counts"),
       path_offsets_(device, "photon_path_offsets"),
+      path_perm_(device, "photon_path_perm"),
+      path_sort_keys_(device, "photon_path_sort_keys"),
+      path_sort_keys_b_(device, "photon_path_sort_keys_b"),
+      path_sort_order_b_(device, "photon_path_sort_order_b"),
       call_counters_(device, "photon_call_counters", MEM_READ_WRITE),
       group_emits_(device, "photon_group_emits", MEM_READ_ONLY),
       caustic_pixels_(device, "photon_caustic_pixels", false),
@@ -321,8 +356,10 @@ bool PhotonCausticsGPU::alloc_pass_arrays(const size_t capacity)
 
 size_t PhotonCausticsGPU::sort_histogram_entries(const size_t capacity) const
 {
+  /* The largest sort: the pass's photons, a batch's output, a chunk of paths (sort_batch_paths()). */
   return PHOTON_GPU_SORT_RADIX *
-             size_t(divide_up_int(max(capacity, batch_capacity_), PHOTON_GPU_SORT_TILE)) +
+             size_t(divide_up_int(max(max(capacity, batch_capacity_), path_sort_chunk_),
+                                  PHOTON_GPU_SORT_TILE)) +
          1;
 }
 
@@ -728,9 +765,48 @@ bool PhotonCausticsGPU::alloc_batch_output(const size_t capacity)
   batch_order_.alloc_to_device(capacity, false);
   batch_order_b_.alloc_to_device(capacity, false);
   batch_capacity_ = capacity;
-  const size_t sort_tiles = size_t(divide_up_int(max(capacity_, capacity), PHOTON_GPU_SORT_TILE));
-  histogram_.alloc_to_device(PHOTON_GPU_SORT_RADIX * sort_tiles + 1, false);
+  histogram_.alloc_to_device(sort_histogram_entries(capacity_), false);
   return !device_->have_error();
+}
+
+void PhotonCausticsGPU::alloc_path_sort(const size_t num_paths)
+{
+  if (photon_gpu_sort_setting() < 0) {
+    LOG_INFO << "Caustic photons (GPU): CYCLES_PHOTON_SORT=0, photon paths are traced in index "
+                "order";
+    return;
+  }
+  /* The order holds the largest batch: a pass may grow to twice the reserved paths before the
+   * memory is reserved anew (reservation_holds()), and a group of small passes holds up to a
+   * chunk's paths (trace_pass_fast()). The keys and the sort's second buffers are a chunk's.
+   * Allocated here once and never after, so that no kernel in the queue loses them. */
+  const size_t order = std::clamp(2 * num_paths,
+                                  size_t(PHOTON_GPU_SORT_CHUNK),
+                                  size_t(PHOTON_GPU_MAX_BATCH_PATHS));
+  const size_t chunk = PHOTON_GPU_SORT_CHUNK;
+  if (!device_has_memory((order + 3 * chunk) * sizeof(uint))) {
+    LOG_INFO << "Caustic photons (GPU): no memory for the order of the photon paths ("
+             << string_human_readable_size((order + 3 * chunk) * sizeof(uint))
+             << "): they are traced in index order";
+    return;
+  }
+  path_perm_.alloc_to_device(order, false);
+  path_sort_keys_.alloc_to_device(chunk, false);
+  path_sort_keys_b_.alloc_to_device(chunk, false);
+  path_sort_order_b_.alloc_to_device(chunk, false);
+  if (device_->have_error()) {
+    return;
+  }
+  path_sort_chunk_ = chunk;
+  /* The memory of the key sorts' scans, ahead (scan_reserve()). */
+  scan_reserve(PHOTON_GPU_SORT_RADIX * divide_up_int(int(chunk), PHOTON_GPU_SORT_TILE));
+  LOG_INFO << "Caustic photons (GPU): photon paths are traced in the order of their emission "
+              "keys ("
+           << ((photon_gpu_sort_setting() == 0) ?
+                   string("a layout per emitter") :
+                   string_printf("CYCLES_PHOTON_SORT: layout %d", photon_gpu_sort_setting()))
+           << "; " << string_human_readable_size((order + 3 * chunk) * sizeof(uint))
+           << " for batches of up to " << order << " paths)";
 }
 
 void PhotonCausticsGPU::launch_room_seen(const size_t free_before, const size_t free_after)
@@ -806,6 +882,8 @@ void PhotonCausticsGPU::reserve(const int num_paths,
    * memory allows (trace_batch(), trace_pass()). */
   const size_t batch_paths = std::min(size_t(max(num_paths, 1)),
                                       size_t(PHOTON_GPU_MAX_BATCH_PATHS));
+  /* The sorted megakernel's memory, inside the budget like the batch output after it. */
+  alloc_path_sort(size_t(max(num_paths, 1)));
   alloc_batch_output(
       std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
   const size_t batch_memory = memory_size() - launch_memory_;
@@ -931,6 +1009,10 @@ size_t PhotonCausticsGPU::memory_size()
                            &histogram_,
                            &path_counts_,
                            &path_offsets_,
+                           &path_perm_,
+                           &path_sort_keys_,
+                           &path_sort_keys_b_,
+                           &path_sort_order_b_,
                            &caustic_pixels_,
                            &cache_photons_,
                            &cache_cells_,
@@ -995,6 +1077,80 @@ void PhotonCausticsGPU::scan(const device_ptr in,
   }
 }
 
+void PhotonCausticsGPU::scan_reserve(int n)
+{
+  for (int level = 0; n > 0; level++) {
+    const int tiles = divide_up_int(n, PHOTON_GPU_SCAN_TILE);
+    while (int(scan_block_sums_.size()) <= level) {
+      scan_block_sums_.push_back(
+          make_unique<device_only_memory<uint>>(device_, "photon_scan_sums"));
+    }
+    scan_block_sums_[level]->alloc_to_device(size_t(tiles), false);
+    if (tiles <= 1) {
+      break;
+    }
+    n = tiles;
+  }
+}
+
+device_ptr PhotonCausticsGPU::sort_batch_paths(const uint path_offset,
+                                               const int num_paths,
+                                               const device_ptr d_emits,
+                                               const uint paths_per_pass)
+{
+  if (path_sort_chunk_ == 0 || num_paths <= PHOTON_GPU_SORT_MIN_PATHS ||
+      size_t(num_paths) > path_perm_.data_size)
+  {
+    return 0;
+  }
+  if (d_emits != 0 && num_paths > PHOTON_GPU_SORT_CHUNK) {
+    /* A chunk's key launch names its first path by path_offset, which a batch of several passes
+     * can't (KernelPhotonBatch::emits); such batches are one chunk (PHOTON_GPU_FAST_MAX_PATHS). */
+    return 0;
+  }
+  KernelPhotonBatch &batch = *batch_.data();
+  for (int base = 0; base < num_paths; base += PHOTON_GPU_SORT_CHUNK) {
+    int n = min(num_paths - base, PHOTON_GPU_SORT_CHUNK);
+    /* The key launch: the trace kernel with sort_keys set ends each path after its emission
+     * sample (photon_gpu_sort_key_store()). It stores no photon; a miss of the image cache in a
+     * light's shader is counted in the synchronous trace's counters, which that trace zeroes
+     * before it reads them, and costs that path a good key only. */
+    batch.photons = (KernelPhotonGPU *)batch_photons_.device_pointer;
+    batch.keys = (uint *)batch_keys_.device_pointer;
+    batch.counters = (uint *)counters_.device_pointer;
+    batch.capacity = uint(batch_capacity_);
+    batch.path_offset = path_offset + uint(base);
+    batch.path_counts = nullptr;
+    batch.emits = (const KernelPhotonEmit *)d_emits;
+    batch.paths_per_pass = paths_per_pass;
+    batch.sort_layout = uint(photon_gpu_sort_setting());
+    batch.sort_narrow_tan = photon_gpu_sort_narrow_tan();
+    batch.sort_keys = (uint *)path_sort_keys_.device_pointer;
+    batch.perm = nullptr;
+    queue_->copy_to_device(batch_);
+    {
+      device_ptr d_null = 0;
+      const DeviceKernelArguments args(&d_null);
+      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, n, args);
+    }
+    /* The chunk's paths by key: the order's values are the paths' indices in the chunk. All 32
+     * bits are four passes, which end in the first buffers: the order's own. */
+    device_ptr d_keys = path_sort_keys_.device_pointer;
+    device_ptr d_keys_b = path_sort_keys_b_.device_pointer;
+    device_ptr d_order = path_perm_.device_pointer + size_t(base) * sizeof(uint);
+    device_ptr d_order_b = path_sort_order_b_.device_pointer;
+    {
+      const DeviceKernelArguments args(&d_order, &n);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_IOTA, n, args);
+    }
+    if (sort_pairs(d_keys, d_order, d_keys_b, d_order_b, n, 32)) {
+      /* Never with four passes; an order left in the second buffers isn't one to trace by. */
+      return 0;
+    }
+  }
+  return path_perm_.device_pointer;
+}
+
 bool PhotonCausticsGPU::sort_pairs(const device_ptr keys_a,
                                    const device_ptr values_a,
                                    const device_ptr keys_b,
@@ -1052,7 +1208,24 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
   };
   KernelPhotonBatch &batch = *batch_.data();
   uint num_batch = 0;
+  device_ptr d_perm = 0;
   for (int attempt = 0;; attempt++) {
+    /* The free device memory around a pass's first launch: whether it took the room of its
+     * stack's local memory anew (reserve_launch_memory(), launch_room_seen()). Read before the
+     * key launches of the paths' order, which are launches of the same pipeline. */
+    const bool log_memory = LOG_IS_ON(LOG_LEVEL_TRACE);
+    const bool measure = log_memory || (path_offset == 0 && attempt == 0);
+    size_t total = 0;
+    size_t free_before_launch = 0;
+    if (measure) {
+      queue_->memory_info(total, free_before_launch);
+    }
+    if (attempt == 0) {
+      /* The sorted megakernel: the batch's paths in the order of their emission keys. A batch
+       * traced again keeps its order. */
+      d_perm = sort_batch_paths(path_offset, num_paths, 0, 0);
+    }
+
     batch.photons = (KernelPhotonGPU *)batch_photons_.device_pointer;
     batch.keys = (uint *)batch_keys_.device_pointer;
     batch.counters = (uint *)counters_.device_pointer;
@@ -1062,18 +1235,11 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.path_counts = nullptr;
     batch.emits = nullptr;
     batch.paths_per_pass = 0;
+    batch.sort_layout = 0;
+    batch.sort_keys = nullptr;
+    batch.perm = (const uint *)d_perm;
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
-
-    /* The free device memory around a pass's first launch: whether it took the room of its
-     * stack's local memory anew (reserve_launch_memory(), launch_room_seen()). */
-    const bool log_memory = LOG_IS_ON(LOG_LEVEL_TRACE);
-    const bool measure = log_memory || (path_offset == 0 && attempt == 0);
-    size_t total = 0;
-    size_t free_before_launch = 0;
-    if (measure) {
-      queue_->memory_info(total, free_before_launch);
-    }
 
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
@@ -1544,6 +1710,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
  * group's batch (the memory of the paths' photon counts and offsets, claimed once). A pass of more
  * paths costs far more than a round trip. */
 #define PHOTON_GPU_FAST_MAX_PATHS (1 << 20)
+static_assert(PHOTON_GPU_FAST_MAX_PATHS <= PHOTON_GPU_SORT_CHUNK,
+              "a group of passes is one chunk of the path order (sort_batch_paths())");
 /* Counter blocks of call_counters_: one per map, then one per group's batch. */
 #define PHOTON_GPU_FAST_GROUP_BLOCKS PHOTON_GPU_MAX_MAPS_LIMIT
 
@@ -1694,6 +1862,20 @@ void PhotonCausticsGPU::flush_group()
   queue_->copy_to_device(group_emits_);
   queue_->copy_to_device(maps_);
 
+  /* The memory of the group's largest scan, of its paths' counts or of its grid sort's
+   * histograms, before the group's first kernel (the paths' order below scans less, and comes
+   * first). */
+  scan_reserve(max(num_paths,
+                   PHOTON_GPU_SORT_RADIX *
+                       divide_up_int(int(size_t(num_passes) * room), PHOTON_GPU_SORT_TILE)));
+  /* The sorted megakernel: the batch's paths in the order of their emission keys, inside the
+   * reading of the launch's memory below (its key launch is a launch of the same pipeline). */
+  size_t launch_total = 0;
+  size_t launch_free_before = 0;
+  queue_->memory_info(launch_total, launch_free_before);
+  const device_ptr d_perm = sort_batch_paths(
+      0, num_paths, group_emits_.device_pointer, uint(paths_per_pass));
+
   /* One batch: pass j's path i is batch path j * paths_per_pass + i. */
   device_ptr d_counters = call_counters_.device_pointer +
                           size_t(PHOTON_GPU_FAST_GROUP_BLOCKS + num_groups_) *
@@ -1709,19 +1891,19 @@ void PhotonCausticsGPU::flush_group()
   batch.path_counts = (uint *)path_counts_.device_pointer;
   batch.emits = (const KernelPhotonEmit *)group_emits_.device_pointer;
   batch.paths_per_pass = uint(paths_per_pass);
+  batch.sort_layout = 0;
+  batch.sort_keys = nullptr;
+  batch.perm = (const uint *)d_perm;
   queue_->copy_to_device(batch_);
   {
     /* The launch's memory, as in trace_batch(): the driver commits a kernel's local memory when
      * it launches it. */
-    size_t total = 0;
-    size_t free_before = 0;
-    queue_->memory_info(total, free_before);
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, num_paths, args);
     size_t free_after = 0;
-    queue_->memory_info(total, free_after);
-    launch_room_seen(free_before, free_after);
+    queue_->memory_info(launch_total, free_after);
+    launch_room_seen(launch_free_before, free_after);
   }
 
   /* Path order: each pass's photons into its room in the pass array, from the exclusive scan of
@@ -3651,6 +3833,8 @@ void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num
   for (size_t i = 0; i < num_photons; i++) {
     const KernelPhotonGPU &record = records.data()[i];
     KernelPhoton photon;
+    /* The struct's padding too, so that two dumps of the same photons are the same bytes. */
+    memset((void *)&photon, 0, sizeof(photon));
     photon.P = record.P;
     /* A volume photon's N is zero, as on the CPU; its record's Henyey-Greenstein g, if it has one,
      * goes to N.x instead, and its power is times the scattering coefficient

@@ -686,6 +686,39 @@ struct KernelPhotonBatch {
    * photon_emit launch parameter's. */
   const KernelPhotonEmit *emits = nullptr;
   uint paths_per_pass = 0;
+  /* The sorted megakernel (M3.6.T3 item 5), both below.
+   * A key launch (sort_keys set): each thread samples its path's emission, writes the path's sort
+   * key to sort_keys[batch path] and ends (photon_gpu_sort_key_store()). sort_layout forces one
+   * key layout for every emitter (PhotonSortLayout; a debug setting), 0 chooses per emitter. */
+  uint sort_layout = 0;
+  /* An area lamp whose tan(spread / 2) is under this takes the position key
+   * (photon_sort_emitter_layout()); set by the host for a key launch. */
+  float sort_narrow_tan = 0.0f;
+  uint *sort_keys = nullptr;
+  /* A trace launch with an order (perm set): thread i traces batch path
+   * (i & ~(PHOTON_GPU_SORT_CHUNK - 1)) + perm[i], the paths of each chunk of
+   * PHOTON_GPU_SORT_CHUNK threads in the order of their keys, so that a warp's paths start alike
+   * and end together. The photons are keyed by their batch path (photon_gpu_store_record()): the
+   * batch's output in path order, and so the map, is the same with any order. */
+  const uint *perm = nullptr;
+};
+
+/* The paths of a batch are ordered in chunks of this many (KernelPhotonBatch::perm): the sort's
+ * scratch memory is a chunk's, whatever the batch's size, and a chunk of a million paths is what
+ * the order was measured on (M3.6.T2). */
+#define PHOTON_GPU_SORT_CHUNK (1 << 20)
+
+/* Layouts of a path's sort key below its emitter's two bits (photon_sort_key()). q is the point
+ * of the path's first ray nearest the scene bounds' centre, in the bounds' cube; the direction is
+ * on the octahedral map. */
+enum PhotonSortLayout {
+  /* Direction 2 x 8 bits, then q 3 x 4 bits: emitters that send light widely from an area. */
+  PHOTON_SORT_DIRECTION = 1,
+  /* q 3 x 10 bits: emitters whose rays through one point of the scene come from almost one
+   * direction (a sun, the world, a lamp with a narrow spread), where q names the ray. */
+  PHOTON_SORT_POSITION = 2,
+  /* Direction 2 x 6 bits, then q 3 x 6 bits (a debug setting only). */
+  PHOTON_SORT_BALANCED = 3,
 };
 
 /* KernelShader::photon_flags. */

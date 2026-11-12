@@ -657,9 +657,142 @@ photon_light_sample_shader_eval_forward(KernelGlobals kg,
   return result;
 }
 
-/* Store photon k of photon path `photon_index`, which runs in batch state `state`
+/* The batch path of photon path `photon_index` of the pass `emit` (KernelPhotonBatch): with an
+ * order (the sorted megakernel) not the index of the thread that traces it. */
+ccl_device_inline uint photon_gpu_batch_path(const ccl_private KernelPhotonEmit *emit,
+                                             const uint photon_index)
+{
+  const ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  uint index = photon_index - batch->path_offset;
+  if (batch->emits != nullptr) {
+    index += uint(emit - batch->emits) * batch->paths_per_pass;
+  }
+  return index;
+}
+
+/* M3.6.T3 item 5, the sorted megakernel: a photon path's sort key from its emission sample, so
+ * that the threads of a warp trace paths that start alike (KernelPhotonBatch::perm). */
+ccl_device_inline uint photon_sort_spread3(uint v)
+{
+  v &= 0x3ffu;
+  v = (v | (v << 16)) & 0x030000ffu;
+  v = (v | (v << 8)) & 0x0300f00fu;
+  v = (v | (v << 4)) & 0x030c30c3u;
+  v = (v | (v << 2)) & 0x09249249u;
+  return v;
+}
+
+ccl_device_inline uint photon_sort_spread2(uint v)
+{
+  v &= 0xffffu;
+  v = (v | (v << 8)) & 0x00ff00ffu;
+  v = (v | (v << 4)) & 0x0f0f0f0fu;
+  v = (v | (v << 2)) & 0x33333333u;
+  v = (v | (v << 1)) & 0x55555555u;
+  return v;
+}
+
+/* The key: the emitter (2 bits, the fourth and later emitters share one value), then the first
+ * ray's direction and the point q of its line nearest the scene bounds' centre, interleaved, in
+ * the emitter's layout (PhotonSortLayout). Any key gives the same photons; a better one gives
+ * warps whose paths end together. */
+ccl_device_inline uint photon_sort_key(const ccl_private KernelPhotonEmit *emit,
+                                       const uint layout,
+                                       const int light_index,
+                                       const float3 P,
+                                       const float3 D)
+{
+  const float3 c = emit->bounds_center;
+  const float r = fmaxf(emit->bounds_radius, 1e-6f);
+  const float3 q = saturate(((P + D * dot(c - P, D)) - c) * (0.5f / r) + make_float3(0.5f));
+  const uint e = uint(min(light_index, 3)) << 30;
+  if (layout == PHOTON_SORT_POSITION) {
+    return e | (photon_sort_spread3(uint(q.x * 1023.0f)) |
+                (photon_sort_spread3(uint(q.y * 1023.0f)) << 1) |
+                (photon_sort_spread3(uint(q.z * 1023.0f)) << 2));
+  }
+  /* The direction on the octahedral map. */
+  const float inv_l1 = 1.0f / fmaxf(fabsf(D.x) + fabsf(D.y) + fabsf(D.z), 1e-12f);
+  float ox = D.x * inv_l1;
+  float oy = D.y * inv_l1;
+  if (D.z < 0.0f) {
+    const float tx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+    const float ty = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+    ox = tx;
+    oy = ty;
+  }
+  ox = saturatef(ox * 0.5f + 0.5f);
+  oy = saturatef(oy * 0.5f + 0.5f);
+  if (layout == PHOTON_SORT_BALANCED) {
+    const uint d = photon_sort_spread2(uint(ox * 63.0f)) |
+                   (photon_sort_spread2(uint(oy * 63.0f)) << 1);
+    const uint p = photon_sort_spread3(uint(q.x * 63.0f)) |
+                   (photon_sort_spread3(uint(q.y * 63.0f)) << 1) |
+                   (photon_sort_spread3(uint(q.z * 63.0f)) << 2);
+    return e | (d << 18) | p;
+  }
+  const uint d = photon_sort_spread2(uint(ox * 255.0f)) |
+                 (photon_sort_spread2(uint(oy * 255.0f)) << 1);
+  const uint p = photon_sort_spread3(uint(q.x * 15.0f)) |
+                 (photon_sort_spread3(uint(q.y * 15.0f)) << 1) |
+                 (photon_sort_spread3(uint(q.z * 15.0f)) << 2);
+  return e | (d << 12) | p;
+}
+
+/* An emitter's key layout, from the measured sweep of M3.6.T3 item 5 (photon ms per 1M paths,
+ * direction key / position key / index order):
+ * - a sun and the world: the position key (sun 10.3 / 8.3 / 12.6, sky 13.3 / 11.1 / 15.6). Their
+ *   rays through one point of the scene come from few directions, so the point q names the ray;
+ * - a point or spot light, a mesh emitter, an area lamp: the direction key (point 7.95 / 11.6 /
+ *   12.5, mesh 8.5 / 12.2 / 12.8, area 8.7 / 12.2 / 12.8);
+ * - an area lamp with a narrow spread (tan(spread / 2) under KernelPhotonBatch::sort_narrow_tan,
+ *   the host's PHOTON_GPU_SORT_NARROW_DEG): the position key, as its rays share one direction. */
+ccl_device_inline uint photon_sort_emitter_layout(KernelGlobals kg,
+                                                  const float narrow_tan,
+                                                  const int light_id,
+                                                  const bool is_world,
+                                                  const bool is_mesh)
+{
+  if (is_world) {
+    return PHOTON_SORT_POSITION;
+  }
+  if (is_mesh) {
+    return PHOTON_SORT_DIRECTION;
+  }
+  const ccl_global KernelLight *klight = &kernel_data_fetch(lights, light_id);
+  if (klight->type == LIGHT_SUN) {
+    return PHOTON_SORT_POSITION;
+  }
+  if (klight->type == LIGHT_AREA && klight->area.tan_half_spread < narrow_tan) {
+    return PHOTON_SORT_POSITION;
+  }
+  return PHOTON_SORT_DIRECTION;
+}
+
+/* A key launch's end (KernelPhotonBatch::sort_keys): the path's key from its emission sample.
+ * Not inlined: the trace's own code stays as it is without the launch. */
+ccl_device_noinline void photon_gpu_sort_key_store(KernelGlobals kg,
+                                                   const ccl_private KernelPhotonEmit *emit,
+                                                   const uint photon_index,
+                                                   const int light_index,
+                                                   const int light_id,
+                                                   const bool is_world,
+                                                   const bool is_mesh,
+                                                   const float3 P,
+                                                   const float3 D)
+{
+  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  uint layout = batch->sort_layout;
+  if (layout == 0) {
+    layout = photon_sort_emitter_layout(kg, batch->sort_narrow_tan, light_id, is_world, is_mesh);
+  }
+  batch->sort_keys[photon_gpu_batch_path(emit, photon_index)] = photon_sort_key(
+      emit, layout, light_index, P, D);
+}
+
+/* Store photon k of photon path `photon_index` of the pass `emit`, keyed by its batch path
  * (KernelPhotonBatch). The power's stochastic rounding is seeded by the pass, the path and k. */
-ccl_device_inline void photon_gpu_store_record(IntegratorState state,
+ccl_device_inline void photon_gpu_store_record(const uint batch_path,
                                                const int k,
                                                const ccl_private KernelPhotonGPU &record)
 {
@@ -667,7 +800,7 @@ ccl_device_inline void photon_gpu_store_record(IntegratorState state,
   const uint o = atomic_fetch_and_add_uint32(&batch->counters[PHOTON_GPU_COUNTER_STORED], 1);
   if (o < batch->capacity) {
     batch->photons[o] = record;
-    batch->keys[o] = uint(state) * PHOTON_GPU_KEY_STRIDE + uint(k);
+    batch->keys[o] = batch_path * PHOTON_GPU_KEY_STRIDE + uint(k);
   }
 }
 
@@ -677,8 +810,9 @@ ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit
                                         const int k,
                                         const ccl_private KernelPhoton &photon)
 {
+  (void)state;
   photon_gpu_store_record(
-      state,
+      photon_gpu_batch_path(emit, photon_index),
       k,
       photon_record_encode(photon, hash_uint3(photon_index, uint(k), emit->seed ^ 0x5bd1e995u)));
 }
@@ -694,8 +828,9 @@ ccl_device_inline void photon_gpu_store_volume(const ccl_private KernelPhotonEmi
                                                const Spectrum sigma_s,
                                                const uint g_bits)
 {
+  (void)state;
   photon_gpu_store_record(
-      state,
+      photon_gpu_batch_path(emit, photon_index),
       k,
       photon_volume_record_encode(photon,
                                   spectrum_to_rgb(sigma_s),
@@ -4700,6 +4835,22 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   }
   light.P = ray.P;
   light.D = ray.D;
+
+#ifdef __KERNEL_OPTIX__
+  if (photon_gpu_batch()->sort_keys != nullptr) {
+    /* A key launch of the sorted megakernel ends here (KernelPhotonBatch::sort_keys). */
+    photon_gpu_sort_key_store(kg,
+                              emit,
+                              photon_index,
+                              light_index,
+                              light_id,
+                              light.is_world,
+                              light.is_mesh,
+                              ray.P,
+                              ray.D);
+    return 0;
+  }
+#endif
 
 #ifdef __VOLUME__
   /* Volumes (see the top). Scenes without volumes do no stack work. */

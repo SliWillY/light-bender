@@ -56,11 +56,22 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
      * are allocated (PhotonCausticsGPU::reserve_launch_memory()). */
     return;
   }
+  /* The batch path this thread traces: its own, or with an order the one its chunk's order gives
+   * it (KernelPhotonBatch::perm, the sorted megakernel). The thread's own states stay its scratch
+   * space. */
+  uint batch_path = global_index;
+  if (batch->perm != nullptr) {
+    batch_path = (global_index & ~uint(PHOTON_GPU_SORT_CHUNK - 1)) + batch->perm[global_index];
+  }
   /* Several passes in one batch (KernelPhotonBatch::emits): this path's pass. */
-  uint path = global_index;
+  uint path = batch_path;
   if (batch->emits != nullptr) {
-    emit = batch->emits + global_index / batch->paths_per_pass;
-    path = global_index % batch->paths_per_pass;
+    emit = batch->emits + batch_path / batch->paths_per_pass;
+    path = batch_path % batch->paths_per_pass;
+  }
+  if (batch->sort_keys != nullptr) {
+    /* A key launch: a path that ends before its emission sample sorts last. */
+    batch->sort_keys[batch_path] = 0xffffffffu;
   }
   bool capped = false;
   /* At most as many photons per path as the CPU's per-path buffer holds
@@ -74,7 +85,7 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
                                               PHOTON_MAX_VOLUME_STORED_PER_PATH,
                                           &capped);
   if (batch->path_counts != nullptr) {
-    batch->path_counts[global_index] = uint(num);
+    batch->path_counts[batch_path] = uint(num);
   }
   if (num > 0) {
     atomicMax(&batch->counters[PHOTON_GPU_COUNTER_PATH_MAX], uint(num));
