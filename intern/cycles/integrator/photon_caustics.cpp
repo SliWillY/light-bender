@@ -1366,6 +1366,11 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   return emit;
 }
 
+uint photon_caustics_dither_seed(const uint pass_seed)
+{
+  return hash_uint2(pass_seed, 0x64697468u);
+}
+
 void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_width) const
 {
   r_start = 0.0f;

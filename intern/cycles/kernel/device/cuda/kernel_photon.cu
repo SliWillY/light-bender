@@ -780,12 +780,15 @@ ccl_device_forceinline bool photon_general_test(KernelGlobals kg,
                                                 ccl_private bool *r_allow_rough,
                                                 ccl_private float *r_cos_g)
 {
-  float3 d = photon_record_P(photon) - t.P;
-  /* Far from the origin the record's position is dithered, as in photon_gather(). */
-  if (t.dither) {
-    d += photon_gather_dither(photon_record_P(photon));
-  }
-  const float dist_sq = dot(d, d);
+  const float3 d = photon_record_P(photon) - t.P;
+  /* Far from the origin the record's position is dithered and the disk is measured in the
+   * receiver's plane, as in photon_gather(). */
+  const float dist_sq = t.dither ? photon_gather_dither_dist_sq(photon_record_P(photon),
+                                                                d,
+                                                                t.Ng,
+                                                                t.radius_sq,
+                                                                t.map->dither_seed) :
+                                   dot(d, d);
   if (dist_sq > t.radius_sq) {
     return false;
   }

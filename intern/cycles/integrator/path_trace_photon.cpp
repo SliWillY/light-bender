@@ -826,8 +826,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         /* Noise Threshold's probe test (M3.STF): the map's weight by its paths (a kept map's is
          * the one it was traced with). */
         map_params.nt_weight = photon_nt_map_weight(trace_paths);
-        /* Time slabs: the slab of the pass, for the camera samples that gather from its map. */
-        PhotonCausticsPass::set_map_time_slab(map_params, emit);
+        /* The pass's time slab, for the camera samples that gather from its map, and the seed of
+         * its gathers' dither. */
+        PhotonCausticsPass::set_map_pass_data(map_params, emit);
         if (!path_trace_work->photon_pass_device(
                 emit, !emitters_uploaded, trace_paths, map_params, stats, cache))
         {
@@ -1001,7 +1002,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         photon_cpu_cache_map_ = kept->map.map;
         /* Noise Threshold's probe test (M3.STF): the map's weight by its paths. */
         photon_cpu_cache_map_.nt_weight = photon_nt_map_weight(pass_paths);
-        PhotonCausticsPass::set_map_time_slab(photon_cpu_cache_map_, emit);
+        PhotonCausticsPass::set_map_pass_data(photon_cpu_cache_map_, emit);
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
         PhotonCausticsPass::set_map_footprint_radius(photon_cpu_cache_map_,
                                                      photon_footprint_per_radius());
@@ -1019,7 +1020,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         photon_caustics_pass_.build(photon_caustics_buffer_, radius, kept->intensity_scale);
         photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
         photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(pass_paths));
-        photon_caustics_pass_.set_time_slab(emit);
+        photon_caustics_pass_.set_pass_data(emit);
         path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
         PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                            photon_caustics_params_.interactive);
@@ -1120,8 +1121,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
     /* Noise Threshold's probe test (M3.STF): the map's weight by its traced paths. */
     photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(trace_paths));
-    /* Time slabs: the slab of the pass, for the camera samples that gather from its map. */
-    photon_caustics_pass_.set_time_slab(emit);
+    /* The pass's time slab, for the camera samples that gather from its map, and the seed of its
+     * gathers' dither. */
+    photon_caustics_pass_.set_pass_data(emit);
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                        photon_caustics_params_.interactive);

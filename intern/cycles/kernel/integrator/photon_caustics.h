@@ -389,15 +389,34 @@ ccl_device_inline void photon_gather_lightgroup_add(KernelGlobals kg,
  * the radius (1.95 mm at 30 km), so the disk counts lattice points instead of measuring an area:
  * +9% at 30 km with a 1 cm radius, -7% at 7 mm (M3.6.T2). The photon's true position lies within
  * half a step of the stored one on each axis. Moving the stored one by a dither of that size makes
- * the expected count that of the true positions. The dither is a hash of the position's own bits,
- * so a record gets the same one wherever it is read, on the CPU and on the GPU.
+ * the expected count that of the true positions.
+ *
+ * The dither is a hash of the position's own bits and of the map's seed
+ * (KernelPhotonMap::dither_seed, its pass's): a record gets one dither wherever it is read within
+ * a pass, on the CPU and on the GPU (the same numbers; the last bit of the distance can differ, the
+ * CPU's compiler may fuse a product into a sum), and another in the next pass, so that a pixel's
+ * lattice error averages out over the passes instead of staying as a fixed pattern (M3.6.T3F
+ * item 5).
+ *
+ * The true positions lie on the receiver, the dither fills the float cell on all three axes. So
+ * while it dithers, a gather measures the disk in the receiver's plane
+ * (photon_gather_dither_dist_sq()): the part of the offset along the receiver's normal, the
+ * dither's and the lattice's own, would make the disk smaller than its area (by about a twelfth
+ * of (step / radius)^2 on a wall that faces the far axis: -2% at a radius of 2 steps). The offset
+ * is taken into the plane along one coordinate axis, the normal's largest: the two other
+ * coordinates then place the record, each a lattice value and its dither, whose density is even.
+ * Taken along the normal, a tilted receiver's in-plane position would be a mean of a coarse
+ * coordinate and a fine one, and such a mean is densest at the gather point itself: +1.7% on a
+ * 45-degree ramp at a radius of 1.6 steps.
  *
  * Only where the radius is under PHOTON_GATHER_DITHER_STEPS float steps of the gather point's
  * largest coordinate (a 1 cm radius beyond about 5 km): near the origin no gather changes. */
 #define PHOTON_GATHER_DITHER_STEPS 16.0f
 
-/* The distance between neighbouring floats of x's size, 2^(exponent - 23); 0 below 1.2e-38. */
-ccl_device_inline float photon_float_step(const float x)
+/* The distance between neighbouring floats of x's size, 2^(exponent - 23); 0 below 1.2e-38. Forced
+ * inline: the photon trace's ray start uses it at every surface hit (photon_surface_ray_offset()),
+ * and in the OptiX photon module ccl_device_inline is only a hint. */
+ccl_device_forceinline float photon_float_step(const float x)
 {
   return __uint_as_float(__float_as_uint(x) & 0x7f800000u) * 1.1920929e-7f;
 }
@@ -409,9 +428,16 @@ ccl_device_inline bool photon_gather_dithers(const float3 P, const float radius_
   return radius_sq < steps * steps;
 }
 
-/* A record's dither: up to half a float step of each of its coordinates. On the GPU the products
- * are rounded on their own, so that no caller fuses them into its sums and a record's dither has
- * the same bits in every gather.
+/* A dithering gather's disk test of one record: the squared distance in the receiver's plane
+ * between the gather point and the record's position moved by its dither, up to half a float step
+ * of each of its coordinates. `d` is the record's position less the gather point (exact: both are
+ * on the lattice), `Ng` the receiver's normal, `seed` the map's dither seed. On the GPU the
+ * dither's products are rounded on their own, so that the compiler can't fuse them into the sums.
+ *
+ * The part along the normal doesn't count for the disk, but it stays bounded as the ball bounded
+ * it: within the radius and three float steps (the lattice's and the dither's share of it is 2.6
+ * steps at most), FLT_MAX beyond. The same-surface test after it has a slack of 1e-6 of the
+ * position (30 mm at 30 km), more than a radius that dithers.
  *
  * Out of line on the GPU (M3.6.T3 item 4e): a record loop then holds the test and a call. Inline,
  * the three hashes were copied into every record loop of the CUDA photon binary
@@ -422,23 +448,48 @@ ccl_device_noinline
 #else
 ccl_device_inline
 #endif
-float3 photon_gather_dither(const float3 photon_P)
+float photon_gather_dither_dist_sq(const float3 photon_P,
+                                   const float3 d,
+                                   const float3 Ng,
+                                   const float radius_sq,
+                                   const uint seed)
 {
   const uint kx = __float_as_uint(photon_P.x);
   const uint ky = __float_as_uint(photon_P.y);
   const uint kz = __float_as_uint(photon_P.z);
-  const float ux = hash_uint4_to_float(kx, ky, kz, 0x6a09e667u) - 0.5f;
-  const float uy = hash_uint4_to_float(kx, ky, kz, 0xbb67ae85u) - 0.5f;
-  const float uz = hash_uint4_to_float(kx, ky, kz, 0x3c6ef372u) - 0.5f;
+  const float ux = hash_uint4_to_float(kx, ky, kz, seed ^ 0x6a09e667u) - 0.5f;
+  const float uy = hash_uint4_to_float(kx, ky, kz, seed ^ 0xbb67ae85u) - 0.5f;
+  const float uz = hash_uint4_to_float(kx, ky, kz, seed ^ 0x3c6ef372u) - 0.5f;
 #ifdef __KERNEL_GPU__
-  return make_float3(__fmul_rn(ux, photon_float_step(photon_P.x)),
-                     __fmul_rn(uy, photon_float_step(photon_P.y)),
-                     __fmul_rn(uz, photon_float_step(photon_P.z)));
+  const float3 dither = make_float3(__fmul_rn(ux, photon_float_step(photon_P.x)),
+                                    __fmul_rn(uy, photon_float_step(photon_P.y)),
+                                    __fmul_rn(uz, photon_float_step(photon_P.z)));
 #else
-  return make_float3(ux * photon_float_step(photon_P.x),
-                     uy * photon_float_step(photon_P.y),
-                     uz * photon_float_step(photon_P.z));
+  const float3 dither = make_float3(ux * photon_float_step(photon_P.x),
+                                    uy * photon_float_step(photon_P.y),
+                                    uz * photon_float_step(photon_P.z));
 #endif
+  const float3 moved = d + dither;
+  const float along = dot(moved, Ng);
+  const float along_max = sqrtf(radius_sq) + 3.0f * photon_float_step(reduce_max(fabs(photon_P)));
+  if (along * along > along_max * along_max) {
+    return FLT_MAX;
+  }
+  /* Into the plane along the axis of the normal's largest component (the comment above
+   * PHOTON_GATHER_DITHER_STEPS); on a receiver that faces an axis this is the normal itself. Ng is
+   * a unit vector, so that component is 0.57 or more. */
+  const float3 a = fabs(Ng);
+  float3 in_plane = moved;
+  if (a.x >= a.y && a.x >= a.z) {
+    in_plane.x -= along / Ng.x;
+  }
+  else if (a.y >= a.z) {
+    in_plane.y -= along / Ng.y;
+  }
+  else {
+    in_plane.z -= along / Ng.z;
+  }
+  return dot(in_plane, in_plane);
 }
 
 /* The random number of a camera vertex's gather subset (photon_gather_subset()): from the camera
@@ -526,7 +577,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
           photon_gather_subset_rand(kg, state) :
           0.0f);
   const float subset_weight = float(subset.stride);
-  /* Far from the origin the records' positions are dithered (photon_gather_dither()). */
+  /* Far from the origin the records' positions are dithered and the disk is measured in the
+   * receiver's plane (photon_gather_dither_dist_sq()). */
   const bool dither = photon_gather_dithers(P, kern->radius_sq);
 
   uint base = 0;
@@ -538,12 +590,14 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     base += len;
     for (uint k = begin + skip; k < end; k += subset.stride) {
       PHOTON_MAP_SURFACE_RECORD(photon, map, k);
-      float3 d = photon_record_P(photon) - P;
-      if (dither) {
-        /* d is exact here: both points are on the lattice. */
-        d += photon_gather_dither(photon_record_P(photon));
-      }
-      const float dist_sq = dot(d, d);
+      const float3 d = photon_record_P(photon) - P;
+      const float dist_sq = dither ?
+                                photon_gather_dither_dist_sq(photon_record_P(photon),
+                                                             d,
+                                                             sd->Ng,
+                                                             kern->radius_sq,
+                                                             map->dither_seed) :
+                                dot(d, d);
       if (dist_sq > kern->radius_sq) {
         continue;
       }

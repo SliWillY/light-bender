@@ -336,6 +336,10 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
  * baking, whose samples can't follow a slab. Call after the scene's device update. */
 bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params);
 
+/* The seed of the gather's dither far from the origin (KernelPhotonMap::dither_seed) for the pass
+ * whose emission seed is `pass_seed`: a new dither per pass and per seed (M3.6.T3F item 5). */
+uint photon_caustics_dither_seed(const uint pass_seed);
+
 /* Radius Mode Auto: the first pass's gather radius is Detail times the median pixel footprint of
  * the first pass's first PHOTON_AUTO_RADIUS_MAX_SURFACE surface photons (in path order, among its
  * first PHOTON_AUTO_RADIUS_MAX_RECORDS photons) that lie in the image: the same photons on the CPU
@@ -484,16 +488,19 @@ class PhotonCausticsPass {
   {
     kernel_map_.nt_weight = weight;
   }
-  /* Time slabs: the slab of the pass of `emit` for the camera samples that gather from `map`, or
-   * from the map built last. */
-  static void set_map_time_slab(KernelPhotonMap &map, const KernelPhotonEmit &emit)
+  /* What a map takes from the pass of `emit` that gathers from it (`map`, or the map built last;
+   * also a kept map, whose own pass may have been another): the pass's time slab, for its camera
+   * samples, and the seed of the gather's dither far from the origin (M3.6.T3F item 5: a new
+   * dither per pass and per seed). */
+  static void set_map_pass_data(KernelPhotonMap &map, const KernelPhotonEmit &emit)
   {
     map.time_slab_start = emit.time_slab_start;
     map.time_slab_width = emit.time_slab_width;
+    map.dither_seed = photon_caustics_dither_seed(emit.seed);
   }
-  void set_time_slab(const KernelPhotonEmit &emit)
+  void set_pass_data(const KernelPhotonEmit &emit)
   {
-    set_map_time_slab(kernel_map_, emit);
+    set_map_pass_data(kernel_map_, emit);
   }
 
  private:

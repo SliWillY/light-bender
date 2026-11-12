@@ -2514,9 +2514,9 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   }
 
   KernelPhotonMap map = entry->map;
-  /* Time slabs: the slab of the pass (the one the entry was traced in: a frame's slabs don't
-   * change within a cache generation). */
-  PhotonCausticsPass::set_map_time_slab(map, emit);
+  /* The pass's time slab (the one the entry was traced in: a frame's slabs don't change within
+   * a cache generation) and the seed of its gathers' dither. */
+  PhotonCausticsPass::set_map_pass_data(map, emit);
   /* The grid serves gathers up to the radius it was built for (cells of twice that), the beam's
    * acceleration structure those up to the radius its boxes are grown by. */
   const bool grid_serves = entry->num_surface == 0 || radius <= entry->radius;

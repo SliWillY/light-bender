@@ -451,6 +451,10 @@ struct KernelPhotonMap {
    * The same two numbers as its pass's KernelPhotonEmit. */
   float time_slab_start = 0.0f;
   float time_slab_width = 0.0f;
+  /* The seed of the gather's dither far from the origin (photon_gather_dither_dist_sq(), M3.6.T3F
+   * item 5): from its pass's KernelPhotonEmit::seed, so every pass dithers anew, and the CPU and
+   * the GPU alike. */
+  uint dither_seed = 0;
 };
 
 /* Time slabs for motion blur (M3.6.T3 item 7, decision D94 D; Light Bender (D63) on the camera's
