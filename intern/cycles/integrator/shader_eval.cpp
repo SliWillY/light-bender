@@ -87,9 +87,11 @@ bool ShaderEval::eval_cpu(Device *device,
   SCOPED_DEFER(device->release_cpu_kernel_thread_globals());
 
   /* Find required kernel function. */
-  /* Light Bender (decision D94 A): the kernel's copy without the photon pass unless the scene's
-   * Photon Caustics setting is on. */
-  const CPUKernels &kernels = Device::get_cpu_kernels(device_->photon_caustics_setting);
+  /* Light Bender (decision D94 A): always the kernel's copy without the photon pass. Shader
+   * evaluation (displacement, the background's importance map, curve shadow transparency, volume
+   * density) uses nothing of the photon pass, so its results never depend on the Photon Caustics
+   * setting, also not across the renders of one session. */
+  const CPUKernels &kernels = Device::get_cpu_kernels(false);
 
   /* Simple parallel_for over all work items. */
   KernelShaderEvalInput *input_data = input.data();
