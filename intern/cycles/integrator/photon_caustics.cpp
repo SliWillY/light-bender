@@ -285,6 +285,28 @@ static bool photon_caustics_skip_enabled()
   return enabled;
 }
 
+/* A Caustics Only light stays hidden from camera paths while photons are on, and in a render where
+ * no photon is emitted it lights nothing: with every light Caustics Only the render is black. By
+ * the rule, but said aloud (M3.6.T3 item 9, T0's N5), wherever a render emits no photon: `why`
+ * says which rule left none. */
+static void photon_caustics_only_warning(const Scene *scene, const char *why)
+{
+  int num_caustics_only = 0;
+  for (const Object *object : scene->objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (geometry && geometry->is_light() &&
+        static_cast<const Light *>(geometry)->is_photon_caustics_only)
+    {
+      num_caustics_only++;
+    }
+  }
+  if (num_caustics_only > 0) {
+    LOG_WARNING << "Caustic photons: " << num_caustics_only
+                << (num_caustics_only == 1 ? " light is" : " lights are") << " Caustics Only, but "
+                << why << ": Caustics Only lights light nothing in this render";
+  }
+}
+
 /* The photon-pass skip (M3.T8-B): with nothing ticked, whether no material of an object photons
  * can hit (with Volume Caustics also of one visible to Volume Scatter rays,
  * photon_caustics_object_traced()) has a lobe that the caustics cut can drop under the roughness
@@ -316,25 +338,9 @@ static void photon_caustics_skip(const Scene *scene,
   data.skip_pass = true;
   LOG_INFO << "Caustic photons: nothing is ticked and no material can make caustics under the "
               "roughness threshold: no photon pass is traced";
-  /* A Caustics Only light stays hidden from camera paths while photons are on, and without a
-   * photon pass it lights nothing: with every light Caustics Only the render is black. By the
-   * rule, but said aloud (M3.6.T3 item 9, T0's N5). */
-  int num_caustics_only = 0;
-  for (const Object *object : scene->objects) {
-    const Geometry *geometry = object->get_geometry();
-    if (geometry && geometry->is_light() &&
-        static_cast<const Light *>(geometry)->is_photon_caustics_only)
-    {
-      num_caustics_only++;
-    }
-  }
-  if (num_caustics_only > 0) {
-    LOG_WARNING << "Caustic photons: " << num_caustics_only
-                << (num_caustics_only == 1 ? " light is" : " lights are")
-                << " Caustics Only, but no photon pass is traced (nothing is ticked and no "
-                   "material can make caustics under the Glossy Threshold): Caustics Only lights "
-                   "light nothing in this render";
-  }
+  photon_caustics_only_warning(scene,
+                               "no photon pass is traced (nothing is ticked and no material can "
+                               "make caustics under the Glossy Threshold)");
 }
 
 /* Bounding spheres of the casters: one per object that photons can hit and that is ticked or uses
@@ -881,6 +887,10 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
       LOG_WARNING
           << "Caustic photons: Casters is Selected, but no material or object is ticked as "
              "a caster (Cast Photon Caustics): no photon caustics render";
+      /* No light, mesh emitter or world emits then (PhotonCausticsPass::update_lights()). */
+      photon_caustics_only_warning(scene,
+                                   "no photon is emitted (Casters is Selected and no material or "
+                                   "object is ticked as a caster)");
     }
     else if (!data.mesh_emitters.empty() || (data.world_radiance > 0.0f && data.world_cast)) {
       /* Emissive surfaces of a material with Emit Photons on and the world reach every caster. */
