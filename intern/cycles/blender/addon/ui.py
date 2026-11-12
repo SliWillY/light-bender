@@ -674,13 +674,46 @@ class CYCLES_RENDER_PT_light_paths_clamping(CyclesButtonsPanel, Panel):
 
 
 # Light Bender: photon caustics.
+_photon_caustics_gpu_device_ids = None
+
+
+def photon_caustics_gpu_device_ids():
+    """The ids of the OptiX devices photon caustics can render on: the card and the build have the
+    photon kernels (OptiXDevice::has_photon_caustics_kernels()). None in a build without the GPU
+    photon code. Asked once per session, and only once an OptiX device is in use."""
+    global _photon_caustics_gpu_device_ids
+    if _photon_caustics_gpu_device_ids is None:
+        import _cycles
+        _photon_caustics_gpu_device_ids = frozenset(_cycles.photon_caustics_gpu_devices())
+    return _photon_caustics_gpu_device_ids
+
+
 def photon_caustics_single_optix(context):
-    """Whether the render device is one OptiX GPU alone, the only GPU setup photon caustics render
-    on so far: several GPUs, or the CPU with a GPU, make a multi device, which renders without them
-    (Integrator::get_photon_caustics_params())."""
+    """Whether the render device is one OptiX GPU alone that photon caustics can render on, the
+    only GPU setup they render on so far: several GPUs, or the CPU with a GPU, make a multi device,
+    which renders without them (Integrator::get_photon_caustics_params()); so does a GPU without the
+    photon kernels (photon_caustics_gpu_device_ids())."""
     if not use_optix(context) or use_multi_device(context):
         return False
-    return context.preferences.addons[__package__].preferences.get_num_gpu_devices() == 1
+    prefs = context.preferences.addons[__package__].preferences
+    if prefs.get_num_gpu_devices() != 1:
+        return False
+    ids = photon_caustics_gpu_device_ids()
+    return any(device.use and device.type == 'OPTIX' and device.id in ids for device in prefs.devices)
+
+
+def photon_caustics_device_note(context):
+    """Why photon caustics don't render on the render device, for the panel."""
+    import _cycles
+    if use_optix(context) and not use_multi_device(context):
+        prefs = context.preferences.addons[__package__].preferences
+        if prefs.get_num_gpu_devices() == 1:
+            if not _cycles.with_photon_caustics_gpu:
+                return "This build renders photon caustics on the CPU only: the GPU renders without them"
+            return "This GPU has no photon caustics kernels (RTX 20 series or newer needed): it renders without them"
+    if not _cycles.with_photon_caustics_gpu:
+        return "This build renders photon caustics on the CPU only"
+    return "Photon caustics render on the CPU or a single OptiX GPU only"
 
 
 def photon_caustics_material_emits(mat):
@@ -828,8 +861,7 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         photons_device, photons_off_gpu, _ = photon_caustics_render_state(context)
         col = layout.column()
         if not photons_device:
-            col.label_multiline(text="Photon caustics render on the CPU or a single OptiX GPU only",
-                                icon='STATUS_INFO')
+            col.label_multiline(text=photon_caustics_device_note(context), icon='STATUS_INFO')
             return
         if photons_off_gpu:
             col.label_multiline(

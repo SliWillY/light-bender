@@ -116,12 +116,16 @@ set(SRC_OPTIX
   optix/device.h
   optix/device_impl.cpp
   optix/device_impl.h
-  # Light Bender: photon caustics.
-  optix/device_impl_photon.cpp
   optix/queue.cpp
   optix/queue.h
   optix/util.h
 )
+# Light Bender: photon caustics on the GPU.
+if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
+  list(APPEND SRC_OPTIX
+    optix/device_impl_photon.cpp
+  )
+endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
 set(SRC_HEADERS
   device.h

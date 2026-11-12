@@ -122,8 +122,10 @@ OptiXDevice::~OptiXDevice()
   if (mnee_module != nullptr) {
     optixModuleDestroy(mnee_module);
   }
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: the caustic photon pass's modules. */
   photon_modules_destroy();
+#  endif
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
   }
@@ -283,10 +285,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 #  endif
   const bool use_shader_raytrace = (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE);
   const bool use_mnee = (kernel_features & KERNEL_FEATURE_MNEE);
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: which of the caustic photon pass's modules the scene needs
    * (device_impl_photon.cpp). */
   const PhotonModuleUse photon_use = photon_module_use(
       kernel_features, use_osl_shading, use_shader_raytrace);
+#  endif
 
   /* Skip creating OptiX module if only doing denoising. */
   const bool need_optix_kernels = (kernel_features &
@@ -338,8 +342,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     optixModuleDestroy(mnee_module);
     mnee_module = nullptr;
   }
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: the caustic photon pass's modules, and no shading in them until they load. */
   photon_modules_destroy();
+#  endif
   if (shader_raytrace_module != nullptr) {
     optixModuleDestroy(shader_raytrace_module);
     shader_raytrace_module = nullptr;
@@ -431,11 +437,13 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   if (kernel_features & (KERNEL_FEATURE_HAIR_RIBBON | KERNEL_FEATURE_POINTCLOUD)) {
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
   }
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   if (photon_use.volume) {
     /* Light Bender: the caustic photon pass's volume photons are custom primitives of the beam
      * estimate's acceleration structures (kernel_photon_volume.cu). */
     pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
   }
+#  endif
 
   /* Keep track of whether motion blur is enabled, so to enable/disable motion in BVH builds
    * This is necessary since objects may be reported to have motion if the Vector pass is
@@ -491,11 +499,13 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     {
       return false;
     }
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
     /* Light Bender: the caustic photon pass's modules (device_impl_photon.cpp). */
     PhotonModuleLoad photon_load;
     if (!photon_modules_read(photon_use, load_optional_module, photon_load)) {
       return false;
     }
+#  endif
     string shader_raytrace_ptx_data;
     if (use_shader_raytrace &&
         !load_optional_module(use_osl_shading ? "kernel_optix_osl_shader_raytrace" :
@@ -542,8 +552,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (use_mnee) {
       create_optix_module(pool, module_options, mnee_ptx_data, mnee_module, mnee_result);
     }
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
     /* Light Bender: the caustic photon pass's modules, in the same pool. */
     photon_modules_create(photon_use, pool, module_options, photon_load);
+#  endif
     if (use_shader_raytrace) {
       create_optix_module(pool,
                           module_options,
@@ -582,10 +594,12 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (mnee_result != OPTIX_SUCCESS) {
       set_error(
           string_printf("Failed to load OptiX MNEE kernel (%s)", optixGetErrorName(mnee_result)));
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       return false;
     }
     /* Light Bender: the caustic photon pass's modules. */
     if (!photon_modules_created(photon_load)) {
+#  endif
       return false;
     }
     if (shader_raytrace_result != OPTIX_SUCCESS) {
@@ -776,8 +790,10 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     }
   }
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: the caustic photon pass's program groups (device_impl_photon.cpp). */
   photon_program_groups(photon_use, use_shader_raytrace, group_descs);
+#  endif
 
   if (use_mnee) {
     group_descs[PG_RGEN_INTERSECT_MNEE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -927,6 +943,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     /* Set stack size depending on pipeline options. */
     optix_assert(optixPipelineSetStackSize(
         pipelines[PIP_SHADE], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   }
 
   /* Light Bender: the caustic photon pass's pipelines, CUDA kernels and first launch parameters
@@ -942,6 +959,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
                                 get_pipeline_stack_size))
   {
     return false;
+#  endif
   }
 
   { /* Create intersection-only pipeline. */
@@ -2078,11 +2096,13 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
     return;
   }
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: the caustic photon pass's launch parameters and its choice of shading binary
    * (device_impl_photon.cpp). */
   if (photon_const_copy_to(name, host, size)) {
     return;
   }
+#  endif
 
   /* Update data storage pointers in launch parameters. */
 #  define KERNEL_DATA_ARRAY(data_type, data_name) \

@@ -310,54 +310,60 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
   return false;
 }
 
+string OptiXDevice::photon_kernels_missing_reason(const int cuda_device)
+{
+  int major = 0;
+  int minor = 0;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuda_device);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuda_device);
+  string reason;
+  if (major * 10 + minor < 75) {
+    /* The photon kernels use warp instructions of Turing (RTX 20) and newer cards, which the
+     * build makes them for only (kernel/device/cuda/CMakeLists.txt, decision D52). */
+    reason = string_printf(
+        "compute capability %d.%d, the photon pass needs 7.5 (Turing) or newer", major, minor);
+  }
+  else if (!DebugFlags().cuda.adaptive_compile && have_precompiled_kernels()) {
+    /* The build's kernels, found as loading finds them: the photon pass's CUDA binary as
+     * CUDADevice::compile_kernel() searches for the closest binary or PTX, its OptiX modules as
+     * load_kernels() does. Without them loading would fail, so the pass is off instead. */
+    bool found = false;
+    for (int cubin_minor = minor; cubin_minor >= 0 && !found; cubin_minor--) {
+      found = path_exists(
+          path_get(string_printf("lib/kernel_photon_sm_%d%d.cubin.zst", major, cubin_minor)));
+    }
+    for (int ptx_major = major, ptx_minor = minor; ptx_major >= 5 && !found;) {
+      found = path_exists(path_get(
+          string_printf("lib/kernel_photon_compute_%d%d.ptx.zst", ptx_major, ptx_minor)));
+      if (ptx_minor > 0) {
+        ptx_minor--;
+      }
+      else {
+        ptx_major--;
+        ptx_minor = 9;
+      }
+    }
+    if (!found) {
+      reason = string_printf(
+          "the build has no photon kernels for compute capability %d.%d", major, minor);
+    }
+    else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
+             path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
+    {
+      reason = "the build has no OptiX photon modules";
+    }
+  }
+  /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. The
+   * photon volume module is needed with Volume Caustics only (has_photon_volume_kernels()). */
+  return reason;
+}
+
 bool OptiXDevice::has_photon_caustics_kernels() const
 {
   /* Once per device: the card and the build don't change. Called while the scene updates, after
    * the debug flags are known. */
   std::call_once(photon_kernels_once_, [this]() {
-    int major = 0;
-    int minor = 0;
-    cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevId);
-    cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevId);
-    string reason;
-    if (major * 10 + minor < 75) {
-      /* The photon kernels use warp instructions of Turing (RTX 20) and newer cards, which the
-       * build makes them for only (kernel/device/cuda/CMakeLists.txt, decision D52). */
-      reason = string_printf(
-          "compute capability %d.%d, the photon pass needs 7.5 (Turing) or newer", major, minor);
-    }
-    else if (!DebugFlags().cuda.adaptive_compile && have_precompiled_kernels()) {
-      /* The build's kernels, found as loading finds them: the photon pass's CUDA binary as
-       * CUDADevice::compile_kernel() searches for the closest binary or PTX, its OptiX modules as
-       * load_kernels() does. Without them loading would fail, so the pass is off instead. */
-      bool found = false;
-      for (int cubin_minor = minor; cubin_minor >= 0 && !found; cubin_minor--) {
-        found = path_exists(
-            path_get(string_printf("lib/kernel_photon_sm_%d%d.cubin.zst", major, cubin_minor)));
-      }
-      for (int ptx_major = major, ptx_minor = minor; ptx_major >= 5 && !found;) {
-        found = path_exists(path_get(
-            string_printf("lib/kernel_photon_compute_%d%d.ptx.zst", ptx_major, ptx_minor)));
-        if (ptx_minor > 0) {
-          ptx_minor--;
-        }
-        else {
-          ptx_major--;
-          ptx_minor = 9;
-        }
-      }
-      if (!found) {
-        reason = string_printf(
-            "the build has no photon kernels for compute capability %d.%d", major, minor);
-      }
-      else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-               path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
-      {
-        reason = "the build has no OptiX photon modules";
-      }
-    }
-    /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. The
-     * photon volume module is needed with Volume Caustics only (has_photon_volume_kernels()). */
+    const string reason = photon_kernels_missing_reason(cuDevId);
     photon_kernels_available_ = reason.empty();
     if (!photon_kernels_available_) {
       LOG_WARNING << "Caustic photons: off on " << info.description << " (" << reason

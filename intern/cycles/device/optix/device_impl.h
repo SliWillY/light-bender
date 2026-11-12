@@ -13,9 +13,11 @@
 
 #  include "util/task.h"
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 #  include <functional>
 #  include <mutex>
+#  endif
 
 CCL_NAMESPACE_BEGIN
 
@@ -45,11 +47,13 @@ enum {
   PG_RGEN_EVAL_CURVE_SHADOW_TRANSPARENCY,
   PG_RGEN_INIT_FROM_CAMERA,
   PG_RGEN_EVAL_VOLUME_DENSITY,
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: Caustic photon pass (kernel_photon.cu, kernel_photon_volume.cu). */
   PG_RGEN_PHOTON_TRACE,
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
   PG_RGEN_SHADE_VOLUME_PHOTON,
   PG_RGEN_PHOTON_BEAM_CHECK,
+#  endif
 
   /* Miss */
   PG_MISS,
@@ -79,10 +83,12 @@ enum {
   PG_HITS_POINTCLOUD,
   PG_HITV_POINTCLOUD,
   PG_HITL_POINTCLOUD,
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   /* The caustic photon pass's beam estimate (kernel_photon_volume.cu): after the scene's hit
    * groups, in the SBT only of the launches of PIP_PHOTON_VOLUME (PHOTON_BEAM_SBT_OFFSET). */
   PG_HIT_PHOTON_BEAM,
+#  endif
 
   /* Callable */
   PG_CALL_SVM_AO,
@@ -99,6 +105,7 @@ static const int CALLABLE_PROGRAM_GROUPS_BASE = PG_CALL_SVM_AO;
 static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 
 /* List of OptiX pipelines. */
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 /* PIP_PHOTON_TRACE: the caustic photon pass's photon trace, in a pipeline of its own so that its
  * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes;
@@ -111,6 +118,9 @@ enum {
   PIP_PHOTON_VOLUME,
   NUM_PIPELINES
 };
+#  else
+enum { PIP_SHADE, PIP_INTERSECT, NUM_PIPELINES };
+#  endif
 
 /* A single shader binding table entry. */
 struct SbtRecord {
@@ -124,6 +134,7 @@ class OptiXDevice : public CUDADevice {
   OptixModule optix_module = nullptr;
   OptixModule mnee_module = nullptr;
   OptixModule shader_raytrace_module = nullptr;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   /* Caustic photon pass: its modules, the photon trace with the lean shader data in its own
    * (kernel_photon_lean.cu), and whether surface shading runs there (load_kernels()). */
@@ -138,6 +149,7 @@ class OptiXDevice : public CUDADevice {
   bool use_photon_volume_shading = false;
   /* The photon pass's launch parameters have their first values (load_kernels()). */
   bool photon_launch_params_set = false;
+#  endif
   OptixModule builtin_modules[4] = {};
   OptixPipeline pipelines[NUM_PIPELINES] = {};
   OptixProgramGroup groups[NUM_PROGRAM_GROUPS] = {};
@@ -161,6 +173,7 @@ class OptiXDevice : public CUDADevice {
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: Caustic photon pass: whether the card and the build have its kernels, found once
    * (has_photon_caustics_kernels()). */
   mutable std::once_flag photon_kernels_once_;
@@ -168,6 +181,7 @@ class OptiXDevice : public CUDADevice {
   /* The same for the photon volume module (has_photon_volume_kernels()). */
   mutable std::once_flag photon_volume_kernels_once_;
   mutable bool photon_volume_kernels_available_ = false;
+#  endif
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
@@ -187,6 +201,7 @@ class OptiXDevice : public CUDADevice {
 
   bool load_osl_kernels() override;
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: the caustic photon pass's part of load_kernels(), of the destructor and of
    * const_copy_to() (device_impl_photon.cpp). */
   /* Which of its modules the scene's kernel features need. */
@@ -237,6 +252,10 @@ class OptiXDevice : public CUDADevice {
                                                   unsigned int &)> &get_pipeline_stack_size);
   bool photon_const_copy_to(const char *name, void *host, size_t size);
 
+  /* Why the caustic photon pass can't render on the card with this CUDA device number, with
+   * this build's kernels; empty if it can (has_photon_caustics_kernels(), and the UI through
+   * device_optix_photon_caustics_available()). */
+  static string photon_kernels_missing_reason(int cuda_device);
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;
   bool has_photon_camera_kernel() const override;
@@ -259,6 +278,7 @@ class OptiXDevice : public CUDADevice {
                             device_ptr output,
                             size_t output_size,
                             uint64_t &r_handle) override;
+#  endif
 
   bool build_optix_bvh(BVHOptiX *bvh,
                        OptixBuildOperation operation,

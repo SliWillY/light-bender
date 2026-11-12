@@ -147,6 +147,7 @@ CUDADevice::~CUDADevice()
   image_info.free();
   if (cuModule) {
     cuda_assert(cuModuleUnload(cuModule));
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   }
   /* Light Bender: photon caustics. */
   if (photon_general_pool_) {
@@ -158,6 +159,7 @@ CUDADevice::~CUDADevice()
   }
   if (cuPhotonModule) {
     cuda_assert(cuModuleUnload(cuPhotonModule));
+#  endif
   }
   cuda_assert(cuDevicePrimaryCtxRelease(cuDevice));
 }
@@ -493,6 +495,7 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   }
 
   return (result == CUDA_SUCCESS);
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 }
 
 /* Light Bender: photon caustics. */
@@ -633,6 +636,7 @@ void CUDADevice::photon_set_maps(const void *host, const size_t size)
   if (photon_coop_kernel_maps_) {
     cuda_assert(cuMemcpyHtoD(photon_coop_kernel_maps_, host, size));
   }
+#  endif
 }
 
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
@@ -911,22 +915,30 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
     scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
   }
 
+  /* Update data storage pointers in launch parameters. */
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
-  /* Update data storage pointers in launch parameters. The caustic photon pass's binary, while
-   * loaded, gets the same (load_photon_kernels()). */
-#  define KERNEL_DATA_ARRAY(data_type, data_name) \
-    if (strcmp(name, #data_name) == 0) { \
-      cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
-      if (photon_kernel_params_) { \
-        cuda_assert(cuMemcpyHtoD( \
-            photon_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
-      } \
-      if (photon_coop_kernel_params_) { \
-        cuda_assert(cuMemcpyHtoD( \
-            photon_coop_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
-      } \
-      return; \
-    }
+  /* The caustic photon pass's binary, while loaded, gets the same (load_photon_kernels()). */
+#    define KERNEL_DATA_ARRAY(data_type, data_name) \
+      if (strcmp(name, #data_name) == 0) { \
+        cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
+        if (photon_kernel_params_) { \
+          cuda_assert(cuMemcpyHtoD( \
+              photon_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
+        } \
+        if (photon_coop_kernel_params_) { \
+          cuda_assert(cuMemcpyHtoD( \
+              photon_coop_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
+        } \
+        return; \
+      }
+#  else
+#    define KERNEL_DATA_ARRAY(data_type, data_name) \
+      if (strcmp(name, #data_name) == 0) { \
+        cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
+        return; \
+      }
+#  endif
   KERNEL_DATA_ARRAY(KernelData, data)
   KERNEL_DATA_ARRAY(IntegratorStateGPU, integrator_state)
 #  include "kernel/data_arrays.h"

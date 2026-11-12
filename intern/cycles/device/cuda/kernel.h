@@ -31,6 +31,7 @@ class CUDADeviceKernel {
 class CUDADeviceKernels {
  public:
   void load(CUDADevice *device);
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: The caustic photon pass's kernels, from their own module. */
   void load_photon(CUDADevice *device, CUmodule module);
   /* The photon surface shading with the general gather, from the coop module (M3.IQF): get()
@@ -44,13 +45,16 @@ class CUDADeviceKernels {
   {
     return photon_coop_shade_;
   }
+#  endif
   const CUDADeviceKernel &get(DeviceKernel kernel) const;
   bool available(DeviceKernel kernel) const;
 
  protected:
   CUDADeviceKernel kernels_[DEVICE_KERNEL_NUM];
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   CUDADeviceKernel photon_coop_shade_;
   bool use_photon_coop_ = false;
+#  endif
   bool loaded = false;
 };
 

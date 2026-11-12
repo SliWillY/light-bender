@@ -129,4 +129,15 @@ unique_ptr<Device> device_optix_create(const DeviceInfo &info,
 #endif
 }
 
+/* Light Bender: photon caustics. */
+bool device_optix_photon_caustics_available(const DeviceInfo &info)
+{
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+  return info.type == DEVICE_OPTIX && OptiXDevice::photon_kernels_missing_reason(info.num).empty();
+#else
+  (void)info;
+  return false;
+#endif
+}
+
 CCL_NAMESPACE_END

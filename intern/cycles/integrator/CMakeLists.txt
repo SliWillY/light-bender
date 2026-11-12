@@ -32,7 +32,6 @@ set(SRC
   path_trace_work_gpu.cpp
   # Light Bender: photon caustics.
   photon_caustics.cpp
-  photon_caustics_gpu.cpp
   render_scheduler.cpp
   shader_eval.cpp
   work_balancer.cpp
@@ -61,12 +60,21 @@ set(SRC_HEADERS
   path_trace_work_gpu.h
   # Light Bender: photon caustics.
   photon_caustics.h
-  photon_caustics_gpu.h
   render_scheduler.h
   shader_eval.h
   work_balancer.h
   work_tile_scheduler.h
 )
+
+# Light Bender: photon caustics on the GPU.
+if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
+  list(APPEND SRC
+    photon_caustics_gpu.cpp
+  )
+  list(APPEND SRC_HEADERS
+    photon_caustics_gpu.h
+  )
+endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
 set(LIB
   PUBLIC cycles_device

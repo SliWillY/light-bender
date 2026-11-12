@@ -8,8 +8,10 @@
 
 #include "integrator/pass_accessor_gpu.h"
 #include "integrator/path_trace_display.h"
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 #include "integrator/photon_caustics_gpu.h"
+#endif
 
 #include "scene/scene.h"
 #include "session/buffers.h"
@@ -141,8 +143,10 @@ void PathTraceWorkGPU::alloc_integrator_soa()
         kernel_features, integrator_state_soa_volume_stack_size_);
 
     max_num_paths_ = queue_->num_concurrent_states(single_state_size);
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
     /* Light Bender: photon caustics. */
     states_sized_with_photons_ = (photon_caustics_ != nullptr);
+#endif
 
     /* A 1:4 busy:total ratio was found to give good performance, independent of the
      * total state count. This is the number of states which keeps the device occupied
@@ -239,6 +243,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
     LOG_TRACE << "GPU SoA state size: " << string_human_readable_size(total_soa_size);
   }
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 }
 
 /* Light Bender: photon caustics. */
@@ -258,6 +263,7 @@ void PathTraceWorkGPU::free_integrator_soa()
   min_num_active_main_paths_ = 0;
   max_active_main_path_index_ = 0;
   states_sized_with_photons_ = false;
+#endif
 }
 
 void PathTraceWorkGPU::alloc_integrator_queue()
@@ -407,10 +413,12 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
                              samples_num,
                              sample_offset,
                              device_scene_->data.integrator.scrambling_distance);
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender (D63), M3.STF: the samples' start reads their photon maps' weights under Noise
    * Threshold (photon_nt_init_sample()). */
   work_tile_scheduler_.set_photon_maps(photon_caustics_ ? photon_caustics_->maps_table_device_pointer() :
                                                           0);
+#endif
 
   enqueue_reset();
 
@@ -1412,6 +1420,7 @@ int PathTraceWorkGPU::kernel_max_active_main_path_index(DeviceKernel kernel)
                                            max_active_main_path_index_;
 }
 
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 bool PathTraceWorkGPU::supports_photon_caustics() const
 {
@@ -1634,5 +1643,6 @@ void PathTraceWorkGPU::photon_set_device_pending_radius(const float radius)
     photon_caustics_->set_pending_radius(radius);
   }
 }
+#endif
 
 CCL_NAMESPACE_END

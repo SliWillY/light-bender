@@ -41,6 +41,7 @@ void CUDADeviceKernels::load(CUDADevice *device)
   loaded = true;
 }
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
 {
@@ -109,14 +110,17 @@ void CUDADeviceKernels::load_photon_coop(CUDADevice *device, CUmodule module)
       cuOccupancyMaxPotentialBlockSize(
           &kernel.min_blocks, &kernel.num_threads_per_block, kernel.function, nullptr, 0, 0));
 }
+#  endif
 
 const CUDADeviceKernel &CUDADeviceKernels::get(DeviceKernel kernel) const
 {
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   if (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON && use_photon_coop_ &&
       photon_coop_shade_.function)
   {
     return photon_coop_shade_;
   }
+#  endif
   return kernels_[(int)kernel];
 }
 

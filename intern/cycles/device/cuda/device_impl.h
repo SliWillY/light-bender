@@ -28,6 +28,7 @@ class CUDADevice : public GPUDevice {
   CUdevice cuDevice;
   CUcontext cuContext;
   CUmodule cuModule;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   /* The caustic photon pass's kernels (load_photon_kernels()), or null; their binary's copy of
    * kernel_params, which const_copy_to() keeps equal to the main binary's, and its pointer to the
@@ -44,6 +45,7 @@ class CUDADevice : public GPUDevice {
   CUdeviceptr photon_coop_kernel_maps_ = 0;
   CUdeviceptr photon_general_pool_ = 0;
   size_t photon_general_pool_bytes_ = 0;
+#  endif
   bool integrated_gpu = false;
   int pitch_alignment;
   int max_shared_mem_bytes = 0;
@@ -75,6 +77,7 @@ class CUDADevice : public GPUDevice {
   string compile_kernel(const string &cflags, const char *name, bool optix = false);
 
   bool load_kernels(uint64_t kernel_features) override;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once, compiled for
    * kernel_features where kernels compile at run time. */
@@ -83,6 +86,7 @@ class CUDADevice : public GPUDevice {
   void photon_set_maps(const void *host, size_t size);
   void load_photon_coop_kernel(const string &photon_cubin, CUdeviceptr main_kernel_params);
   void photon_alloc_general_pool();
+#  endif
   void reserve_local_memory(uint64_t kernel_features);
 
   /* All memory types. */

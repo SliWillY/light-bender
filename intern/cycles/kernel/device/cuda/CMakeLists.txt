@@ -12,10 +12,14 @@ set(INC_SYS
 
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
-  # Light Bender: photon caustics.
-  kernel_photon.cu
-  kernel_photon_coop.cu
 )
+# Light Bender: photon caustics on the GPU.
+if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
+  list(APPEND SRC_KERNEL_DEVICE_CUDA
+    kernel_photon.cu
+    kernel_photon_coop.cu
+  )
+endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
 set(SRC_KERNEL_DEVICE_CUDA_HEADERS
   compat.h
@@ -237,6 +241,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
     $<TARGET_PROPERTY:cycles_kernel,INTERFACE_SOURCES>
   )
   # Light Bender: photon caustics.
+  if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   # The caustic photon pass's kernels (kernel_photon.cu): a binary of their own, loaded only by
   # renders with the photon pass on the GPU.
   set(cuda_photon_sources kernel_photon.cu
@@ -246,6 +251,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
   # The camera's surface shading with the general photon gather (kernel_photon_coop.cu, M3.IQF):
   # a binary of its own, for interactive sessions.
   set(cuda_photon_coop_sources kernel_photon_coop.cu ${cuda_photon_sources})
+  endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
   set(cuda_cubins "")
 
   # Modifies in parent scope:
@@ -313,7 +319,9 @@ if(WITH_CYCLES_CUDA_BINARIES)
 
   set(prev_arch "none")
   # Light Bender: photon caustics.
+  if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   set(prev_photon_arch "none")
+  endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
   foreach(arch ${CYCLES_CUDA_BINARIES_ARCH})
     if("${arch}" MATCHES ".*_3.")
       message(STATUS "CUDA binaries for ${arch} are no longer supported, skipped.")
@@ -327,6 +335,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
       cycles_cuda_kernel_add(${arch} ${prev_arch} kernel "" "${cuda_sources}" FALSE)
 
       # Light Bender: photon caustics.
+      if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
       # The caustic photon pass's kernels need Turing (compute capability 7.5) or newer: their
       # sort uses warp match instructions that older cards lack. Cards without a photon binary
       # render without the photon pass (OptiXDevice::has_photon_caustics_kernels()).
@@ -368,6 +377,7 @@ if(WITH_CYCLES_CUDA_BINARIES)
         message(STATUS "Cycles CUDA: no caustic photon kernels for ${arch} (Turing, sm_75, and newer only)")
       endif()
       unset(_photon_arch_version)
+      endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
       if(WITH_CYCLES_CUDA_BUILD_SERIAL)
         set(prev_arch ${arch})

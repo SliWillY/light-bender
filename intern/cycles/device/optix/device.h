@@ -25,4 +25,10 @@ unique_ptr<Device> device_optix_create(const DeviceInfo &info,
  * Does not require usage of the OptiX API, only CUDA API. */
 void device_optix_info(const vector<DeviceInfo> &cuda_devices, vector<DeviceInfo> &devices);
 
+/* Light Bender: photon caustics. */
+/* Whether the caustic photon pass can render on this OptiX device: the build has the GPU photon
+ * code, and the card and the build have its kernels. What the render itself asks
+ * (Device::has_photon_caustics_kernels()), for the UI. */
+bool device_optix_photon_caustics_available(const DeviceInfo &info);
+
 CCL_NAMESPACE_END

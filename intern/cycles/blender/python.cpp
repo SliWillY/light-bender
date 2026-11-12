@@ -11,6 +11,9 @@
 #include "blender/sync.h"
 #include "blender/util.h"
 
+/* Light Bender: photon caustics. */
+#include "device/optix/device.h"
+
 #include "session/denoising.h"
 #include "session/merge.h"
 
@@ -463,6 +466,24 @@ static PyObject *sync_func(PyObject * /*self*/, PyObject *args)
   Py_RETURN_NONE;
 }
 
+/* Light Bender: photon caustics. */
+/* The ids of the OptiX devices the caustic photon pass can render on (the card and the build
+ * have its kernels), for the UI: none in a build without the GPU photon code. */
+static PyObject *photon_caustics_gpu_devices_func(PyObject * /*self*/, PyObject * /*args*/)
+{
+  PyObject *ret = PyList_New(0);
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+  for (const DeviceInfo &info : Device::available_devices(DEVICE_MASK_OPTIX)) {
+    if (device_optix_photon_caustics_available(info)) {
+      PyObject *id = PyUnicode_FromString(info.id.c_str());
+      PyList_Append(ret, id);
+      Py_DECREF(id);
+    }
+  }
+#endif
+  return ret;
+}
+
 static PyObject *available_devices_func(PyObject * /*self*/, PyObject *args)
 {
   const char *type_name;
@@ -910,6 +931,8 @@ static PyMethodDef methods[] = {
     {"osl_compile", osl_compile_func, METH_VARARGS, ""},
 #endif
     {"available_devices", available_devices_func, METH_VARARGS, ""},
+    /* Light Bender: photon caustics. */
+    {"photon_caustics_gpu_devices", photon_caustics_gpu_devices_func, METH_NOARGS, ""},
     {"system_info", system_info_func, METH_NOARGS, ""},
 
     /* Standalone denoising */
@@ -994,6 +1017,13 @@ void *blender::CCL_python_module_init()
 #else  /* WITH_EMBREE */
   PyModule_AddObjectRef(mod, "with_embree", Py_False);
 #endif /* WITH_EMBREE */
+
+  /* Light Bender: photon caustics. Whether the build has the GPU photon code. */
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+  PyModule_AddObjectRef(mod, "with_photon_caustics_gpu", Py_True);
+#else
+  PyModule_AddObjectRef(mod, "with_photon_caustics_gpu", Py_False);
+#endif
 
 #ifdef WITH_EMBREE_GPU
   PyModule_AddObjectRef(mod, "with_embree_gpu", Py_True);

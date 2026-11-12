@@ -18,8 +18,10 @@
 CCL_NAMESPACE_BEGIN
 
 struct KernelWorkTile;
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 class PhotonCausticsGPU;
+#endif
 
 /* Implementation of PathTraceWork which schedules work to the device in tiles which are sized
  * to match device queue's number of path states.
@@ -52,6 +54,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
 
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: Caustic photon pass on OptiX (PhotonCausticsGPU). */
   bool supports_photon_caustics() const override;
   bool photon_map_on_device() const override
@@ -92,12 +95,15 @@ class PathTraceWorkGPU : public PathTraceWork {
   bool photon_count_caustic_pixels(uint64_t &r_marked) override;
   void photon_device_surface_positions(vector<float3> &r_positions) override;
   void photon_set_device_pending_radius(float radius) override;
+#endif
 
  protected:
   void alloc_integrator_soa();
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Free the integrator states, so that the next alloc_integrator_soa() sizes them again for the
    * device's free memory (the caustic photon pass's memory claimed or freed). */
   void free_integrator_soa();
+#endif
   void alloc_integrator_queue();
   void alloc_integrator_sorting();
   void alloc_integrator_path_split();
@@ -189,6 +195,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   device_vector<int> integrator_next_main_path_index_;
   device_vector<int> integrator_next_shadow_path_index_;
 
+#ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: Caustic photon pass, created by photon_reserve(). */
   unique_ptr<PhotonCausticsGPU> photon_caustics_;
   /* The integrator states were sized beside a photon reservation. */
@@ -200,6 +207,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   size_t photon_denoiser_room_ = 0;
   /* The volume table's slots (photon_set_volume_slots()), also for a reservation made later. */
   size_t photon_volume_slots_ = 0;
+#endif
 
   /* Temporary buffer to get an array of queued path for a particular kernel. */
   device_vector<int> queued_paths_;

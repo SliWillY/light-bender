@@ -272,6 +272,20 @@ if(WITH_CYCLES_DEVICE_OPTIX)
   endif()
 endif()
 
+# Light Bender: photon caustics on the GPU (M3.6.T3 item 8, decision D87). With the option off
+# photon caustics render on the CPU only and GPUs render as without them (the free build): the
+# GPU photon kernels and their host code are then not built. The host define has the option's
+# name. The free source has neither (checkpoint0/suite/tools/free_source.py cuts the marked
+# blocks).
+# WITH_CYCLES_PHOTON_CAUSTICS_GPU option begin
+option(WITH_CYCLES_PHOTON_CAUSTICS_GPU "Enable Cycles photon caustics on the GPU (OptiX)" ON)
+if(WITH_CYCLES_PHOTON_CAUSTICS_GPU AND WITH_CYCLES_DEVICE_OPTIX AND WITH_CYCLES_DEVICE_CUDA)
+  add_definitions(-DWITH_CYCLES_PHOTON_CAUSTICS_GPU)
+else()
+  set(WITH_CYCLES_PHOTON_CAUSTICS_GPU OFF)
+endif()
+# WITH_CYCLES_PHOTON_CAUSTICS_GPU option end
+
 if(WITH_CYCLES_DEVICE_METAL)
   add_definitions(-DWITH_METAL)
 endif()

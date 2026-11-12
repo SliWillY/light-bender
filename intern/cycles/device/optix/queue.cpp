@@ -21,13 +21,18 @@ void OptiXDeviceQueue::init_execution()
   CUDADeviceQueue::init_execution();
 }
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
 static bool is_optix_specific_kernel(DeviceKernel kernel,
                                      bool osl_shading,
                                      bool osl_camera,
                                      bool photon_shading,
                                      bool photon_volume_shading)
+#  else
+static bool is_optix_specific_kernel(DeviceKernel kernel, bool osl_shading, bool osl_camera)
+#  endif
 {
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* The caustic photon pass: the photon trace, and surface shading with the gather and shader
    * ray-tracing nodes, run in the photon module (kernel_photon.cu); with Volume Caustics volume
    * shading and the beam check run in the photon volume module (kernel_photon_volume.cu). */
@@ -42,6 +47,7 @@ static bool is_optix_specific_kernel(DeviceKernel kernel,
   if (photon_volume_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME) {
     return true;
   }
+#  endif
 #  ifdef WITH_OSL
   /* OSL uses direct callables to execute, so shading needs to be done in OptiX if OSL is used. */
   if (osl_shading && device_kernel_has_shading(kernel)) {
@@ -73,6 +79,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   const bool osl_camera = false;
 #  endif
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   const bool photon_shading = optix_device->use_photon_shading;
   const bool photon_volume_shading = optix_device->use_photon_volume_shading;
@@ -94,6 +101,9 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   if (!is_optix_specific_kernel(
           kernel, osl_shading, osl_camera, photon_shading, photon_volume_shading))
   {
+#  else
+  if (!is_optix_specific_kernel(kernel, osl_shading, osl_camera)) {
+#  endif
     return CUDADeviceQueue::enqueue(kernel, work_size, args);
   }
 
@@ -116,10 +126,14 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 
   set_launch_param(offsetof(KernelParamsOptiX, path_index_array), sizeof(device_ptr), 0);
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST || device_kernel_has_shading(kernel) ||
       kernel == DEVICE_KERNEL_PHOTON_BEAM_CHECK)
   {
+#  else
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST || device_kernel_has_shading(kernel)) {
+#  endif
     /* The beam check's data come through the path index and render buffer parameters
      * (kernel_photon_volume.cu). */
     set_launch_param(offsetof(KernelParamsOptiX, render_buffer), sizeof(device_ptr), 1);
@@ -162,6 +176,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       /* Light Bender: photon caustics. */
       if (photon_shading) {
         pipeline = optix_device->pipelines[PIP_PHOTON_SHADE];
@@ -169,8 +184,10 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
                                   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON * sizeof(SbtRecord);
         break;
       }
+#  endif
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_SURFACE_RAYTRACE * sizeof(SbtRecord);
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       break;
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
       pipeline = optix_device->pipelines[PIP_PHOTON_TRACE];
@@ -179,12 +196,14 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
     case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
       pipeline = optix_device->pipelines[PIP_PHOTON_VOLUME];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_BEAM_CHECK * sizeof(SbtRecord);
+#  endif
       break;
     case DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE:
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_INTERSECT_MNEE * sizeof(SbtRecord);
       break;
     case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME:
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       if (photon_volume_shading) {
         /* Volume Caustics: volume shading with the beam estimate and the cut after a volume
          * scatter (kernel_photon_volume.cu). */
@@ -192,6 +211,7 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
         sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_VOLUME_PHOTON * sizeof(SbtRecord);
         break;
       }
+#  endif
       pipeline = optix_device->pipelines[PIP_SHADE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_SHADE_VOLUME * sizeof(SbtRecord);
       break;
@@ -266,11 +286,13 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   sbt_params.hitgroupRecordBase = sbt_data_ptr + HIT_PROGAM_GROUP_OFFSET * sizeof(SbtRecord);
   sbt_params.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
   sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
   if (pipeline == optix_device->pipelines[PIP_PHOTON_VOLUME]) {
     /* The caustic photon pass's beam rays use the hit group after the scene's. */
     sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS + 1;
   }
+#  endif
   sbt_params.callablesRecordBase = sbt_data_ptr + CALLABLE_PROGRAM_GROUPS_BASE * sizeof(SbtRecord);
   sbt_params.callablesRecordCount = NUM_CALLABLE_PROGRAM_GROUPS;
   sbt_params.callablesRecordStrideInBytes = sizeof(SbtRecord);

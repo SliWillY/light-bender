@@ -13,12 +13,16 @@ set(INC_SYS
 set(SRC_KERNEL_DEVICE_OPTIX
   kernel.cu
   kernel_mnee.cu
-  # Light Bender: photon caustics.
-  kernel_photon.cu
-  kernel_photon_lean.cu
-  kernel_photon_volume.cu
   kernel_shader_raytrace.cu
 )
+# Light Bender: photon caustics on the GPU.
+if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
+  list(APPEND SRC_KERNEL_DEVICE_OPTIX
+    kernel_photon.cu
+    kernel_photon_lean.cu
+    kernel_photon_volume.cu
+  )
+endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
 if(WITH_CYCLES_OSL)
   math(EXPR OSL_LIBRARY_VERSION_CODE "${OSL_VERSION_MAJOR} * 10000 + ${OSL_VERSION_MINOR} * 100 + ${OSL_VERSION_PATCH}")
@@ -120,6 +124,7 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "kernel_mnee.cu"
     "")
   # Light Bender: photon caustics.
+  if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   cycles_optix_kernel_add(
     kernel_optix_photon
     "${cuda_nvcc_executable}" "${cuda_version}"
@@ -138,6 +143,7 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "${cuda_nvcc_executable}" "${cuda_version}"
     "kernel_photon_volume.cu"
     "")
+  endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
   cycles_optix_kernel_add(
     kernel_optix_shader_raytrace
     "${cuda_nvcc_executable}" "${cuda_version}"

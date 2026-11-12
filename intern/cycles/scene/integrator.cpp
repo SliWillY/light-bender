@@ -687,6 +687,15 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
    * why. */
   if (params.use && device->info.type == DEVICE_OPTIX && !device->has_photon_caustics_kernels()) {
     params.use = false;
+#ifndef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+    /* A build without the GPU photon code (M3.6.T3 item 8): logged once, as the device does in a
+     * build with it. */
+    static std::atomic<bool> logged_build{false};
+    if (!logged_build.exchange(true)) {
+      LOG_WARNING << "Caustic photons: off on the GPU (this build renders them on the CPU only); "
+                     "the scene renders as without them";
+    }
+#endif
   }
   /* At most 2^30 photon paths per pass (photon path indices are 32-bit, decision D50). */
   params.num_photons = min(photon_caustics_photons, 1 << 30);
