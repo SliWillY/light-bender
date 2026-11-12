@@ -840,11 +840,9 @@ ccl_device_inline void photon_gpu_store_record(const uint batch_path,
 
 ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit,
                                         const uint photon_index,
-                                        IntegratorState state,
                                         const int k,
                                         const ccl_private KernelPhoton &photon)
 {
-  (void)state;
   photon_gpu_store_record(
       photon_gpu_batch_path(emit, photon_index),
       k,
@@ -856,13 +854,11 @@ ccl_device_inline void photon_gpu_store(const ccl_private KernelPhotonEmit *emit
  * (photon_volume_record_encode(), photon_phases_g_bits()). */
 ccl_device_inline void photon_gpu_store_volume(const ccl_private KernelPhotonEmit *emit,
                                                const uint photon_index,
-                                               IntegratorState state,
                                                const int k,
                                                const ccl_private KernelPhoton &photon,
                                                const Spectrum sigma_s,
                                                const uint g_bits)
 {
-  (void)state;
   photon_gpu_store_record(
       photon_gpu_batch_path(emit, photon_index),
       k,
@@ -1643,12 +1639,10 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
         float4 box;
         total += photon_area_aim_box(emit, &frame, k, &box);
       }
-      if (!(total > 0.0f) && a >= 1.0f) {
-        /* Every photon aims, and no point of the light reaches a caster in its cone. Not reached
-         * since M3.6.T3 item 6: the aim share is below 1 in both Casters modes (the host's
-         * PHOTON_AIM_PROBABILITY), or 0 for a light that can't aim. */
-        return false;
-      }
+      /* The aim share is below 1 in both Casters modes (the host's PHOTON_AIM_PROBABILITY), or 0
+       * for a light that can't aim (M3.6.T3 item 6): where no point of the light reaches a caster
+       * in its cone, the unaimed share still emits. */
+      kernel_assert(total > 0.0f || a < 1.0f);
     }
   }
 
@@ -5104,7 +5098,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           }
           photon_gpu_store_volume(emit,
                                   photon_index,
-                                  state,
                                   store_index,
                                   photon,
                                   camera_sigma ? one_spectrum() : scatter.sigma_s,
@@ -5366,7 +5359,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.light_flags = (uint(light.is_mesh ? light.object : light.id) & PHOTON_LIGHT_MASK) |
                              ((record_flags | receiver_flags) << PHOTON_LIGHT_BITS);
 #ifdef __KERNEL_OPTIX__
-        photon_gpu_store(emit, photon_index, state, store_index, photon);
+        photon_gpu_store(emit, photon_index, store_index, photon);
 #endif
       }
       if (full) {

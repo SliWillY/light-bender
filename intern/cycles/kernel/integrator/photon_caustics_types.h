@@ -486,8 +486,11 @@ ccl_device_inline void photon_time_slab_of_index(const uint index,
     *r_width = 1.0f;
     return;
   }
+  /* Level l holds the indices 2^l to 2^(l+1) - 1. Passes number 2^24 at most; the bound keeps the
+   * shift in range, and the loop finite, for any index (from 2^31 on the last level's slabs
+   * repeat). */
   uint l = 0;
-  while ((2u << l) <= index) {
+  while (l < 30u && (2u << l) <= index) {
     l++;
   }
   const uint n = 1u << l;
