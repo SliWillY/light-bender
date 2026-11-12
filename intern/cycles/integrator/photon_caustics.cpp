@@ -26,9 +26,11 @@ static_assert(sizeof(KernelPhoton) == 60,
               "KernelPhoton: 48 bytes of position, normal, direction and power, 12 of bounce "
               "counts, light index and flags");
 
-/* Probability that a photon aims at the casters with Casters: All. The rest samples its light as
- * without casters, so the caustics of every surface stay correct; M0 validated 0.8. */
-static constexpr float PHOTON_AIM_PROBABILITY_ALL = 0.8f;
+/* Probability that a photon aims at the casters, with Casters: All and Selected (M3.6.T3, D94 B:
+ * Selected aimed every photon before, and lost the light that reaches a caster through fog, a ray
+ * portal or by a bounce). The rest samples its light as without casters, so the caustics of every
+ * surface stay correct; M0 validated 0.8. The two modes differ only in what they store. */
+static constexpr float PHOTON_AIM_PROBABILITY = 0.8f;
 
 /* Objects that photons can hit: what scene_intersect() finds with the visibility of photon rays,
  * with Volume Caustics (`volume`) also objects visible only to Volume Scatter rays, which a camera
@@ -810,7 +812,8 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
       LOG_WARNING << "Caustic photons: Casters is Selected, but no light with Cast Photon "
                      "Caustics on can reach a caster directly, no emissive material has Emit "
                      "Photons on, and the world is black or has Cast Photon Caustics off: no "
-                     "photon caustics render";
+                     "photon is aimed, and only light that reaches a caster by a bounce, through "
+                     "fog or a ray portal makes caustics";
     }
   }
 }
@@ -963,8 +966,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   intensity_ = params.intensity;
   interactive_ = params.interactive;
   kernel_map_.intensity = params.intensity;
-  /* Casters: Selected traces only light toward the casters. */
-  const float aim_probability = casters_selected_ ? 1.0f : PHOTON_AIM_PROBABILITY_ALL;
+  const float aim_probability = PHOTON_AIM_PROBABILITY;
 
   /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
@@ -982,11 +984,14 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * Only the real lights: portals are packed after them in the light array and most of their
    * kernel data is never written. Only the lights with Cast Photon Caustics on, with Casters: All
    * and Selected (decision D62: an unticked light makes no caustics at all, as with the caustics
-   * cut alone), and with Selected none if there is no caster to aim at.
+   * cut alone), and with Selected none if there is no caster.
    *
    * A light that can't reach any caster (photon_caustics_light_reaches()) doesn't aim: every
-   * aimed photon would leave it in a direction it doesn't emit in. With Casters: All its photons
-   * sample the light as without casters, with Selected it emits none.
+   * aimed photon would leave it in a direction it doesn't emit in. Its photons sample the light
+   * as without casters. With Casters: Selected only light that has left a caster is stored, and
+   * the light of such a light gets to one only by a bounce, through fog or a ray portal: its
+   * estimate is scaled by the unaimed share, the part of their photons that the lights which aim
+   * spend on such light (it emitted none before M3.6.T3, and that light was lost).
    *
    * A shader whose emission is a constant scales the estimate by that constant (M3.5.T0F), so that
    * the estimate can't be far wrong; `exact` says so for the pick below. */
@@ -1020,10 +1025,6 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     const KernelLight &klight = lights[i];
     const bool reaches = i >= scene_.light_reaches.size() || scene_.light_reaches[i];
     const float light_aim_probability = reaches ? aim_probability : 0.0f;
-    if (casters_selected_ && light_aim_probability == 0.0f) {
-      LOG_DEBUG << "Caustic photons: light " << i << " can't reach a caster: no photons";
-      continue;
-    }
     const float strength = (fabsf(klight.strength[0]) + fabsf(klight.strength[1]) +
                             fabsf(klight.strength[2])) /
                            3.0f;
@@ -1048,6 +1049,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                                         -1.0f;
     if (constant_emission >= 0.0f) {
       flux *= constant_emission;
+    }
+    if (casters_selected_ && !reaches) {
+      flux *= 1.0f - aim_probability;
     }
     if (!(flux > 0.0f) || !isfinite_safe(flux)) {
       continue;

@@ -311,8 +311,9 @@ struct PhotonCancelCheck {
 };
 
 /* Set params.scene from the scene's objects, materials and lights. Call after the scene's device
- * update. With Casters: Selected and no caster, or no emitter (a ticked light that can reach a
- * caster, or an emissive material with Emit Photons on), warns that no photon caustics render. */
+ * update. With Casters: Selected and no caster, or no emitter (a ticked light, or an emissive
+ * material with Emit Photons on), warns that no photon caustics render; where no light can aim at
+ * a caster, that no photon is aimed. */
 void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &params);
 
 /* Radius Mode Auto: the first pass's gather radius is Detail times the median pixel footprint of

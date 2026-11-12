@@ -802,7 +802,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
             ('ALL', "All",
              "Every smooth glossy and every refractive surface casts caustics. Photons are aimed at "
              "ticked casters, or at the likely casters when nothing is ticked"),
-            ('SELECTED', "Selected", "Only objects and materials with Cast enabled cast caustics"),
+            ('SELECTED', "Selected",
+             "Only objects and materials with Cast enabled cast caustics. Most photons are aimed at "
+             "them, the rest find the light that reaches them indirectly"),
         ),
         update=update_photon_caustics,
         default='ALL',
@@ -1394,8 +1396,8 @@ class CyclesMaterialSettings(bpy.types.PropertyGroup):
     # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
-        description="Cast photon caustics from surfaces with this material. With Casters set to All, "
-        "photons are aimed at them",
+        description="Cast photon caustics from surfaces with this material, and aim most photons at "
+        "them. With Casters set to All, every caster casts and a tick only aims",
         update=update_photon_caustics_tick,
         default=False,
     )
@@ -1710,7 +1712,8 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
     photon_caustics_cast: BoolProperty(
         name="Cast",
         description="Cast photon caustics from this object, or from all objects of an instanced "
-        "collection. With Casters set to All, photons are aimed at it",
+        "collection, and aim most photons at it. With Casters set to All, every caster casts and a "
+        "tick only aims",
         update=update_photon_caustics_tick,
         default=False,
     )
