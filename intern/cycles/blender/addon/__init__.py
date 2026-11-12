@@ -156,8 +156,16 @@ def register():
     bpy.app.handlers.version_update.append(version_update.do_versions)
     # Light Bender: photon caustics.
     bpy.app.handlers.save_pre.append(version_update.photon_caustics_radius_mode_store)
+    bpy.app.handlers.load_pre.append(version_update.photon_caustics_radius_mode_read_pre)
     bpy.app.handlers.load_post.append(version_update.photon_caustics_radius_mode_load)
+    bpy.app.handlers.load_post_fail.append(version_update.photon_caustics_radius_mode_read_fail)
+    bpy.app.handlers.blend_import_pre.append(version_update.photon_caustics_radius_mode_read_pre)
     bpy.app.handlers.blend_import_post.append(version_update.photon_caustics_radius_mode_import)
+    bpy.app.handlers.depsgraph_update_post.append(version_update.photon_caustics_radius_mode_session)
+    bpy.app.handlers.frame_change_post.append(version_update.photon_caustics_radius_mode_session)
+    # The scenes in memory were read without these handlers: versioned by the next one that runs.
+    version_update.photon_caustics_scenes_unversioned = True
+    version_update.photon_caustics_reading_file = False
 
     cli_commands.append(bpy.utils.register_cli_command("maketx", maketx_command))
 
@@ -172,8 +180,13 @@ def unregister():
     bpy.app.handlers.version_update.remove(version_update.do_versions)
     # Light Bender: photon caustics.
     bpy.app.handlers.save_pre.remove(version_update.photon_caustics_radius_mode_store)
+    bpy.app.handlers.load_pre.remove(version_update.photon_caustics_radius_mode_read_pre)
     bpy.app.handlers.load_post.remove(version_update.photon_caustics_radius_mode_load)
+    bpy.app.handlers.load_post_fail.remove(version_update.photon_caustics_radius_mode_read_fail)
+    bpy.app.handlers.blend_import_pre.remove(version_update.photon_caustics_radius_mode_read_pre)
     bpy.app.handlers.blend_import_post.remove(version_update.photon_caustics_radius_mode_import)
+    bpy.app.handlers.depsgraph_update_post.remove(version_update.photon_caustics_radius_mode_session)
+    bpy.app.handlers.frame_change_post.remove(version_update.photon_caustics_radius_mode_session)
 
     for cmd in cli_commands:
         bpy.utils.unregister_cli_command(cmd)

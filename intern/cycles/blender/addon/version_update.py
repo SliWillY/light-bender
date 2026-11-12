@@ -64,6 +64,25 @@ def custom_bake_remap(scene):
 
 
 # Light Bender: photon caustics.
+# Where the versioning rule runs (M3.6.T3F, T0's N2). A scene with a photon setting stored but no
+# Radius Mode is taken for one saved before M3 (photon_caustics_radius_mode_versions()). That is
+# right only for a scene that came from a file, so the rule runs only where scenes come from files:
+# do_versions() and load_post, blend_import_post, and once after the add-on was enabled with a file
+# already open. Every scene is stamped there (its Radius Mode and Radius stored as they are), so a
+# scene without the stamp later was made in this session: it is stamped as it is, at save_pre and
+# at the first depsgraph update or frame change after it was made. Before, save_pre ran the rule
+# too, and a new
+# scene whose only stored photon setting was written by animation, a driver or a script (no update
+# callback, so no stamp) was saved as Fixed, 0.02 m, 100k.
+
+# The scenes in memory were read while no handler of ours ran (the add-on was just enabled): the
+# next handler versions them, as load_post would have.
+photon_caustics_scenes_unversioned = True
+# Between load_pre and load_post, and between blend_import_pre and blend_import_post: the scenes of
+# the file being read wait for the rule, and none is stamped as it is before it.
+photon_caustics_reading_file = False
+
+
 def photon_caustics_radius_mode_stamp(cscene):
     # Store the scene's Radius Mode and Radius (as they are), so that do_versions() tells the scene
     # from one saved before the setting existed, or before the Radius's default changed (M3.T6F).
@@ -82,30 +101,76 @@ def photon_caustics_radius_mode_version_and_store():
     # Every scene without a stored Radius Mode gets the versioning rule
     # (photon_caustics_radius_mode_versions()): a scene from an older file that stored a photon
     # setting keeps its look. Then the mode is stored on every local scene, as it is.
+    global photon_caustics_scenes_unversioned
     photon_caustics_radius_mode_versions()
     for scene in bpy.data.scenes:
         photon_caustics_radius_mode_stamp(scene.cycles)
+    photon_caustics_scenes_unversioned = False
+
+
+def photon_caustics_radius_mode_stamp_session():
+    # Stamp the scenes made in this session, as they are; the rule first if the add-on was enabled
+    # with a file open (see the top).
+    if photon_caustics_scenes_unversioned:
+        photon_caustics_radius_mode_version_and_store()
+        return
+    for scene in bpy.data.scenes:
+        cscene = scene.cycles
+        if not (cscene.is_property_set("photon_caustics_radius_mode") and
+                cscene.is_property_set("photon_caustics_radius")):
+            photon_caustics_radius_mode_stamp(cscene)
 
 
 @persistent
 def photon_caustics_radius_mode_store(*_args):
-    # Photon caustics' Radius Mode is stored on every scene a file saves (save_pre).
-    photon_caustics_radius_mode_version_and_store()
+    # Photon caustics' Radius Mode and Radius are stored on every scene a file saves (save_pre), as
+    # they are: a scene without them here was made in this session (see the top).
+    photon_caustics_radius_mode_stamp_session()
+
+
+@persistent
+def photon_caustics_radius_mode_session(*_args):
+    # Autosave and quit.blend write the file without save_pre. A scene made in this session whose
+    # photon settings change by the UI is stamped by their update callback (properties.py); one whose
+    # settings are written by animation, a driver or a script gets its stamp here, at the first
+    # depsgraph update or frame change after it was made (a frame change alone, as animation
+    # playback or Scene.frame_set(), is no depsgraph update for the handlers). Not while a file is
+    # being read, and not from a render job's thread.
+    if photon_caustics_reading_file or bpy.app.is_job_running('RENDER'):
+        return
+    photon_caustics_radius_mode_stamp_session()
+
+
+@persistent
+def photon_caustics_radius_mode_read_pre(*_args):
+    global photon_caustics_reading_file
+    photon_caustics_reading_file = True
+
+
+@persistent
+def photon_caustics_radius_mode_read_fail(*_args):
+    global photon_caustics_reading_file
+    photon_caustics_reading_file = False
 
 
 @persistent
 def photon_caustics_radius_mode_load(*_args):
     # Autosave and quit.blend write the file without save_pre: so the mode is stored on every scene
     # as soon as a file is loaded (load_post, after do_versions()), and on a scene made later when a
-    # photon setting changes (properties.py), so that a recovered file keeps it too.
+    # photon setting changes (properties.py) or at its first depsgraph update
+    # (photon_caustics_radius_mode_session()), so that a recovered file keeps it too.
+    global photon_caustics_reading_file
     photon_caustics_radius_mode_version_and_store()
+    photon_caustics_reading_file = False
 
 
 @persistent
 def photon_caustics_radius_mode_import(*_args):
     # Scenes appended or linked from another file (blend_import_post) skip do_versions(): versioned
     # here, as on load.
+    global photon_caustics_reading_file
     photon_caustics_radius_mode_version_and_store()
+    photon_caustics_reading_file = False
 
 
 def photon_caustics_settings_stored(cscene):
