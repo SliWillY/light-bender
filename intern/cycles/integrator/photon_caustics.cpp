@@ -316,6 +316,25 @@ static void photon_caustics_skip(const Scene *scene,
   data.skip_pass = true;
   LOG_INFO << "Caustic photons: nothing is ticked and no material can make caustics under the "
               "roughness threshold: no photon pass is traced";
+  /* A Caustics Only light stays hidden from camera paths while photons are on, and without a
+   * photon pass it lights nothing: with every light Caustics Only the render is black. By the
+   * rule, but said aloud (M3.6.T3 item 9, T0's N5). */
+  int num_caustics_only = 0;
+  for (const Object *object : scene->objects) {
+    const Geometry *geometry = object->get_geometry();
+    if (geometry && geometry->is_light() &&
+        static_cast<const Light *>(geometry)->is_photon_caustics_only)
+    {
+      num_caustics_only++;
+    }
+  }
+  if (num_caustics_only > 0) {
+    LOG_WARNING << "Caustic photons: " << num_caustics_only
+                << (num_caustics_only == 1 ? " light is" : " lights are")
+                << " Caustics Only, but no photon pass is traced (nothing is ticked and no "
+                   "material can make caustics under the Glossy Threshold): Caustics Only lights "
+                   "light nothing in this render";
+  }
 }
 
 /* Bounding spheres of the casters: one per object that photons can hit and that is ticked or uses
