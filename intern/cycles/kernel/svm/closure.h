@@ -365,10 +365,8 @@ ccl_device
         if (kernel_data.integrator.use_photon_caustics && thin_wall && !wall_reflective_caustics &&
             !refractive_caustics && !(ray_visibility & PATH_RAY_VISIBILITY_CAMERA))
         {
-          const float transmission_roughness = bsdf_thin_glass_transmission_roughness(
-              sqr(roughness), ior);
-          thin_transparent = roughness_is_almost_specular(transmission_roughness,
-                                                          transmission_roughness);
+          const float transmission_alpha = bsdf_thin_glass_transmission_alpha(sqr(roughness), ior);
+          thin_transparent = alpha_is_almost_specular(transmission_alpha, transmission_alpha);
         }
         if (thin_transparent) {
           /* The weight it has with caustics on: the transmittance with the pane's

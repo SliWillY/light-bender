@@ -2445,7 +2445,7 @@ ccl_device_inline Ray photon_camera_side_ray(const ccl_private Ray *ray,
 }
 
 /* Microfacet closures narrower than this (alpha_x * alpha_y) are sharp lobes unless they are
- * deltas (roughness_is_almost_specular()): weighted as deltas are (see the top). Below it the
+ * deltas (alpha_is_almost_specular()): weighted as deltas are (see the top). Below it the
  * camera side's evaluation over even a pdf from evaluation (photon_bsdf_sample_closure()) is off
  * at refraction, where the two sides' half vectors round differently (+26% at roughness 0.02,
  * 0.02% at 0.05 in a float model of it); the delta weight leaves out what the camera side's
@@ -2481,7 +2481,7 @@ ccl_device_inline bool photon_closure_is_sharp(const ccl_private ShaderClosure *
   }
   const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
   return (bsdf->alpha_x * bsdf->alpha_y < PHOTON_SHARP_ALPHA_SQUARED) &&
-         !roughness_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
+         !alpha_is_almost_specular(bsdf->alpha_x, bsdf->alpha_y);
 }
 
 ccl_device_inline bool photon_shader_has_sharp(const ccl_private ShaderData *sd)

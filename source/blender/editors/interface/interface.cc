@@ -1062,6 +1062,12 @@ static void but_update_old_active_from_new(Button *oldbut, Button *but)
       scroll_oldbut->visual_height = scroll_but->visual_height;
       break;
     }
+    case ButtonType::Image: {
+      ButtonImage *image_oldbut = static_cast<ButtonImage *>(oldbut);
+      ButtonImage *image_but = static_cast<ButtonImage *>(but);
+      std::swap(image_oldbut->key, image_but->key);
+      break;
+    }
     case ButtonType::ViewItem: {
       ButtonViewItem *view_item_oldbut = static_cast<ButtonViewItem *>(oldbut);
       ButtonViewItem *view_item_newbut = static_cast<ButtonViewItem *>(but);
@@ -2150,6 +2156,7 @@ bool button_context_poll_operator(bContext *C, wmOperatorType *ot, const Button 
 
 void block_post_layout_callbacks_exec(const bContext *C, ARegion *region, Block *block)
 {
+  BLI_assert(region);
   BLI_assert(block->active);
   for (const std::function<void(const bContext &C, ui::Block &block)> &callback :
        region->runtime->post_block_layout_fns)
@@ -2276,7 +2283,11 @@ void block_end_ex(const bContext *C,
 
   block->endblock = true;
   if (!postpone_callbacks) {
-    block_post_layout_callbacks_exec(C, region, block);
+    /* Post layout callbacks are stored in region data, skip blocks created without a region (like
+     * the `F3` search menu).  */
+    if (region) {
+      block_post_layout_callbacks_exec(C, region, block);
+    }
   }
   else {
     block->post_block_layout_fns_pending = true;
@@ -4499,6 +4510,9 @@ static std::unique_ptr<Button> but_new(const ButtonType type)
     case ButtonType::Scroll:
       but = std::make_unique<ButtonScrollBar>();
       break;
+    case ButtonType::Image:
+      but = std::make_unique<ButtonImage>();
+      break;
     case ButtonType::Menu:
       ATTR_FALLTHROUGH;
     case ButtonType::Block:
@@ -5370,9 +5384,12 @@ void autocomplete_update_name(AutoComplete *autocpl, const StringRef name)
 {
   char *truncate = autocpl->truncate;
   const char *startname = autocpl->startname;
+  const int len_max = int(autocpl->maxncpy) - 1;
   int match_index = 0;
-  for (int a = 0; a < std::min<size_t>(name.size(), autocpl->maxncpy) - 1; a++) {
-    if (startname[a] == 0 || startname[a] != name[a]) {
+  for (int a = 0; a < len_max; a++) {
+    /* Past the end of `name`, compare with its null terminator. */
+    const char c = (a < name.size()) ? name[a] : '\0';
+    if (startname[a] == 0 || startname[a] != c) {
       match_index = a;
       break;
     }
@@ -5387,8 +5404,8 @@ void autocomplete_update_name(AutoComplete *autocpl, const StringRef name)
     }
     else {
       /* remove from truncate what is not in bone->name */
-      for (int a = 0; a < std::min<size_t>(name.size(), autocpl->maxncpy) - 1; a++) {
-        if (name[a] == 0) {
+      for (int a = 0; a < len_max; a++) {
+        if (a == name.size()) {
           truncate[a] = 0;
           break;
         }

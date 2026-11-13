@@ -591,9 +591,8 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
   const bool has_reflection = !is_zero(closure->reflection_tint);
   const bool has_transmission = !is_zero(closure->transmission_tint);
 
-  int label = roughness_is_almost_specular(closure->roughness, closure->roughness) ?
-                  LABEL_SINGULAR :
-                  LABEL_GLOSSY;
+  int label = alpha_is_almost_specular(closure->alpha, closure->alpha) ? LABEL_SINGULAR :
+                                                                         LABEL_GLOSSY;
   if (has_transmission) {
     label |= LABEL_TRANSMIT;
   }
@@ -610,9 +609,9 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
       (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) &&
       !(path_visibility & PATH_RAY_VISIBILITY_CAMERA))
   {
-    const float transmission_roughness = bsdf_thin_glass_transmission_roughness(closure->roughness,
-                                                                                closure->ior);
-    if (roughness_is_almost_specular(transmission_roughness, transmission_roughness)) {
+    const float transmission_alpha = bsdf_thin_glass_transmission_alpha(closure->alpha,
+                                                                        closure->ior);
+    if (alpha_is_almost_specular(transmission_alpha, transmission_alpha)) {
       /* The weight it has with caustics on: the transmittance with the pane's inter-reflections
        * (bsdf_thin_glass_fresnel()), which asking for the transmission alone would drop with the
        * reflection. Layers below keep the weight they have with caustics on as well. */
@@ -636,8 +635,8 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
   if (osl_closure_skip(kg,
                        path_visibility,
                        label,
-                       has_reflection ? closure->roughness : 0.0f,
-                       has_reflection ? closure->roughness : 0.0f))
+                       has_reflection ? closure->alpha : 0.0f,
+                       has_reflection ? closure->alpha : 0.0f))
   {
 #else
   if (osl_closure_skip(kg, path_visibility, label)) {
@@ -650,8 +649,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
   const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
 #ifdef __PHOTON_HUNKS__
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0 ||
-                                    photon_lobe_is_rough(
-                                        kg, closure->roughness, closure->roughness));
+                                    photon_lobe_is_rough(kg, closure->alpha, closure->alpha));
 #else
                                     (path_visibility & PATH_RAY_VISIBILITY_DIFFUSE) == 0);
 #endif
@@ -670,7 +668,7 @@ ccl_device void osl_closure_thin_glass_setup(KernelGlobals kg,
                                                      tint,
                                                      rgb_to_spectrum(weight),
                                                      valid_reflection_N,
-                                                     closure->roughness,
+                                                     closure->alpha,
                                                      closure->ior,
                                                      thinfilm,
                                                      path_visibility,
