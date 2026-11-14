@@ -308,7 +308,26 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
 }
 
-/* Light Bender (D63), M3.5.QSP, M3.5.QSPF, M3.5.QSPF-B: true only when all of these hold:
+/* Light Bender (D63), M3.6.VF: the debug variable CYCLES_PHOTON_DENOISE_ADDBACK, read once:
+ * exactly "0" turns the add-back off, so a photon render's OptiX denoise gets stock's clamp (the
+ * suite's dnoptix stage renders its exact check's reference so, with the same binary); unset or
+ * any other value: on. Read only while the photon pass renders (photon_caustics_active_ comes
+ * first). */
+static bool photon_denoise_addback_enabled()
+{
+  static const bool enabled = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_ADDBACK");
+    const bool off = value != nullptr && value[0] == '0' && value[1] == '\0';
+    if (off) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_ADDBACK=0, the OptiX denoiser keeps "
+                  "stock's input clamp (no add-back)";
+    }
+    return !off;
+  }();
+  return enabled;
+}
+
+/* Light Bender (D63), M3.5.QSP, M3.5.QSPF, M3.5.QSPF-B, M3.6.VF: true only when all of these hold:
  * - the caustic photon pass rendered the buffer (photon_caustics_active_, set before each
  *   denoise_buffer(): photons on, one device, the photon kernels present, the pass not skipped
  *   for want of a sharp lobe). PathTrace::denoise() reads PathTrace::photon_caustics_active();
@@ -321,7 +340,8 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
  *   shows as Combined (BufferParams::get_actual_display_pass(); the approximate shadow catcher
  *   builds on the denoised matte too);
  * - the noisy and denoised buffers have the same width and height (the excess is indexed by
- *   the pixel in both).
+ *   the pixel in both);
+ * - CYCLES_PHOTON_DENOISE_ADDBACK is not "0" (photon_denoise_addback_enabled()).
  * Otherwise stock's clamp stays: Denoise Animation (its own Denoiser, where the flag is never
  * set), OptiX upscaling, a view layer whose photon pass is skipped (tiled or not), other
  * denoisers.
@@ -331,7 +351,8 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
 bool DenoiserGPU::denoise_keeps_clamped_color(const DenoiseContext &context,
                                               const DenoisePass &pass) const
 {
-  return photon_caustics_active_ && context.denoise_params.type == DENOISER_OPTIX &&
+  return photon_caustics_active_ && photon_denoise_addback_enabled() &&
+         context.denoise_params.type == DENOISER_OPTIX &&
          context.denoise_params.upscale_factor == 1.0f &&
          (pass.type == PASS_COMBINED || pass.type == PASS_SHADOW_CATCHER_MATTE) &&
          context.buffer_params.width == context.denoised_buffer_params.width &&
