@@ -5280,14 +5280,17 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
  * PHOTON_MAX_STORED_PER_PATH surface and PHOTON_MAX_VOLUME_STORED_PER_PATH volume photons,
  * `max_photons` in all, and returns how many it stored. A path that has light to store beyond
  * those ends there and sets `*r_capped`, so the caller knows its later light is missing; otherwise
- * `*r_capped` is left as it is. `state` is scratch space for shader evaluation. */
+ * `*r_capped` is left as it is. `state` is scratch space for shader evaluation. With Guiding a
+ * path that stores photons sets `*r_guide_word` to the word they share (photon_guide_word()); it
+ * isn't read otherwise. */
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
                                        ccl_private KernelPhoton *photons,
                                        const int max_photons,
-                                       ccl_private bool *r_capped)
+                                       ccl_private bool *r_capped,
+                                       ccl_private uint *r_guide_word)
 {
   if (emit->num_lights == 0) {
     return 0;
@@ -5347,8 +5350,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.time = photon_time_sample(kg, emit, photon_index);
 #ifdef __PHOTON_GUIDE__
   /* Guiding: the path's emitter, and its word until it leaves inside an aim domain. */
-  light.guide_emitter = (light_index < emit->guide_num_emitters) ? light_index : -1;
-  light.guide_word = (light.guide_emitter >= 0) ? photon_guide_word_outside(light_index) :
+  light.guide_emitter = (emit->guide_num_emitters > 0) ? emit->guide_slot[light_index] : -1;
+  light.guide_word = (light.guide_emitter >= 0) ? photon_guide_word_outside(light.guide_emitter) :
                                                   PHOTON_GUIDE_NONE;
 #endif
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
@@ -5662,7 +5665,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.no_glossy_receiver = 0;
           photon.direct = 0;
 #  ifdef __PHOTON_GUIDE__
-          photon.guide = light.guide_word;
+          *r_guide_word = light.guide_word;
 #  endif
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
                                 PHOTON_LIGHT_MASK) |
@@ -5932,7 +5935,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         photon.no_glossy_receiver = uint8_t(!(kinds & PHOTON_KIND_GLOSSY));
         photon.direct = part_direct[p];
 #ifdef __PHOTON_GUIDE__
-        photon.guide = light.guide_word;
+        *r_guide_word = light.guide_word;
 #endif
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |

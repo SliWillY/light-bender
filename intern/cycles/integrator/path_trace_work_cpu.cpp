@@ -499,6 +499,7 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
                                     const int num_paths,
                                     const size_t max_photons,
                                     vector<KernelPhoton> &photons,
+                                    vector<uint> *guide_words,
                                     int &r_paths_kept)
 {
   /* Light Bender (decision D94 A): the kernel's copy for this scene. */
@@ -532,6 +533,8 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
     }
     const int num_wave = min(wave, num_chunks - first_chunk);
     vector<vector<KernelPhoton>> chunk_photons(num_wave);
+    /* Guiding: each photon's word, the one of its path. */
+    vector<vector<uint>> chunk_words((guide_words != nullptr) ? num_wave : 0);
     /* Paths that the kernel ended with a full buffer and light left to store. */
     vector<int> chunk_num_capped(num_wave, 0);
     vector<double> chunk_time(num_wave, 0.0);
@@ -552,9 +555,19 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
         const int end = min(begin + chunk_size, num_paths);
         for (int i = begin; i < end; i++) {
           bool capped = false;
-          const int num = kernels_.integrator_photon_trace(
-              kernel_globals, &state, &emit, uint(i), path_photons, max_photons_per_path, &capped);
+          uint guide_word = PHOTON_GUIDE_NONE;
+          const int num = kernels_.integrator_photon_trace(kernel_globals,
+                                                           &state,
+                                                           &emit,
+                                                           uint(i),
+                                                           path_photons,
+                                                           max_photons_per_path,
+                                                           &capped,
+                                                           &guide_word);
           out.insert(out.end(), path_photons, path_photons + num);
+          if (guide_words != nullptr) {
+            chunk_words[c].insert(chunk_words[c].end(), size_t(num), guide_word);
+          }
           if (capped) {
             chunk_num_capped[c]++;
           }
@@ -586,6 +599,9 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
     }
     for (int c = 0; c < num_fitting; c++) {
       photons.insert(photons.end(), chunk_photons[c].begin(), chunk_photons[c].end());
+      if (guide_words != nullptr) {
+        guide_words->insert(guide_words->end(), chunk_words[c].begin(), chunk_words[c].end());
+      }
       num_capped += chunk_num_capped[c];
     }
     if (num_fitting < num_wave) {

@@ -78,6 +78,7 @@ class PathTraceWorkCPU : public PathTraceWork {
                     const int num_paths,
                     size_t max_photons,
                     vector<KernelPhoton> &photons,
+                    vector<uint> *guide_words,
                     int &r_paths_kept) override;
   void set_photon_map(const KernelPhotonMap *map) override;
   float photon_custom_camera_angle() override;

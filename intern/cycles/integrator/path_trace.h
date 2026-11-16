@@ -424,6 +424,8 @@ class PathTrace {
   PhotonCausticsParams photon_caustics_params_;
   PhotonCausticsPass photon_caustics_pass_;
   vector<KernelPhoton> photon_caustics_buffer_;
+  /* Guiding: the word of each photon of the buffer, while a pass's emission is counted. */
+  vector<uint> photon_caustics_guide_words_;
   /* The photon memory (the GPU's, or the host's on the CPU) was too small for a pass: logged once
    * (path_trace_photon_caustics()). */
   bool photon_caustics_dropped_logged_ = false;

@@ -460,8 +460,12 @@ class PhotonCausticsPass {
 
   /* Take the photons of this pass and build the grid for gather radius `radius`. With
    * `intensity_scale` the photons' light is scaled (a pass that kept the photons of its first
-   * paths only, PathTraceWorkCPU::trace_photons()). */
-  void build(vector<KernelPhoton> &photons, float radius, float intensity_scale = 1.0f);
+   * paths only, PathTraceWorkCPU::trace_photons()). `guide_words`: the photons' words while
+   * Guiding counts the pass, which the map keeps in the order of its records. */
+  void build(vector<KernelPhoton> &photons,
+             float radius,
+             float intensity_scale = 1.0f,
+             vector<uint> *guide_words = nullptr);
 
   /* Host memory the photon map holds, in bytes. */
   size_t memory_size() const;
@@ -539,6 +543,11 @@ class PhotonCausticsPass {
     bool active = false;
     int num_emitters = 0;
     int num_casters = 0;
+    /* The guided emitters: per light of the pass its number among them or -1, and each one's
+     * light. All the lights in their order, unless their tables would be more than
+     * PHOTON_GUIDE_MAX_TABLES (guide_begin_pass()). */
+    vector<int> slot;
+    vector<int> light;
     /* Passes counted since pass 1, and their number at the last update. */
     int passes_counted = 0;
     int last_update = 0;
@@ -598,6 +607,8 @@ class PhotonCausticsPass {
 
   vector<KernelPhoton> photons_;
   vector<uint> cell_start_;
+  /* Guiding: the surface photons' words, in the order of photons_ (empty: none). */
+  vector<uint> guide_words_;
   /* Volume photons, as they come and sorted (Volume Caustics). */
   float volume_store_probability_ = 1.0f;
   /* The photon paths of the pass the volume budget was last set for (passes of different sizes

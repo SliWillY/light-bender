@@ -500,11 +500,12 @@ float photon_gather_dither_dist_sq(const float3 photon_P,
  * the sample and the bounce, so they take nothing from the path's. */
 struct PhotonGuideReservoir {
   uint rng;
-  /* S, the picked photon's x and word, and what x is multiplied by after the loop: the kernel's
-   * normalization and the subset's weight. */
+  /* S, the picked photon's x and its index in the map (its word is read once, after the loop),
+   * and what x is multiplied by after the loop: the kernel's normalization and the subset's
+   * weight. */
   float sum;
   float x;
-  uint word;
+  uint index;
   float scale;
 };
 
@@ -516,13 +517,13 @@ ccl_device_inline void photon_guide_reservoir_init(ccl_private PhotonGuideReserv
                       uint(INTEGRATOR_STATE(state, path, bounce)) ^ 0x67756964u);
   r->sum = 0.0f;
   r->x = 0.0f;
-  r->word = PHOTON_GUIDE_NONE;
+  r->index = 0u;
   r->scale = 0.0f;
 }
 
 ccl_device_inline void photon_guide_reservoir_add(ccl_private PhotonGuideReservoir *r,
                                                   const float x,
-                                                  const uint word)
+                                                  const uint index)
 {
   if (!(x > 0.0f)) {
     return;
@@ -531,7 +532,7 @@ ccl_device_inline void photon_guide_reservoir_add(ccl_private PhotonGuideReservo
   r->rng = r->rng * 747796405u + 2891336453u;
   if (float(r->rng >> 8) * (1.0f / 16777216.0f) * r->sum < x) {
     r->x = x;
-    r->word = word;
+    r->index = index;
   }
 }
 
@@ -541,7 +542,11 @@ ccl_photon_outline void photon_guide_credit(const ccl_global KernelPhotonMap *ma
                                             const ccl_private PhotonGuideReservoir *r,
                                             const Spectrum throughput)
 {
-  const uint word = r->word;
+  if (!(r->x > 0.0f)) {
+    /* No photon was picked. */
+    return;
+  }
+  const uint word = map->guide_words[r->index];
   if (word == PHOTON_GUIDE_NONE) {
     return;
   }
@@ -777,7 +782,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
         photon_guide_reservoir_add(
             guide,
             average(fabs(eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power)),
-            photon.guide);
+            k);
       }
 #endif
 

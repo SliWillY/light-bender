@@ -74,8 +74,9 @@ size_t PathTrace::photon_caustics_denoiser_room()
  * the free host memory holds, beside the photon memory held already (`held_bytes`, which the next
  * pass reuses), so that a pass of up to 2^30 paths can't take all of it. At least what one chunk
  * of the trace can store. CYCLES_PHOTON_CPU_MEMORY sets a budget in MB instead (a debug setting,
- * as CYCLES_PHOTON_GPU_MEMORY on the GPU). */
-static size_t photon_cpu_max_stored(const size_t held_bytes)
+ * as CYCLES_PHOTON_GPU_MEMORY on the GPU). With Guiding a photon also has its word, in the pass's
+ * buffer and in the map. */
+static size_t photon_cpu_max_stored(const size_t held_bytes, const bool guiding)
 {
   size_t budget;
   if (const char *budget_mb = getenv("CYCLES_PHOTON_CPU_MEMORY")) {
@@ -90,7 +91,9 @@ static size_t photon_cpu_max_stored(const size_t held_bytes)
   }
   const size_t min_photons = size_t(1024) *
                              (PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH);
-  return std::max(budget / PHOTON_CPU_PEAK_BYTES_PER_PHOTON, min_photons);
+  const size_t bytes_per_photon = PHOTON_CPU_PEAK_BYTES_PER_PHOTON +
+                                  (guiding ? 2 * sizeof(uint) : 0);
+  return std::max(budget / bytes_per_photon, min_photons);
 }
 
 void PathTrace::set_photon_caustics_params(const PhotonCausticsParams &params)
@@ -594,6 +597,7 @@ void PathTrace::photon_caustics_free_host_memory()
   photon_cache_positions_valid_ = false;
   photon_cache_generation_ = ~uint64_t(0);
   photon_caustics_buffer_ = vector<KernelPhoton>();
+  photon_caustics_guide_words_ = vector<uint>();
   photon_caustics_pass_.free_memory();
 }
 
@@ -946,9 +950,13 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   /* On the CPU a pass keeps at most the photons the host memory for photons holds. */
   const size_t max_cpu_photons = map_on_device ?
                                      0 :
-                                     photon_cpu_max_stored(photon_caustics_buffer_.capacity() *
-                                                               sizeof(KernelPhoton) +
-                                                           photon_caustics_pass_.memory_size());
+                                     photon_cpu_max_stored(
+                                         photon_caustics_buffer_.capacity() *
+                                                 sizeof(KernelPhoton) +
+                                             photon_caustics_guide_words_.capacity() *
+                                                 sizeof(uint) +
+                                             photon_caustics_pass_.memory_size(),
+                                         photon_caustics_params_.use_guiding);
   if (!map_on_device) {
     LOG_DEBUG << "Caustic photons: at most " << max_cpu_photons << " photons kept per pass";
   }
@@ -1060,12 +1068,21 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                        trace_paths == photon_caustics_params_.num_photons &&
                        photon_cpu_cache_wants(pass);
     photon_caustics_buffer_.clear();
+    /* Guiding: the photons' words, while the pass's emission is counted; no memory otherwise. */
+    vector<uint> *guide_words = nullptr;
+    if (emit.guide_num_emitters > 0) {
+      photon_caustics_guide_words_.clear();
+      guide_words = &photon_caustics_guide_words_;
+    }
+    else if (photon_caustics_guide_words_.capacity() != 0) {
+      photon_caustics_guide_words_ = vector<uint>();
+    }
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
     int paths_kept = trace_paths;
     if (emit.num_lights > 0) {
       num_capped_pass = path_trace_work->trace_photons(
-          emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, paths_kept);
+          emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, guide_words, paths_kept);
     }
     if (photon_cancel_check_.requested(time_dt(), "CPU trace end")) {
       /* The photon trace stopped part way: no grid and no sample for this pass, nothing of it
@@ -1113,19 +1130,20 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
               << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
               << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
     /* CYCLES_PHOTON_DUMP=PREFIX writes each pass's photons to PREFIX_pass{k}.bin (raw KernelPhoton
-     * records, 60 bytes each: without the guiding word, in path order), for comparing photons
-     * between devices (PhotonCausticsGPU writes the GPU's the same way). */
+     * records, 60 bytes each, in path order), for comparing photons between devices
+     * (PhotonCausticsGPU writes the GPU's the same way). */
     if (const char *dump_prefix = getenv("CYCLES_PHOTON_DUMP")) {
       const string filename = string_printf("%s_pass%d.bin", dump_prefix, pass);
       if (FILE *f = fopen(filename.c_str(), "wb")) {
-        for (const KernelPhoton &photon : photon_caustics_buffer_) {
-          fwrite(&photon, PHOTON_DUMP_RECORD_SIZE, 1, f);
-        }
+        fwrite(photon_caustics_buffer_.data(),
+               sizeof(KernelPhoton),
+               photon_caustics_buffer_.size(),
+               f);
         fclose(f);
       }
     }
     const float radius = photon_caustics_pass_radius(pass) * radius_scale;
-    photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale);
+    photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale, guide_words);
     photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
     /* Noise Threshold's probe test (M3.STF): the map's weight by its traced paths. */
     photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(trace_paths));

@@ -120,15 +120,9 @@ struct KernelPhoton {
    * (photon_trace.h, throughput_cont). 0 on receivers without a rough lobe, and for volume
    * photons. In what was padding. */
   uint8_t direct;
-  /* Guiding (M3.7.T3): where the photon's path left its light (photon_guide_word()), for the
-   * gather's credit. Written only while its pass's emission is counted. */
-  uint guide;
 };
 
-static_assert(sizeof(KernelPhoton) == 64, "CPU photon records are 64 bytes");
-/* What CYCLES_PHOTON_DUMP writes of a record: everything but the guiding word, the format the
- * dump readers know. */
-#define PHOTON_DUMP_RECORD_SIZE 60
+static_assert(sizeof(KernelPhoton) == 60, "CPU photon records are 60 bytes");
 
 ccl_device_inline uint8_t photon_count_saturate(const int count)
 {
@@ -462,9 +456,11 @@ struct KernelPhotonMap {
    * item 5): from its pass's KernelPhotonEmit::seed, so every pass dithers anew, and the CPU and
    * the GPU alike. */
   uint dither_seed = 0;
-  /* Guiding (M3.7.T3, "Guiding" below): where the gathers of this map's camera samples add their
-   * credits, and the sizes the words are checked against. Null for a map whose pass's emission
-   * isn't being counted (Guiding off, a kept map): no credits. */
+  /* Guiding (M3.7.T3, "Guiding" below): the word of each surface photon, in an array beside the
+   * records, where the gathers of this map's camera samples add their credits, and the sizes the
+   * words are checked against. Null for a map whose pass's emission isn't being counted (Guiding
+   * off, a kept map): no credits, and no words are held. */
+  const uint *guide_words = nullptr;
   uint64_t *guide_credit = nullptr;
   uint64_t *guide_share = nullptr;
   int guide_num_emitters = 0;
@@ -929,13 +925,14 @@ struct KernelPhotonEmit {
   const int2 *volume_keys = nullptr;
   const KernelPhotonVolumeCoeff *volume_coeffs = nullptr;
   uint num_volume_slots = 0;
-  /* Guiding (M3.7.T3, below): the emitters whose paths are counted and carry a word (the first
-   * guide_num_emitters of the emitters; 0: Guiding is off for this pass, and nothing below is
-   * read), the share of the aimed photons that sample the tables, the share of the paths that is
-   * traced (the cost term), per emitter whether its tables are trained, per table (emitter *
-   * num_casters + caster) its caster's weight among the emitter's and the table, and the counters
-   * of the paths emitted per table cell. */
+  /* Guiding (M3.7.T3, below): the number of emitters whose paths are counted and carry a word (0:
+   * Guiding is off for this pass, and nothing below is read), per light of the pass its number
+   * among them (-1: not guided, it emits as without Guiding), the share of the aimed photons that
+   * sample the tables, the share of the paths that is traced (the cost term), per guided emitter
+   * whether its tables are trained, per table (emitter * num_casters + caster) its caster's weight
+   * among the emitter's and the table, and the counters of the paths emitted per table cell. */
   int guide_num_emitters = 0;
+  const int *guide_slot = nullptr;
   float guide_beta = 0.0f;
   float guide_keep = 1.0f;
   const int *guide_trained = nullptr;
@@ -962,7 +959,13 @@ struct KernelPhotonEmit {
  * and credits S x_i to that photon's cell: the expectation is the cell's sum of x_i^2, the second
  * moment the tables are built from (PhotonCausticsPass::guide_update()). All counters are
  * integers (paths emitted per cell; the credits as fixed-point sums, photon_guide_sum_quantize()),
- * so what is learned doesn't depend on the order of the threads.
+ * so what is learned doesn't depend on the order of the threads. The words lie in an array beside
+ * the records (KernelPhotonMap::guide_words) that exists only for a counted pass: with Guiding off
+ * the records and their memory are as they were.
+ *
+ * At most PHOTON_GUIDE_MAX_TABLES tables: where the emitters times the casters are more, the
+ * emitters with the most light are guided and the others emit as without Guiding
+ * (PhotonCausticsPass::guide_begin_pass()).
  *
  * An untrained emitter (the first passes of a render) samples with the unguided code itself and
  * only derives its word: those passes are the render without Guiding, value for value. */

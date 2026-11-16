@@ -42,7 +42,8 @@ class CPUKernels {
                                                                   uint photon_index,
                                                                   KernelPhoton *photons,
                                                                   int max_photons,
-                                                                  bool *r_capped)>;
+                                                                  bool *r_capped,
+                                                                  uint *r_guide_word)>;
   IntegratorPhotonTraceFunction integrator_photon_trace;
 
   /* Shader evaluation. */

@@ -173,11 +173,13 @@ class PathTraceWork {
   /* Trace `num_paths` photon paths and append the stored photons to `photons`, in an order that
    * does not depend on threading, at most `max_photons` of them: those of the first
    * r_paths_kept paths (all paths if they fit). Returns the number of paths that had stored as
-   * many photons as one path can store and ended with light left to store. */
+   * many photons as one path can store and ended with light left to store. With `guide_words`
+   * (Guiding counts the pass, else null) the word of each appended photon is appended to it. */
   virtual int trace_photons(const KernelPhotonEmit & /*emit*/,
                             const int num_paths,
                             const size_t /*max_photons*/,
                             vector<KernelPhoton> & /*photons*/,
+                            vector<uint> * /*guide_words*/,
                             int &r_paths_kept)
   {
     r_paths_kept = num_paths;

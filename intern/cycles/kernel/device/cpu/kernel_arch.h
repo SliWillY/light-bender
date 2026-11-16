@@ -38,7 +38,8 @@ int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobals
                                                        uint photon_index,
                                                        KernelPhoton *photons,
                                                        int max_photons,
-                                                       bool *r_capped);
+                                                       bool *r_capped,
+                                                       uint *r_guide_word);
 #endif
 
 #undef KERNEL_INTEGRATOR_FUNCTION

@@ -83,7 +83,8 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
                                           nullptr,
                                           PHOTON_MAX_STORED_PER_PATH +
                                               PHOTON_MAX_VOLUME_STORED_PER_PATH,
-                                          &capped);
+                                          &capped,
+                                          nullptr);
   if (batch->path_counts != nullptr) {
     batch->path_counts[batch_path] = uint(num);
   }
