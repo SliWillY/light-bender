@@ -214,6 +214,8 @@ class OptiXDevice : public CUDADevice {
     bool photons = false;
     /* The photon trace with the full shader data (else the lean one, kernel_photon_lean.cu). */
     bool full = false;
+    /* Guiding: the modules are their guided copies (kernel_photon_guide.cu). */
+    bool guide = false;
     /* The photon module, the lean photon module, the volume module (Volume Caustics). */
     bool module = false;
     bool lean_module = false;

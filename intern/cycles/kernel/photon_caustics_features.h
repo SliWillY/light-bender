@@ -42,7 +42,8 @@
 #define KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME (1ULL << 35ULL)
 /* With the photon pass on the GPU: Guiding. A path state then holds its gather's credit
  * (photon_guide_index, photon_guide_value in kernel/integrator/state_template.h) until the
- * credit kernel adds it to the counters (integrator_photon_guide_credit). */
+ * credit kernel adds it to the counters (integrator_photon_guide_credit), and the photon modules
+ * loaded are the guided ones (kernel/device/optix/kernel_photon_guide.cu). */
 #define KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE (1ULL << 36ULL)
 /* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
  */
@@ -67,8 +68,15 @@
  * credit (kernel/integrator/photon_caustics_types.h, "Guiding"), wherever the photon pass is
  * compiled. On the GPU a gather leaves its credit in the path state and a kernel of its own adds
  * it to the counters, outside the shade kernels' call graph. The struct members it reads are
- * __PHOTON_LAYOUT__'s: always there. */
-#  if defined(__PHOTON_CAUSTICS__)
+ * __PHOTON_LAYOUT__'s: always there.
+ *
+ * OptiX's photon modules have it only in their guided copies (kernel_photon_guide.cu,
+ * kernel_photon_lean_guide.cu), which load with KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE. The photon
+ * trace is one ray generation program, and the guided emission compiled into it slowed every
+ * path of a render with Guiding off, by 0.27 ms a pass of 1M paths (4% of a small render's time;
+ * M3.7.T3 run 10): with Guiding off the trace is the module without that code. */
+#  if defined(__PHOTON_CAUSTICS__) && \
+      (!defined(__KERNEL_OPTIX__) || defined(__KERNEL_OPTIX_PHOTON_GUIDE__))
 #    define __PHOTON_GUIDE__
 #  endif
 

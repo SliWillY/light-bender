@@ -7,7 +7,12 @@
  * with the gather is a CUDA kernel of the photon binary, kernel/device/cuda/kernel_photon.cu). It
  * is loaded only with KERNEL_FEATURE_PHOTON_CAUSTICS, and only it and that binary have
  * __PHOTON_CAUSTICS__ (kernel/features.h), so the other modules and the CUDA kernels are built as
- * without the photon pass. */
+ * without the photon pass.
+ *
+ * This file is compiled four times: with the full and with the lean shader data
+ * (kernel_photon_lean.cu), each without Guiding and with it (kernel_photon_guide.cu,
+ * kernel_photon_lean_guide.cu; __PHOTON_GUIDE__ in kernel/photon_caustics_features.h). A scene
+ * loads one trace of the four (OptiXDevice::photon_module_use()). */
 
 #define __KERNEL_OPTIX_PHOTON__
 

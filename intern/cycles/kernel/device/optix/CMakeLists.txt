@@ -19,7 +19,9 @@ set(SRC_KERNEL_DEVICE_OPTIX
 if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   list(APPEND SRC_KERNEL_DEVICE_OPTIX
     kernel_photon.cu
+    kernel_photon_guide.cu
     kernel_photon_lean.cu
+    kernel_photon_lean_guide.cu
     kernel_photon_volume.cu
   )
 endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
@@ -137,6 +139,21 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     "kernel_photon_lean.cu"
     ""
     "kernel_photon.cu")
+  # The same two with Guiding (kernel_photon_guide.cu, kernel_photon_lean_guide.cu include
+  # kernel_photon.cu): a scene with Guiding off loads the modules without the guiding code.
+  cycles_optix_kernel_add(
+    kernel_optix_photon_guide
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_guide.cu"
+    ""
+    "kernel_photon.cu")
+  cycles_optix_kernel_add(
+    kernel_optix_photon_lean_guide
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_lean_guide.cu"
+    ""
+    "kernel_photon.cu"
+    "kernel_photon_lean.cu")
   # Volume Caustics: the beam estimate and volume shading with it.
   cycles_optix_kernel_add(
     kernel_optix_photon_volume

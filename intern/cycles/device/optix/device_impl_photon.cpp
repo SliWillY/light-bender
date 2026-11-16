@@ -44,6 +44,10 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
   use.full = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES);
   use.module = use.photons && (use.full || use_shader_raytrace);
   use.lean_module = use.photons && !use.full;
+  /* Guiding: the copies of the two with the guiding code (kernel_photon_guide.cu). Without it the
+   * photon trace and shading with shader ray-tracing nodes run the modules that don't have that
+   * code, so a render with Guiding off never pays for it. */
+  use.guide = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE);
   /* Volume Caustics: the beam estimate's module, with volume shading for camera paths. */
   use.volume = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
   return use;
@@ -74,10 +78,17 @@ bool OptiXDevice::photon_modules_read(
     const std::function<bool(const string &, string &)> &load_optional_module,
     PhotonModuleLoad &load)
 {
-  if (use.module && !load_optional_module("kernel_optix_photon", load.ptx_data)) {
+  if (use.module &&
+      !load_optional_module(use.guide ? "kernel_optix_photon_guide" : "kernel_optix_photon",
+                            load.ptx_data))
+  {
     return false;
   }
-  if (use.lean_module && !load_optional_module("kernel_optix_photon_lean", load.lean_ptx_data)) {
+  if (use.lean_module &&
+      !load_optional_module(use.guide ? "kernel_optix_photon_lean_guide" :
+                                        "kernel_optix_photon_lean",
+                            load.lean_ptx_data))
+  {
     return false;
   }
   if (use.volume && !load_optional_module("kernel_optix_photon_volume", load.volume_ptx_data)) {
@@ -216,7 +227,8 @@ bool OptiXDevice::photon_pipelines_create(
       LOG_INFO << "OptiX: photon trace pipeline with the "
                << (use.full ? "full shader data (the scene's shaders have more than " :
                               "lean shader data (the scene's shaders have at most ")
-               << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures), continuation stack " << css
+               << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures)"
+               << (use.guide ? ", the guided module" : "") << ", continuation stack " << css
                << " bytes";
     }
     else {
@@ -357,7 +369,9 @@ string OptiXDevice::photon_kernels_missing_reason(const int cuda_device)
           "the build has no photon kernels for compute capability %d.%d", major, minor);
     }
     else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-             path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
+             path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1 ||
+             path_file_size(path_get("lib/kernel_optix_photon_guide.ptx.zst")) == -1 ||
+             path_file_size(path_get("lib/kernel_optix_photon_lean_guide.ptx.zst")) == -1)
     {
       reason = "the build has no OptiX photon modules";
     }
