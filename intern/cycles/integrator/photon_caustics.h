@@ -128,6 +128,9 @@ struct PhotonCausticsParams {
   float intensity = 1.0f;
   /* Volume Caustics: photons scatter in homogeneous volumes and camera rays gather them there. */
   bool use_volume = false;
+  /* Guiding (M3.7.T3): emission learns where its photons are seen (PhotonCausticsPass::
+   * guide_begin_pass()). */
+  bool use_guiding = false;
   /* The roughness threshold as KernelIntegrator::photon_rough_threshold has it (T^4, M3.T8): 0 for
    * the rule without it, as while surface Path Guiding is on (Integrator::
    * get_photon_caustics_params()). */
@@ -387,6 +390,25 @@ class PhotonCausticsPass {
    * seed gives independent photon maps. */
   KernelPhotonEmit emit_params(int pass, int sample, uint scene_seed, int num_paths) const;
 
+  /* Guiding (M3.7.T3, decision D101; kernel/integrator/photon_caustics_types.h, "Guiding"). The
+   * emission of a traced pass is counted and its photons carry words; the gathers of its map add
+   * credits; after 2, 4, 8 ... 128 counted passes and then every 128, guide_begin_pass() turns the
+   * counters into each emitter's tables, its aim share, the emitters' pick and the cost term's
+   * share of traced paths. Every counter is an integer and the update runs in a fixed order, so a
+   * render learns the same tables whatever the threads do.
+   *
+   * guide_begin_pass(): before emit_params() of every pass that may be traced; pass 1 starts
+   * untrained. guide_end_pass(): after a pass was traced, with its paths and stored photons (a
+   * kept map's pass isn't counted). guide_set_map(): the credit counters for a map's gathers, or
+   * none for a map whose emission wasn't counted. */
+  void guide_begin_pass(int pass);
+  void guide_end_pass(int traced_paths, size_t num_stored);
+  void guide_set_map(KernelPhotonMap &map, bool counted) const;
+  void guide_set_pass_map(const bool counted)
+  {
+    guide_set_map(kernel_map_, counted);
+  }
+
   /* Time slabs: the slab of the shutter of pass `pass` (starting at 1) as its start and width in
    * the shutter's random number, width 0 in a frame without slabs (KernelPhotonEmit and
    * KernelPhotonMap::time_slab_start, time_slab_width; emit_params() sets the emission's). With
@@ -508,6 +530,56 @@ class PhotonCausticsPass {
   vector<float> light_cdf_;
   /* Probability that a photon of each emitting light aims at the casters. */
   vector<float> light_aim_probability_;
+  /* Guiding. The emitter pick and the aim shares as update_lights() computes them, under what
+   * guide_apply() writes over them. */
+  void guide_update();
+  void guide_apply();
+  void guide_fold_emitted();
+  struct PhotonGuideHost {
+    bool active = false;
+    int num_emitters = 0;
+    int num_casters = 0;
+    /* Passes counted since pass 1, and their number at the last update. */
+    int passes_counted = 0;
+    int last_update = 0;
+    /* What the kernel reads: per emitter whether its tables are trained, per table its caster's
+     * weight and the table. */
+    vector<int> trained;
+    vector<float> weight;
+    vector<KernelPhotonGuideTable> tables;
+    /* What the kernel adds to: the paths emitted per table cell (folded into emitted_sum before
+     * they can overflow: emitted_bound paths since the last fold), the credits per table cell and
+     * the aim share's sums per emitter and rho bin (photon_guide_sum_quantize()). */
+    vector<uint> emitted;
+    vector<double> emitted_sum;
+    double emitted_bound = 0.0;
+    vector<uint64_t> credit;
+    vector<uint64_t> share;
+    /* Per table cell: the decayed sum of squared contributions times paths. */
+    vector<double> q2;
+    /* Per emitter: second moments inside and outside the aim domains and in all, the credits so
+     * far, and the paths expected from it since the last update. */
+    vector<double> m_in;
+    vector<double> m_out;
+    vector<double> m_pick;
+    vector<double> events;
+    vector<double> paths;
+    int interval_passes = 0;
+    /* The cost term: paths traced and photons stored since the last update, the unguided yield
+     * (stored photons a traced path; negative: not measured yet) and the share of paths traced. */
+    double interval_traced = 0.0;
+    double interval_stored = 0.0;
+    double yield0 = -1.0;
+    float keep = 1.0f;
+    /* Learned aim share per emitter (negative: none) and pick probabilities (empty: none). */
+    vector<float> aim;
+    vector<double> pick;
+  };
+  PhotonGuideHost guide_;
+  bool guiding_ = false;
+  bool guide_limit_logged_ = false;
+  vector<float> guide_base_cdf_;
+  vector<float> guide_base_aim_;
   /* Whether each emitter may lie inside a volume object (KernelPhotonEmit). */
   vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;

@@ -492,6 +492,88 @@ float photon_gather_dither_dist_sq(const float3 photon_P,
   return dot(in_plane, in_plane);
 }
 
+#ifdef __PHOTON_GUIDE__
+/* Guiding's credit (photon_caustics_types.h, "Guiding"): a gather picks one of its photons with
+ * probability x_i / S, x_i being what photon i adds to the camera sample and S their sum, in the
+ * loop's registers; after the loop it credits S x_i to that photon's cell, whose expectation is the
+ * cell's sum of x_i^2. The random numbers are a sequence of the gather's own, seeded by the pixel,
+ * the sample and the bounce, so they take nothing from the path's. */
+struct PhotonGuideReservoir {
+  uint rng;
+  /* S, the picked photon's x and word, and what x is multiplied by after the loop: the kernel's
+   * normalization and the subset's weight. */
+  float sum;
+  float x;
+  uint word;
+  float scale;
+};
+
+ccl_device_inline void photon_guide_reservoir_init(ccl_private PhotonGuideReservoir *r,
+                                                   ConstIntegratorState state)
+{
+  r->rng = hash_uint3(INTEGRATOR_STATE(state, path, rng_pixel),
+                      uint(INTEGRATOR_STATE(state, path, sample)),
+                      uint(INTEGRATOR_STATE(state, path, bounce)) ^ 0x67756964u);
+  r->sum = 0.0f;
+  r->x = 0.0f;
+  r->word = PHOTON_GUIDE_NONE;
+  r->scale = 0.0f;
+}
+
+ccl_device_inline void photon_guide_reservoir_add(ccl_private PhotonGuideReservoir *r,
+                                                  const float x,
+                                                  const uint word)
+{
+  if (!(x > 0.0f)) {
+    return;
+  }
+  r->sum += x;
+  r->rng = r->rng * 747796405u + 2891336453u;
+  if (float(r->rng >> 8) * (1.0f / 16777216.0f) * r->sum < x) {
+    r->x = x;
+    r->word = word;
+  }
+}
+
+/* The gather's one credit, to the counters of the map's pass (integer adds: the order of the
+ * threads doesn't show). */
+ccl_photon_outline void photon_guide_credit(const ccl_global KernelPhotonMap *map,
+                                            const ccl_private PhotonGuideReservoir *r,
+                                            const Spectrum throughput)
+{
+  const uint word = r->word;
+  if (word == PHOTON_GUIDE_NONE) {
+    return;
+  }
+  const uint emitter = photon_guide_word_emitter(word);
+  if (emitter >= uint(map->guide_num_emitters)) {
+    return;
+  }
+  const float k = r->scale * average(fabs(throughput));
+  int sum;
+  uint add;
+  if (!photon_guide_sum_quantize((r->sum * k) * (r->x * k), &sum, &add)) {
+    return;
+  }
+  uint64_t *share = map->guide_share +
+                    (size_t(emitter) * PHOTON_GUIDE_RHO_BINS + photon_guide_word_rho(word)) *
+                        PHOTON_GUIDE_SHARE_STRIDE;
+  atomic_add_and_fetch_uint64(&share[sum], uint64_t(add));
+  atomic_add_and_fetch_uint64(&share[PHOTON_GUIDE_SUMS], 1);
+  const uint caster = photon_guide_word_caster(word);
+  if ((word & PHOTON_GUIDE_INSIDE) && caster < uint(map->guide_num_casters)) {
+    const size_t table = size_t(emitter) * size_t(map->guide_num_casters) + caster;
+    atomic_add_and_fetch_uint64(
+        &map->guide_credit[(table * PHOTON_GUIDE_CELLS + photon_guide_word_cell(word)) *
+                               PHOTON_GUIDE_SUMS +
+                           sum],
+        uint64_t(add));
+  }
+}
+#else
+struct PhotonGuideReservoir;
+#endif
+
 /* The random number of a camera vertex's gather subset (photon_gather_subset()): from the camera
  * path's own sequence, scrambled away from stock's dimensions. */
 ccl_device_inline float photon_gather_subset_rand(KernelGlobals kg, ConstIntegratorState state)
@@ -513,7 +595,8 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   const ccl_global KernelPhotonMap *map,
                                   const ccl_private PhotonGatherKernel *kern,
                                   const ccl_private PhotonGatherBounces *camera,
-                                  ccl_private PhotonGatherPasses *passes)
+                                  ccl_private PhotonGatherPasses *passes,
+                                  ccl_private PhotonGuideReservoir *guide = nullptr)
 {
   PhotonGatherSum L;
   photon_gather_sum_init(&L);
@@ -689,6 +772,14 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
        * includes the cosine to the shading normal: divide by the geometric cosine. */
       const Spectrum power = rgb_to_spectrum(photon_record_power(photon));
       photon_gather_sum_add(&L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
+#ifdef __PHOTON_GUIDE__
+      if (guide) {
+        photon_guide_reservoir_add(
+            guide,
+            average(fabs(eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power)),
+            photon.guide);
+      }
+#endif
 
       if (use_passes) {
         const float weight = pdf_diffuse / (pdf_all * cos_g) * subset_weight;
@@ -704,6 +795,11 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     }
   }
 
+#ifdef __PHOTON_GUIDE__
+  if (guide) {
+    guide->scale = kern->inv_kernel_area * subset_weight;
+  }
+#endif
   /* The subset's weight on the sum (exactly the sum without a subset). */
   return photon_gather_sum_get(&L) * (kern->inv_kernel_area * subset_weight);
 }
@@ -1100,9 +1196,25 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
+#ifdef __PHOTON_GUIDE__
+  /* Guiding: the gather's credit, where its map's pass is being counted. */
+  PhotonGuideReservoir guide_reservoir;
+  PhotonGuideReservoir *guide = nullptr;
+  if (map->guide_share != nullptr) {
+    photon_guide_reservoir_init(&guide_reservoir, state);
+    guide = &guide_reservoir;
+  }
+  const Spectrum L = use_passes ?
+                         photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes, guide) :
+                         photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr, guide);
+  if (guide) {
+    photon_guide_credit(map, guide, throughput);
+  }
+#else
   const Spectrum L = use_passes ?
                          photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes) :
                          photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr);
+#endif
   photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
 }
 

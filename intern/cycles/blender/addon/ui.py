@@ -855,6 +855,7 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         col.prop(cscene, "photon_caustics_casters", text="Casters")
         col.prop(cscene, "photon_caustics_intensity", text="Intensity")
         col.prop(cscene, "photon_caustics_volume", text="Volume Caustics")
+        col.prop(cscene, "photon_caustics_guiding", text="Guiding")
         if not cscene.use_photon_caustics:
             return
 

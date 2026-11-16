@@ -59,6 +59,14 @@
 #    define __PHOTON_CAUSTICS__
 #  endif
 
+/* Guiding (M3.7.T3): emission by learned tables, the word a photon carries and the gather's
+ * credit (kernel/integrator/photon_caustics_types.h, "Guiding"). On the CPU for now; the GPU's
+ * photon binaries get it with their credit kernel. The struct members it reads are
+ * __PHOTON_LAYOUT__'s: always there. */
+#  if defined(__PHOTON_CAUSTICS__) && !defined(__KERNEL_GPU__)
+#    define __PHOTON_GUIDE__
+#  endif
+
 /* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera
  * sample and tests convergence. On the GPU that code runs in the main CUDA binary, for photon
  * renders on OptiX too, so this isn't __PHOTON_CAUSTICS__: the CPU and CUDA have it, and backends

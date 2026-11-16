@@ -12,6 +12,7 @@
 
 #include "kernel/types.h"
 
+#include "util/atomic.h"
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/types.h"
@@ -119,9 +120,15 @@ struct KernelPhoton {
    * (photon_trace.h, throughput_cont). 0 on receivers without a rough lobe, and for volume
    * photons. In what was padding. */
   uint8_t direct;
+  /* Guiding (M3.7.T3): where the photon's path left its light (photon_guide_word()), for the
+   * gather's credit. Written only while its pass's emission is counted. */
+  uint guide;
 };
 
-static_assert(sizeof(KernelPhoton) == 60, "CPU photon records are 60 bytes");
+static_assert(sizeof(KernelPhoton) == 64, "CPU photon records are 64 bytes");
+/* What CYCLES_PHOTON_DUMP writes of a record: everything but the guiding word, the format the
+ * dump readers know. */
+#define PHOTON_DUMP_RECORD_SIZE 60
 
 ccl_device_inline uint8_t photon_count_saturate(const int count)
 {
@@ -455,6 +462,13 @@ struct KernelPhotonMap {
    * item 5): from its pass's KernelPhotonEmit::seed, so every pass dithers anew, and the CPU and
    * the GPU alike. */
   uint dither_seed = 0;
+  /* Guiding (M3.7.T3, "Guiding" below): where the gathers of this map's camera samples add their
+   * credits, and the sizes the words are checked against. Null for a map whose pass's emission
+   * isn't being counted (Guiding off, a kept map): no credits. */
+  uint64_t *guide_credit = nullptr;
+  uint64_t *guide_share = nullptr;
+  int guide_num_emitters = 0;
+  int guide_num_casters = 0;
 };
 
 /* Time slabs for motion blur (M3.6.T3 item 7, decision D94 D; Light Bender (D63) on the camera's
@@ -733,6 +747,7 @@ enum PhotonGPUCounter {
  * (integrator/photon_caustics_gpu.cpp), so the photon map doesn't depend on thread timing. Batch
  * path i is photon path path_offset + i. */
 struct KernelPhotonEmit;
+struct KernelPhotonGuideTable;
 
 struct KernelPhotonBatch {
   KernelPhotonGPU *photons = nullptr;
@@ -914,8 +929,165 @@ struct KernelPhotonEmit {
   const int2 *volume_keys = nullptr;
   const KernelPhotonVolumeCoeff *volume_coeffs = nullptr;
   uint num_volume_slots = 0;
+  /* Guiding (M3.7.T3, below): the emitters whose paths are counted and carry a word (the first
+   * guide_num_emitters of the emitters; 0: Guiding is off for this pass, and nothing below is
+   * read), the share of the aimed photons that sample the tables, the share of the paths that is
+   * traced (the cost term), per emitter whether its tables are trained, per table (emitter *
+   * num_casters + caster) its caster's weight among the emitter's and the table, and the counters
+   * of the paths emitted per table cell. */
+  int guide_num_emitters = 0;
+  float guide_beta = 0.0f;
+  float guide_keep = 1.0f;
+  const int *guide_trained = nullptr;
+  const float *guide_weight = nullptr;
+  const KernelPhotonGuideTable *guide_tables = nullptr;
+  uint *guide_emitted = nullptr;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
 };
+
+/* -------------------------------------------------------------------- */
+/* Guiding (M3.7.T3, decision D101).
+ *
+ * Photon emission learns where its photons are seen. Every emitter has one table per caster over
+ * the unit square that the caster's aim domain is sampled from (the aim cone of a point of the
+ * light, the aim box of a narrow-spread area light, a sun's caster disk), a weight per caster, an
+ * aim share and a pick probability. Of the aimed photons, guide_beta sample a caster by its weight
+ * and a cell of its table, the rest aim as without tables; the density is the mixture's, read from
+ * the same float tables the sampling walks, so it is exact and the estimate stays unbiased
+ * whatever the tables hold.
+ *
+ * Training. A stored photon carries a word: its emitter, the caster and cell of the aim domain its
+ * path left through, and the aimed part's share of its path's density. Each gather picks one of
+ * its photons with probability x_i / S (x_i what photon i adds to the camera sample, S their sum)
+ * and credits S x_i to that photon's cell: the expectation is the cell's sum of x_i^2, the second
+ * moment the tables are built from (PhotonCausticsPass::guide_update()). All counters are
+ * integers (paths emitted per cell; the credits as fixed-point sums, photon_guide_sum_quantize()),
+ * so what is learned doesn't depend on the order of the threads.
+ *
+ * An untrained emitter (the first passes of a render) samples with the unguided code itself and
+ * only derives its word: those passes are the render without Guiding, value for value. */
+
+#define PHOTON_GUIDE_RES 32
+#define PHOTON_GUIDE_CELLS (PHOTON_GUIDE_RES * PHOTON_GUIDE_RES)
+/* The word's emitter and caster fields are 6 bits each. */
+#define PHOTON_GUIDE_MAX_EMITTERS 63
+#define PHOTON_GUIDE_MAX_TABLES 256
+/* The aimed part's share of a path's density, in the word: bin 0 is a path outside every aim
+ * domain. */
+#define PHOTON_GUIDE_RHO_BINS 32
+/* A credit sum: PHOTON_GUIDE_SUMS integers, one per PHOTON_GUIDE_SUM_OCTAVES octaves of the
+ * credited value from 2^PHOTON_GUIDE_SUM_LOW up. */
+#define PHOTON_GUIDE_SUMS 8
+#define PHOTON_GUIDE_SUM_OCTAVES 16
+#define PHOTON_GUIDE_SUM_LOW (-64)
+/* The aim share's sums, per emitter and rho bin: a credit sum, then the number of credits. */
+#define PHOTON_GUIDE_SHARE_STRIDE (PHOTON_GUIDE_SUMS + 1)
+/* The word of a photon whose path isn't counted. */
+#define PHOTON_GUIDE_NONE 0xFFFFFFFFu
+/* The path left inside an aim domain: the word's caster and cell are set. */
+#define PHOTON_GUIDE_INSIDE (1u << 22)
+
+struct KernelPhotonGuideTable {
+  /* Cell probability times the number of cells: the density against a uniform point. */
+  float density[PHOTON_GUIDE_CELLS];
+  float cdf_row[PHOTON_GUIDE_RES + 1];
+  float cdf_col[PHOTON_GUIDE_RES][PHOTON_GUIDE_RES + 1];
+};
+
+ccl_device_inline int photon_guide_cell(const float2 uv)
+{
+  const int ix = clamp(int(uv.x * float(PHOTON_GUIDE_RES)), 0, PHOTON_GUIDE_RES - 1);
+  const int iy = clamp(int(uv.y * float(PHOTON_GUIDE_RES)), 0, PHOTON_GUIDE_RES - 1);
+  return iy * PHOTON_GUIDE_RES + ix;
+}
+
+/* Warp a uniform point of the unit square by the table; returns its cell. */
+ccl_device_inline int photon_guide_table_sample(const ccl_global KernelPhotonGuideTable *table,
+                                                ccl_private float2 *rand)
+{
+  int row = 0;
+  while (row < PHOTON_GUIDE_RES - 1 && rand->y >= table->cdf_row[row + 1]) {
+    row++;
+  }
+  const float r0 = table->cdf_row[row];
+  const float r1 = table->cdf_row[row + 1];
+  const float fy = (r1 > r0) ? clamp((rand->y - r0) / (r1 - r0), 0.0f, 1.0f) : 0.5f;
+  const ccl_global float *cdf = table->cdf_col[row];
+  int col = 0;
+  while (col < PHOTON_GUIDE_RES - 1 && rand->x >= cdf[col + 1]) {
+    col++;
+  }
+  const float c0 = cdf[col];
+  const float c1 = cdf[col + 1];
+  const float fx = (c1 > c0) ? clamp((rand->x - c0) / (c1 - c0), 0.0f, 1.0f) : 0.5f;
+  rand->x = min((float(col) + fx) / float(PHOTON_GUIDE_RES), 0.99999994f);
+  rand->y = min((float(row) + fy) / float(PHOTON_GUIDE_RES), 0.99999994f);
+  return row * PHOTON_GUIDE_RES + col;
+}
+
+/* The word of a path of `emitter` that left outside every aim domain. */
+ccl_device_inline uint photon_guide_word_outside(const int emitter)
+{
+  return uint(emitter) << 16;
+}
+
+/* The word of a path that left inside caster `caster`'s aim domain, in cell `cell` of its table;
+ * rho is the aimed part's share of the path's density. */
+ccl_device_inline uint photon_guide_word(const int emitter,
+                                         const int caster,
+                                         const int cell,
+                                         const float rho)
+{
+  const uint rho_q = 1u + uint(clamp(int(rho * float(PHOTON_GUIDE_RHO_BINS - 1)),
+                                     0,
+                                     PHOTON_GUIDE_RHO_BINS - 2));
+  return PHOTON_GUIDE_INSIDE | (rho_q << 23) | (uint(emitter) << 16) | (uint(caster) << 10) |
+         uint(cell);
+}
+
+ccl_device_inline uint photon_guide_word_emitter(const uint word)
+{
+  return (word >> 16) & 63u;
+}
+
+ccl_device_inline uint photon_guide_word_caster(const uint word)
+{
+  return (word >> 10) & 63u;
+}
+
+ccl_device_inline uint photon_guide_word_cell(const uint word)
+{
+  return word & 1023u;
+}
+
+ccl_device_inline uint photon_guide_word_rho(const uint word)
+{
+  return (word >> 23) & 31u;
+}
+
+/* A credited value as fixed point: which of the PHOTON_GUIDE_SUMS sums it adds to, and the
+ * integer it adds, 15 to 31 bits in that sum's unit (2^(PHOTON_GUIDE_SUM_LOW +
+ * PHOTON_GUIDE_SUM_OCTAVES * sum - 15)). False for a value that adds nothing (zero, not finite,
+ * below 2^PHOTON_GUIDE_SUM_LOW). A sum holds 2^33 such adds. */
+ccl_device_inline bool photon_guide_sum_quantize(const float value,
+                                                 ccl_private int *sum,
+                                                 ccl_private uint *add)
+{
+  if (!(value > 0.0f) || !(value < FLT_MAX)) {
+    return false;
+  }
+  int exponent;
+  frexpf(value, &exponent);
+  const int octave = exponent - 1 - PHOTON_GUIDE_SUM_LOW;
+  if (octave < 0) {
+    return false;
+  }
+  const int s = min(octave / PHOTON_GUIDE_SUM_OCTAVES, PHOTON_GUIDE_SUMS - 1);
+  *sum = s;
+  *add = uint(min(ldexpf(value, 15 - PHOTON_GUIDE_SUM_LOW - PHOTON_GUIDE_SUM_OCTAVES * s),
+                  2147483520.0f));
+  return true;
+}
 
 /* Area of an area light. Its invarea is 1 / area only with Normalize on (and for portals); with
  * Normalize off it is +-1, so photon emission takes the area from the light's size. */

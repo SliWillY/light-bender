@@ -1086,6 +1086,13 @@ struct PhotonLight {
   float3 D;
   /* The photon's time in the shutter, for every ray, shading and emission (decision D42). */
   float time;
+#ifdef __PHOTON_GUIDE__
+  /* Guiding (photon_caustics_types.h): the path's emitter among the emission's guided ones, -1 if
+   * its paths aren't counted, and the word its photons carry, set where the path leaves its
+   * light. */
+  int guide_emitter;
+  uint guide_word;
+#endif
 };
 
 /* The light's shader in the photon's power at emission, for a photon leaving P along D: a constant
@@ -1382,6 +1389,360 @@ ccl_device_inline float photon_emit_direction_pdf(const PhotonEmitDirection type
   return (one_minus_cos > 0.0f && dot(D, N) >= cos_cone) ? M_1_2PI_F / one_minus_cos : 0.0f;
 }
 
+#ifdef __PHOTON_GUIDE__
+/* Guiding (photon_caustics_types.h). The point of the unit square that the concentric map
+ * (sample_uniform_disk()) sends to the disk point of radius r in direction (x, y). */
+ccl_device_inline float2 photon_guide_square_of_disk(const float x, const float y, const float r)
+{
+  float a;
+  float b;
+  if (fabsf(x) > fabsf(y)) {
+    a = (x > 0.0f) ? r : -r;
+    b = a * atanf(y / x) * (4.0f * M_1_PI_F);
+  }
+  else {
+    b = (y > 0.0f) ? r : -r;
+    a = b * atanf(x / y) * (4.0f * M_1_PI_F);
+  }
+  return make_float2(0.5f * a + 0.5f, 0.5f * b + 0.5f);
+}
+
+/* The point of the unit square that disk_light_sample() maps to (x, y) of the unit disk. */
+ccl_device_inline float2 photon_guide_disk_uv(const float x, const float y)
+{
+  const float r2 = min(sqr(x) + sqr(y), 1.0f);
+  if (!(r2 > 0.0f)) {
+    return make_float2(0.5f, 0.5f);
+  }
+  return photon_guide_square_of_disk(x, y, sqrtf(r2));
+}
+
+/* The point of the unit square that sample_uniform_cone() maps to D, for a D inside the cone. */
+ccl_device_inline float2 photon_guide_cone_uv(const ccl_private PhotonAimCone *cone,
+                                              const float3 D)
+{
+  float3 T;
+  float3 B;
+  make_orthonormals(cone->axis, &T, &B);
+  const float x = dot(D, T);
+  const float y = dot(D, B);
+  const float sin_sq = sqr(x) + sqr(y);
+  if (!(sin_sq > 0.0f)) {
+    return make_float2(0.5f, 0.5f);
+  }
+  /* The disk's squared radius is (1 - cos) / (1 - cos of the half angle). */
+  const float r2 = min(sin_sq / ((1.0f + dot(D, cone->axis)) * cone->one_minus_cos_angle), 1.0f);
+  return photon_guide_square_of_disk(x, y, sqrtf(r2));
+}
+
+/* The path left through cell `cell` of caster `caster`'s aim domain: count it, and set the word
+ * its photons carry; rho is the aimed part's share of the path's density. */
+ccl_device_inline void photon_guide_path_inside(const ccl_private KernelPhotonEmit *emit,
+                                                ccl_private PhotonLight *light,
+                                                const int caster,
+                                                const int cell,
+                                                const float rho)
+{
+  atomic_fetch_and_inc_uint32(
+      &emit->guide_emitted[(light->guide_emitter * emit->num_casters + caster) *
+                               PHOTON_GUIDE_CELLS +
+                           cell]);
+  light->guide_word = photon_guide_word(light->guide_emitter, caster, cell, rho);
+}
+
+/* Whether a cone has a table: spheres around P stay untabled. */
+ccl_device_inline bool photon_guide_cone_tabled(const ccl_private PhotonAimCone *cone)
+{
+  return cone->solid_angle > 0.0f && cone->cos_angle > -1.0f;
+}
+
+/* A path of an untrained emitter, sampled by the unguided code: its word, from the first tabled
+ * cone that contains D (the cone D was sampled from counts whatever rounding says, as in
+ * photon_aim_pdf()). Out of line, so the unguided code around its call stays as it was. */
+ccl_photon_outline void photon_guide_cone_word(const ccl_private KernelPhotonEmit *emit,
+                                               ccl_private PhotonLight *light,
+                                               const ccl_private PhotonAimCone *cones,
+                                               const float total,
+                                               const float a,
+                                               const float3 D,
+                                               const float pdf,
+                                               const int picked)
+{
+  if (!(pdf > 0.0f)) {
+    return;
+  }
+  for (int k = 0; k < emit->num_casters; k++) {
+    if (!photon_guide_cone_tabled(&cones[k]) ||
+        (k != picked && !photon_aim_cone_contains(&cones[k], D)))
+    {
+      continue;
+    }
+    const float pdf_aim = photon_aim_pdf(emit, cones, total, D, picked);
+    photon_guide_path_inside(emit,
+                             light,
+                             k,
+                             photon_guide_cell(photon_guide_cone_uv(&cones[k], D)),
+                             a * pdf_aim / pdf);
+    return;
+  }
+}
+
+/* photon_emit_direction_aimed() for a trained emitter. The aimed share splits: guide_beta of it
+ * samples the emitter's tables (a caster by its learned weight, then a cell of its table, uniform
+ * in the cell), the rest aims as without tables. The density is the mixture's, exactly:
+ *
+ *   pdf(D) = (1 - a) pdf_light(D)
+ *            + a [beta sum_k w_k g_k(D) / (W Omega_k) + (1 - beta) N(D) / sum_k Omega_k],
+ *
+ * the sums over the cones that contain D, g_k the table's density against uniform in D's cell, W
+ * the sum of the weights of the tabled cones this photon has (beta is 0 where it has none). The
+ * path's cell for the counters is the one of the first tabled cone that contains D. */
+ccl_photon_outline bool photon_guide_emit_direction(const ccl_private KernelPhotonEmit *emit,
+                                                    ccl_private PhotonLight *light,
+                                                    const ccl_private PhotonAimCone *cones,
+                                                    const float total,
+                                                    const float rand_aim,
+                                                    const float a,
+                                                    const PhotonEmitDirection type,
+                                                    const float3 N,
+                                                    const float cos_cone,
+                                                    const float2 rand_direction,
+                                                    ccl_private float3 *D,
+                                                    ccl_private float *pdf)
+{
+  const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
+  const ccl_global KernelPhotonGuideTable *tables = emit->guide_tables +
+                                                    light->guide_emitter * emit->num_casters;
+  float total_weight = 0.0f;
+  for (int k = 0; k < emit->num_casters; k++) {
+    if (photon_guide_cone_tabled(&cones[k])) {
+      total_weight += weight[k];
+    }
+  }
+  const float beta = (total_weight > 0.0f) ? emit->guide_beta : 0.0f;
+  int picked = -1;
+  int learned = -1;
+  int learned_cell = 0;
+  if (rand_aim < a * beta) {
+    const float target = rand_aim / (a * beta) * total_weight;
+    float sum = 0.0f;
+    for (int k = 0; k < emit->num_casters; k++) {
+      if (photon_guide_cone_tabled(&cones[k]) && weight[k] > 0.0f) {
+        learned = k;
+        sum += weight[k];
+        if (target < sum) {
+          break;
+        }
+      }
+    }
+    float2 rand = rand_direction;
+    learned_cell = photon_guide_table_sample(&tables[learned], &rand);
+    float cos_theta;
+    float pdf_cone;
+    *D = sample_uniform_cone(
+        cones[learned].axis, cones[learned].one_minus_cos_angle, rand, &cos_theta, &pdf_cone);
+  }
+  else if (rand_aim < a) {
+    if (!photon_aim_sample(emit,
+                           cones,
+                           total,
+                           (rand_aim - a * beta) / (a * (1.0f - beta)),
+                           rand_direction,
+                           D,
+                           &picked))
+    {
+      return false;
+    }
+  }
+  else {
+    *D = photon_emit_direction_sample(type, N, cos_cone, rand_direction);
+  }
+  float pdf_learned = 0.0f;
+  int cell_caster = -1;
+  int cell = 0;
+  for (int k = 0; k < emit->num_casters; k++) {
+    if (!photon_guide_cone_tabled(&cones[k]) ||
+        (k != learned && k != picked && !photon_aim_cone_contains(&cones[k], *D)))
+    {
+      continue;
+    }
+    const int c = (k == learned) ? learned_cell :
+                                   photon_guide_cell(photon_guide_cone_uv(&cones[k], *D));
+    if (cell_caster < 0) {
+      cell_caster = k;
+      cell = c;
+    }
+    pdf_learned += weight[k] * tables[k].density[c] / cones[k].solid_angle;
+  }
+  float pdf_aim = photon_aim_pdf(emit, cones, total, *D, picked);
+  if (beta > 0.0f) {
+    pdf_aim = beta * pdf_learned / total_weight + (1.0f - beta) * pdf_aim;
+  }
+  *pdf = (1.0f - a) * photon_emit_direction_pdf(type, N, cos_cone, *D) + a * pdf_aim;
+  if (!(*pdf > 0.0f)) {
+    return false;
+  }
+  if (cell_caster >= 0) {
+    photon_guide_path_inside(emit, light, cell_caster, cell, a * pdf_aim / *pdf);
+  }
+  return true;
+}
+
+/* photon_guide_cone_word() for a sun (and the world): the first caster disk that contains P. */
+ccl_photon_outline void photon_guide_sun_word(const ccl_private KernelPhotonEmit *emit,
+                                              ccl_private PhotonLight *light,
+                                              const float a,
+                                              const float3 D,
+                                              const float3 O,
+                                              const float3 P,
+                                              const int picked,
+                                              const float total,
+                                              const float pdf)
+{
+  if (!(pdf > 0.0f)) {
+    return;
+  }
+  int count = 0;
+  int cell_caster = -1;
+  int cell = 0;
+  float3 ru;
+  float3 rv;
+  make_orthonormals(D, &ru, &rv);
+  for (int k = 0; k < emit->num_casters; k++) {
+    const float r = emit->casters[k].radius;
+    const float3 center = float3(emit->casters[k].center);
+    const float3 d = P - (center - D * dot(center - O, D));
+    if (!(k == picked || len_squared(d) <= sqr(r))) {
+      continue;
+    }
+    count++;
+    if (cell_caster < 0 && r > 0.0f) {
+      cell_caster = k;
+      cell = photon_guide_cell(photon_guide_disk_uv(dot(d, ru) / r, dot(d, rv) / r));
+    }
+  }
+  if (cell_caster >= 0) {
+    photon_guide_path_inside(
+        emit, light, cell_caster, cell, a * (float(count) / (M_PI_F * total)) / pdf);
+  }
+}
+
+/* photon_sun_start_aimed() for a trained sun, as photon_guide_emit_direction() for a cone: a
+ * caster's table lies over the unit square that disk_light_sample() maps to its disk. The density
+ * in area on the plane:
+ *
+ *   pdf(x) = (1 - a) [x in the scene's disk] / (pi R^2)
+ *            + a [beta sum_k w_k g_k(x) / (W pi r_k^2) + (1 - beta) N(x) / sum_k (pi r_k^2)],
+ *
+ * the sums over the disks that contain x. */
+ccl_photon_outline bool photon_guide_sun_start(const ccl_private KernelPhotonEmit *emit,
+                                               ccl_private PhotonLight *light,
+                                               const uint photon_index,
+                                               const float a,
+                                               const float3 D,
+                                               const float2 rand_position,
+                                               const float total,
+                                               ccl_private float3 *P,
+                                               ccl_private float *pdf_area)
+{
+  const float radius = emit->bounds_radius;
+  const float3 O = float3(emit->bounds_center) - D * radius;
+  const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
+  const ccl_global KernelPhotonGuideTable *tables = emit->guide_tables +
+                                                    light->guide_emitter * emit->num_casters;
+  float total_weight = 0.0f;
+  for (int k = 0; k < emit->num_casters; k++) {
+    if (emit->casters[k].radius > 0.0f) {
+      total_weight += weight[k];
+    }
+  }
+  const float beta = (total_weight > 0.0f) ? emit->guide_beta : 0.0f;
+  float3 ru;
+  float3 rv;
+  make_orthonormals(D, &ru, &rv);
+  const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
+  int picked = -1;
+  int learned = -1;
+  int learned_cell = 0;
+  if (rand_aim < a * beta) {
+    const float target = rand_aim / (a * beta) * total_weight;
+    float sum = 0.0f;
+    for (int k = 0; k < emit->num_casters; k++) {
+      if (emit->casters[k].radius > 0.0f && weight[k] > 0.0f) {
+        learned = k;
+        sum += weight[k];
+        if (target < sum) {
+          break;
+        }
+      }
+    }
+    float2 rand = rand_position;
+    learned_cell = photon_guide_table_sample(&tables[learned], &rand);
+    const float3 center = float3(emit->casters[learned].center);
+    *P = center - D * dot(center - O, D) +
+         disk_light_sample(D, rand) * emit->casters[learned].radius;
+  }
+  else if (rand_aim < a) {
+    const float3 offset = disk_light_sample(D, rand_position);
+    const float target = (rand_aim - a * beta) / (a * (1.0f - beta)) * total;
+    float sum = 0.0f;
+    for (picked = 0; picked < emit->num_casters - 1; picked++) {
+      sum += sqr(emit->casters[picked].radius);
+      if (target < sum) {
+        break;
+      }
+    }
+    const float3 center = float3(emit->casters[picked].center);
+    *P = center - D * dot(center - O, D) + offset * emit->casters[picked].radius;
+  }
+  else {
+    *P = O + disk_light_sample(D, rand_position) * radius;
+  }
+
+  float pdf = 0.0f;
+  if ((picked == -1 && learned == -1) || len_squared(*P - O) <= sqr(radius)) {
+    pdf += (1.0f - a) / (M_PI_F * sqr(radius));
+  }
+  int count = 0;
+  float pdf_learned = 0.0f;
+  int cell_caster = -1;
+  int cell = 0;
+  for (int k = 0; k < emit->num_casters; k++) {
+    const float r = emit->casters[k].radius;
+    const float3 center = float3(emit->casters[k].center);
+    const float3 d = *P - (center - D * dot(center - O, D));
+    if (!(k == picked || k == learned || len_squared(d) <= sqr(r))) {
+      continue;
+    }
+    count++;
+    if (!(r > 0.0f)) {
+      continue;
+    }
+    const int c = (k == learned) ?
+                      learned_cell :
+                      photon_guide_cell(photon_guide_disk_uv(dot(d, ru) / r, dot(d, rv) / r));
+    if (cell_caster < 0) {
+      cell_caster = k;
+      cell = c;
+    }
+    pdf_learned += weight[k] * tables[k].density[c] / (M_PI_F * sqr(r));
+  }
+  float pdf_aim = float(count) / (M_PI_F * total);
+  if (beta > 0.0f) {
+    pdf_aim = beta * pdf_learned / total_weight + (1.0f - beta) * pdf_aim;
+  }
+  pdf += a * pdf_aim;
+  *pdf_area = pdf;
+  if (!(pdf > 0.0f)) {
+    return false;
+  }
+  if (cell_caster >= 0) {
+    photon_guide_path_inside(emit, light, cell_caster, cell, a * pdf_aim / pdf);
+  }
+  return true;
+}
+#endif /* __PHOTON_GUIDE__ */
+
 /* Sample a photon's direction from P with the aiming mixture (see above), aiming with probability
  * a, and return its density in solid angle. Only called if a > 0. */
 ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *emit,
@@ -1394,7 +1755,8 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
                                             const float cos_cone,
                                             const float2 rand_direction,
                                             ccl_private float3 *D,
-                                            ccl_private float *pdf)
+                                            ccl_private float *pdf,
+                                            ccl_private PhotonLight *light)
 {
   PhotonAimCone cones[PHOTON_MAX_CASTERS];
   const float total = photon_aim_cones(emit, P, grow, a < 1.0f, cones);
@@ -1406,6 +1768,12 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
   }
 
   const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
+#ifdef __PHOTON_GUIDE__
+  if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+    return photon_guide_emit_direction(
+        emit, light, cones, total, rand_aim, a, type, N, cos_cone, rand_direction, D, pdf);
+  }
+#endif
   int picked = -1;
   if (rand_aim < a) {
     if (!photon_aim_sample(emit, cones, total, rand_aim / a, rand_direction, D, &picked)) {
@@ -1417,6 +1785,11 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
   }
   *pdf = (1.0f - a) * photon_emit_direction_pdf(type, N, cos_cone, *D) +
          a * photon_aim_pdf(emit, cones, total, *D, picked);
+#ifdef __PHOTON_GUIDE__
+  if (light->guide_emitter >= 0) {
+    photon_guide_cone_word(emit, light, cones, total, a, *D, *pdf, picked);
+  }
+#endif
   return *pdf > 0.0f;
 }
 
@@ -1436,7 +1809,8 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
                                        const float3 D,
                                        const float2 rand_position,
                                        ccl_private float3 *P,
-                                       ccl_private float *pdf_area)
+                                       ccl_private float *pdf_area,
+                                       ccl_private PhotonLight *light)
 {
   const float radius = emit->bounds_radius;
   const float3 O = float3(emit->bounds_center) - D * radius;
@@ -1448,6 +1822,12 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   if (!(total > 0.0f)) {
     return false;
   }
+#ifdef __PHOTON_GUIDE__
+  if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+    return photon_guide_sun_start(
+        emit, light, photon_index, a, D, rand_position, total, P, pdf_area);
+  }
+#endif
 
   /* A point in the unit disk perpendicular to D. */
   const float3 offset = disk_light_sample(D, rand_position);
@@ -1483,6 +1863,11 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   }
   pdf += a * float(count) / (M_PI_F * total);
   *pdf_area = pdf;
+#ifdef __PHOTON_GUIDE__
+  if (light->guide_emitter >= 0) {
+    photon_guide_sun_word(emit, light, a, D, O, *P, picked, total, pdf);
+  }
+#endif
   return pdf > 0.0f;
 }
 
@@ -1603,6 +1988,149 @@ ccl_device_inline float2 photon_area_uniform_uv(const bool is_ellipse, const flo
                       make_float2(rand.x - 0.5f, rand.y - 0.5f);
 }
 
+#ifdef __PHOTON_GUIDE__
+/* Guiding: photon_guide_cone_word() for the aim boxes of a narrow-spread area light, a caster's
+ * table lying over its box's own (u, v). */
+ccl_photon_outline void photon_guide_box_word(const ccl_private KernelPhotonEmit *emit,
+                                              ccl_private PhotonLight *light,
+                                              const ccl_private PhotonAreaAimFrame *frame,
+                                              const float a,
+                                              const float2 uv,
+                                              const int picked,
+                                              const float total,
+                                              const float pdf_uv)
+{
+  if (!(pdf_uv > 0.0f)) {
+    return;
+  }
+  int count = 0;
+  int cell_caster = -1;
+  int cell = 0;
+  for (int k = 0; k < emit->num_casters; k++) {
+    float4 box;
+    if (photon_area_aim_box(emit, frame, k, &box) > 0.0f &&
+        (k == picked || (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w)))
+    {
+      count++;
+      if (cell_caster < 0) {
+        cell_caster = k;
+        cell = photon_guide_cell(make_float2((uv.x - box.x) / (box.z - box.x),
+                                             (uv.y - box.y) / (box.w - box.y)));
+      }
+    }
+  }
+  if (cell_caster >= 0) {
+    photon_guide_path_inside(emit, light, cell_caster, cell, a * (float(count) / total) / pdf_uv);
+  }
+}
+
+/* The point of a trained narrow-spread area light and its density in (u, v), as
+ * photon_guide_emit_direction() for a cone. False where the point falls off an ellipse. */
+ccl_photon_outline bool photon_guide_area_uv(const ccl_private KernelPhotonEmit *emit,
+                                             ccl_private PhotonLight *light,
+                                             const ccl_private PhotonAreaAimFrame *frame,
+                                             const float a,
+                                             const float total,
+                                             const float uniform_uv,
+                                             const bool is_ellipse,
+                                             const float rand_aim,
+                                             const float2 rand_position,
+                                             ccl_private float2 *r_uv,
+                                             ccl_private float *r_pdf_uv)
+{
+  const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
+  const ccl_global KernelPhotonGuideTable *tables = emit->guide_tables +
+                                                    light->guide_emitter * emit->num_casters;
+  float total_weight = 0.0f;
+  for (int k = 0; k < emit->num_casters; k++) {
+    float4 box;
+    if (photon_area_aim_box(emit, frame, k, &box) > 0.0f) {
+      total_weight += weight[k];
+    }
+  }
+  const float beta = (total_weight > 0.0f) ? emit->guide_beta : 0.0f;
+  int picked = -1;
+  int learned = -1;
+  int learned_cell = 0;
+  float2 uv;
+  if (rand_aim < a) {
+    const bool by_table = rand_aim < a * beta;
+    const float target = by_table ? rand_aim / (a * beta) * total_weight :
+                                    (rand_aim - a * beta) / (a * (1.0f - beta)) * total;
+    float sum = 0.0f;
+    int last = -1;
+    float4 picked_box = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < emit->num_casters; k++) {
+      float4 box;
+      const float box_area = photon_area_aim_box(emit, frame, k, &box);
+      const float step = by_table ? weight[k] : box_area;
+      if (box_area > 0.0f && step > 0.0f) {
+        last = k;
+        picked_box = box;
+        sum += step;
+        if (target < sum) {
+          break;
+        }
+      }
+    }
+    float2 rand = rand_position;
+    if (by_table) {
+      learned = last;
+      learned_cell = photon_guide_table_sample(&tables[learned], &rand);
+    }
+    else {
+      picked = last;
+    }
+    uv = make_float2(picked_box.x + (picked_box.z - picked_box.x) * rand.x,
+                     picked_box.y + (picked_box.w - picked_box.y) * rand.y);
+    if (is_ellipse && sqr(uv.x) + sqr(uv.y) > 0.25f) {
+      return false;
+    }
+  }
+  else {
+    uv = photon_area_uniform_uv(is_ellipse, rand_position);
+  }
+  int count = 0;
+  float pdf_learned = 0.0f;
+  int cell_caster = -1;
+  int cell = 0;
+  for (int k = 0; k < emit->num_casters; k++) {
+    float4 box;
+    const float box_area = photon_area_aim_box(emit, frame, k, &box);
+    if (!(box_area > 0.0f)) {
+      continue;
+    }
+    const bool inside = (k == picked) ||
+                        (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w);
+    if (inside) {
+      count++;
+    }
+    if (inside || k == learned) {
+      const int c = (k == learned) ?
+                        learned_cell :
+                        photon_guide_cell(make_float2((uv.x - box.x) / (box.z - box.x),
+                                                      (uv.y - box.y) / (box.w - box.y)));
+      if (cell_caster < 0) {
+        cell_caster = k;
+        cell = c;
+      }
+      pdf_learned += weight[k] * tables[k].density[c] / box_area;
+    }
+  }
+  float pdf_aim = float(count) / total;
+  if (beta > 0.0f) {
+    pdf_aim = beta * pdf_learned / total_weight + (1.0f - beta) * pdf_aim;
+  }
+  const float pdf_uv = (1.0f - a) * uniform_uv + a * pdf_aim;
+  if (cell_caster >= 0 && pdf_uv > 0.0f) {
+    photon_guide_path_inside(emit, light, cell_caster, cell, a * pdf_aim / pdf_uv);
+  }
+  *r_uv = uv;
+  *r_pdf_uv = pdf_uv;
+  return true;
+}
+#endif /* __PHOTON_GUIDE__ */
+
 /* Emit a photon from an area light whose Spread is below 180 degrees (see
  * PHOTON_SPREAD_COLLIMATED): its direction inside the spread cone (photon_spread_direction_sample()),
  * or along the normal below PHOTON_SPREAD_COLLIMATED; with casters, the aiming mixture of
@@ -1614,7 +2142,7 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
                                                        IntegratorState state,
                                                        const ccl_private KernelPhotonEmit *emit,
                                                        const uint photon_index,
-                                                       const ccl_private PhotonLight *light,
+                                                       ccl_private PhotonLight *light,
                                                        const float light_pdf,
                                                        const ccl_global KernelLight *klight,
                                                        const float T,
@@ -1650,44 +2178,70 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
   float pdf_uv = uniform_uv;
   if (aim_position && total > 0.0f) {
     const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
-    int picked = -1;
-    if (rand_aim < a) {
-      /* The box where the cumulative area passes the target, or the last one with an area. */
-      const float target = rand_aim / a * total;
-      float sum = 0.0f;
-      float4 picked_box = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      for (int k = 0; k < emit->num_casters; k++) {
-        float4 box;
-        const float box_area = photon_area_aim_box(emit, &frame, k, &box);
-        if (box_area > 0.0f) {
-          picked = k;
-          picked_box = box;
-          sum += box_area;
-          if (target < sum) {
-            break;
-          }
-        }
-      }
-      uv = make_float2(picked_box.x + (picked_box.z - picked_box.x) * rand_position.x,
-                       picked_box.y + (picked_box.w - picked_box.y) * rand_position.y);
-      if (is_ellipse && sqr(uv.x) + sqr(uv.y) > 0.25f) {
+#ifdef __PHOTON_GUIDE__
+    if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+      if (!photon_guide_area_uv(emit,
+                                light,
+                                &frame,
+                                a,
+                                total,
+                                uniform_uv,
+                                is_ellipse,
+                                rand_aim,
+                                rand_position,
+                                &uv,
+                                &pdf_uv))
+      {
         return false;
       }
     }
-    else {
-      uv = photon_area_uniform_uv(is_ellipse, rand_position);
-    }
-    int count = 0;
-    for (int k = 0; k < emit->num_casters; k++) {
-      float4 box;
-      if (photon_area_aim_box(emit, &frame, k, &box) > 0.0f &&
-          (k == picked ||
-           (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w)))
-      {
-        count++;
+    else
+#endif
+    {
+      int picked = -1;
+      if (rand_aim < a) {
+        /* The box where the cumulative area passes the target, or the last one with an area. */
+        const float target = rand_aim / a * total;
+        float sum = 0.0f;
+        float4 picked_box = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < emit->num_casters; k++) {
+          float4 box;
+          const float box_area = photon_area_aim_box(emit, &frame, k, &box);
+          if (box_area > 0.0f) {
+            picked = k;
+            picked_box = box;
+            sum += box_area;
+            if (target < sum) {
+              break;
+            }
+          }
+        }
+        uv = make_float2(picked_box.x + (picked_box.z - picked_box.x) * rand_position.x,
+                         picked_box.y + (picked_box.w - picked_box.y) * rand_position.y);
+        if (is_ellipse && sqr(uv.x) + sqr(uv.y) > 0.25f) {
+          return false;
+        }
       }
+      else {
+        uv = photon_area_uniform_uv(is_ellipse, rand_position);
+      }
+      int count = 0;
+      for (int k = 0; k < emit->num_casters; k++) {
+        float4 box;
+        if (photon_area_aim_box(emit, &frame, k, &box) > 0.0f &&
+            (k == picked ||
+             (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w)))
+        {
+          count++;
+        }
+      }
+      pdf_uv = (1.0f - a) * uniform_uv + a * float(count) / total;
+#ifdef __PHOTON_GUIDE__
+      if (light->guide_emitter >= 0) {
+        photon_guide_box_word(emit, light, &frame, a, uv, picked, total, pdf_uv);
+      }
+#endif
     }
-    pdf_uv = (1.0f - a) * uniform_uv + a * float(count) / total;
   }
   else {
     /* The light's own sampling (also where every box is empty with a < 1). */
@@ -1717,7 +2271,7 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
                                           T,
                                           rand_direction,
                                           &D,
-                                          &pdf_direction))
+                                          &pdf_direction, light))
     {
       return false;
     }
@@ -1764,7 +2318,7 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
-                                       const ccl_private PhotonLight *light,
+                                       ccl_private PhotonLight *light,
                                        const float light_pdf,
                                        ccl_private Ray *ray,
                                        ccl_private Spectrum *power)
@@ -1814,7 +2368,7 @@ ccl_device bool photon_emit_area_light(KernelGlobals kg,
                                         0.0f,
                                         rand_direction,
                                         &D,
-                                        &pdf_direction))
+                                        &pdf_direction, light))
   {
     return false;
   }
@@ -1993,7 +2547,7 @@ ccl_device bool photon_emit_mesh_light(KernelGlobals kg,
                                         0.0f,
                                         rand_direction,
                                         &D,
-                                        &pdf_direction))
+                                        &pdf_direction, light))
   {
     return false;
   }
@@ -2053,7 +2607,7 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
                                         IntegratorState state,
                                         const ccl_private KernelPhotonEmit *emit,
                                         const uint photon_index,
-                                        const ccl_private PhotonLight *light,
+                                        ccl_private PhotonLight *light,
                                         const float light_pdf,
                                         ccl_private Ray *ray,
                                         ccl_private Spectrum *power)
@@ -2081,7 +2635,7 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
                                      is_spot ? klight->spot.cos_half_larger_spread : -1.0f,
                                      rand_direction,
                                      &D,
-                                     &pdf_direction))
+                                     &pdf_direction, light))
     {
       return false;
     }
@@ -2162,7 +2716,7 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
                                       IntegratorState state,
                                       const ccl_private KernelPhotonEmit *emit,
                                       const uint photon_index,
-                                      const ccl_private PhotonLight *light,
+                                      ccl_private PhotonLight *light,
                                       const float light_pdf,
                                       ccl_private Ray *ray,
                                       ccl_private Spectrum *power)
@@ -2196,7 +2750,7 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
     P = float3(emit->bounds_center) + offset - D * radius;
   }
   else if (!photon_sun_start_aimed(
-               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area))
+               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area, light))
   {
     return false;
   }
@@ -2293,7 +2847,7 @@ ccl_device bool photon_emit_world(KernelGlobals kg,
                                   IntegratorState state,
                                   const ccl_private KernelPhotonEmit *emit,
                                   const uint photon_index,
-                                  const ccl_private PhotonLight *light,
+                                  ccl_private PhotonLight *light,
                                   const float light_pdf,
                                   ccl_private Ray *ray,
                                   ccl_private Spectrum *power)
@@ -2321,7 +2875,7 @@ ccl_device bool photon_emit_world(KernelGlobals kg,
     pdf_area = 1.0f / (M_PI_F * sqr(radius));
   }
   else if (!photon_sun_start_aimed(
-               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area))
+               emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area, light))
   {
     return false;
   }
@@ -4757,10 +5311,25 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
    * PhotonCausticsPass::update_lights()). */
   const float rand_light = photon_rng_1D(emit, photon_index, PHOTON_RNG_LIGHT);
   const int light_index = photon_cdf_pick(emit->light_cdf, emit->num_lights, rand_light);
+#ifdef __PHOTON_GUIDE__
+  float light_pdf = emit->light_cdf[light_index + 1] - emit->light_cdf[light_index];
+#else
   const float light_pdf = emit->light_cdf[light_index + 1] - emit->light_cdf[light_index];
+#endif
   if (light_pdf <= 0.0f) {
     return 0;
   }
+#ifdef __PHOTON_GUIDE__
+  /* Guiding's cost term (PhotonCausticsPass::guide_update()): only the share guide_keep of the
+   * paths is traced, each with 1 / guide_keep of the power, so that trained emission, which stores
+   * more photons a path, costs what the unguided emission did. One until an emitter is trained. */
+  if (emit->guide_keep < 1.0f) {
+    if (hash_uint3_to_float(photon_index, emit->seed, 0x6b656570) >= emit->guide_keep) {
+      return 0;
+    }
+    light_pdf *= emit->guide_keep;
+  }
+#endif
   const int light_id = emit->light_ids[light_index];
 
   PhotonLight light;
@@ -4776,6 +5345,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.leaves_back = false;
   light.via_portal = false;
   light.time = photon_time_sample(kg, emit, photon_index);
+#ifdef __PHOTON_GUIDE__
+  /* Guiding: the path's emitter, and its word until it leaves inside an aim domain. */
+  light.guide_emitter = (light_index < emit->guide_num_emitters) ? light_index : -1;
+  light.guide_word = (light.guide_emitter >= 0) ? photon_guide_word_outside(light_index) :
+                                                  PHOTON_GUIDE_NONE;
+#endif
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
   const uint kind_volume = photon_kind_volume(kg);
   uint light_kinds = PHOTON_KINDS_ALL | kind_volume;
@@ -5086,6 +5661,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.volume_bounce = photon_count_saturate(record_volume);
           photon.no_glossy_receiver = 0;
           photon.direct = 0;
+#  ifdef __PHOTON_GUIDE__
+          photon.guide = light.guide_word;
+#  endif
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
                                 PHOTON_LIGHT_MASK) |
                                ((record_flags | PHOTON_FLAG_VOLUME) << PHOTON_LIGHT_BITS);
@@ -5353,6 +5931,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * light (M3.5.GF), read with the direct bit. */
         photon.no_glossy_receiver = uint8_t(!(kinds & PHOTON_KIND_GLOSSY));
         photon.direct = part_direct[p];
+#ifdef __PHOTON_GUIDE__
+        photon.guide = light.guide_word;
+#endif
         const uint receiver_flags =
             ((kinds & PHOTON_KIND_DIFFUSE) ? 0u : uint(PHOTON_FLAG_NO_REFLECT_RECEIVER)) |
             ((kinds & PHOTON_KIND_TRANSMIT) ? 0u : uint(PHOTON_FLAG_NO_TRANSMIT_RECEIVER));

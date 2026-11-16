@@ -188,6 +188,8 @@ NODE_DEFINE(Integrator)
               PHOTON_CAUSTICS_CASTERS_ALL);
   SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
   SOCKET_BOOLEAN(photon_caustics_volume, "Photon Caustics Volume", false);
+  /* Guiding (M3.7.T3, D101): photon emission learns where its photons are seen. */
+  SOCKET_BOOLEAN(photon_caustics_guiding, "Photon Caustics Guiding", true);
   /* Glossy Threshold (M3.T8-C, D68 A): the roughness T of the photon pass's threshold. */
   SOCKET_FLOAT(photon_caustics_glossy_threshold,
                "Photon Caustics Glossy Threshold",
@@ -705,6 +707,7 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);
+  params.use_guiding = photon_caustics_guiding;
   /* The roughness threshold (M3.T8), off while surface Path Guiding is on (M3.T8-B, the Lead's
    * call): with guiding the threshold counts part of the caustic twice (row t8guide, caustic +5.8%),
    * without it guided renders match path tracing. Decided from the settings that turn guiding on

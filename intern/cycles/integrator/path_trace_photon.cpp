@@ -968,6 +968,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     save_pass_budget(pass);
     photon_caustics_pass_.update_volume_budget(
         pass, pass_paths, max_volume_bounces, photon_last_volume_);
+    /* Guiding (M3.7.T3): a new render starts untrained; an update that is due runs here, before
+     * the pass's emission is set. */
+    photon_caustics_pass_.guide_begin_pass(pass);
     KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, scene_seed, pass_paths);
     /* Its grids may be built again and kept below. */
@@ -1003,6 +1006,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         /* Noise Threshold's probe test (M3.STF): the map's weight by its paths. */
         photon_cpu_cache_map_.nt_weight = photon_nt_map_weight(pass_paths);
         PhotonCausticsPass::set_map_pass_data(photon_cpu_cache_map_, emit);
+        /* A kept map's emission isn't counted: no credits from its gathers. */
+        photon_caustics_pass_.guide_set_map(photon_cpu_cache_map_, false);
         PhotonCausticsPass::set_map_gather_radius(photon_cpu_cache_map_, radius);
         PhotonCausticsPass::set_map_footprint_radius(photon_cpu_cache_map_,
                                                      photon_footprint_per_radius());
@@ -1021,6 +1026,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
         photon_caustics_pass_.set_nt_weight(photon_nt_map_weight(pass_paths));
         photon_caustics_pass_.set_pass_data(emit);
+        photon_caustics_pass_.guide_set_pass_map(false);
         path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
         PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                            photon_caustics_params_.interactive);
@@ -1097,6 +1103,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     num_stored += photon_caustics_buffer_.size();
     num_capped += num_capped_pass;
+    /* Guiding: the pass's emission was counted. */
+    photon_caustics_pass_.guide_end_pass((emit.num_lights > 0) ? paths_kept : 0,
+                                         photon_caustics_buffer_.size());
     LOG_TRACE << "Caustic photon pass " << pass << ": "
               << ((emit.num_lights > 0) ? trace_paths : 0) << " photon paths traced, "
               << photon_caustics_buffer_.size() << " photons stored, " << num_capped_pass
@@ -1104,15 +1113,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
               << PHOTON_MAX_STORED_PER_PATH << " stored surface photons or "
               << PHOTON_MAX_VOLUME_STORED_PER_PATH << " stored volume photons per path";
     /* CYCLES_PHOTON_DUMP=PREFIX writes each pass's photons to PREFIX_pass{k}.bin (raw KernelPhoton
-     * records, 60 bytes each, in path order), for comparing photons between devices
-     * (PhotonCausticsGPU writes the GPU's the same way). */
+     * records, 60 bytes each: without the guiding word, in path order), for comparing photons
+     * between devices (PhotonCausticsGPU writes the GPU's the same way). */
     if (const char *dump_prefix = getenv("CYCLES_PHOTON_DUMP")) {
       const string filename = string_printf("%s_pass%d.bin", dump_prefix, pass);
       if (FILE *f = fopen(filename.c_str(), "wb")) {
-        fwrite(photon_caustics_buffer_.data(),
-               sizeof(KernelPhoton),
-               photon_caustics_buffer_.size(),
-               f);
+        for (const KernelPhoton &photon : photon_caustics_buffer_) {
+          fwrite(&photon, PHOTON_DUMP_RECORD_SIZE, 1, f);
+        }
         fclose(f);
       }
     }
@@ -1124,6 +1132,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     /* The pass's time slab, for the camera samples that gather from its map, and the seed of its
      * gathers' dither. */
     photon_caustics_pass_.set_pass_data(emit);
+    photon_caustics_pass_.guide_set_pass_map(true);
     path_trace_work->set_photon_map(photon_caustics_pass_.kernel_map());
     PhotonCausticsPass::log_gather_cap(*photon_caustics_pass_.kernel_map(),
                                        photon_caustics_params_.interactive);

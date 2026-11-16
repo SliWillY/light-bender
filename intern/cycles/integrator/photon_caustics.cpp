@@ -24,9 +24,9 @@
 
 CCL_NAMESPACE_BEGIN
 
-static_assert(sizeof(KernelPhoton) == 60,
+static_assert(sizeof(KernelPhoton) == 64,
               "KernelPhoton: 48 bytes of position, normal, direction and power, 12 of bounce "
-              "counts, light index and flags");
+              "counts, light index and flags, 4 of the guiding word");
 
 /* Probability that a photon aims at the casters, with Casters: All and Selected (M3.6.T3, D94 B:
  * Selected aimed every photon before, and lost the light that reaches a caster through fog, a ray
@@ -1082,7 +1082,18 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   intensity_ = params.intensity;
   interactive_ = params.interactive;
   kernel_map_.intensity = params.intensity;
-  const float aim_probability = PHOTON_AIM_PROBABILITY;
+  guiding_ = params.use_guiding;
+  /* CYCLES_PHOTON_AIM_SHARE (a test variable, M3.7.T0): the aim share of both Casters modes before
+   * Guiding learns one, for the aim share's curve per scene. */
+  static const float aim_share = []() {
+    const char *value = getenv("CYCLES_PHOTON_AIM_SHARE");
+    const float share = value ? clamp(float(atof(value)), 0.0f, 1.0f) : PHOTON_AIM_PROBABILITY;
+    if (value) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_AIM_SHARE, aim share " << share;
+    }
+    return share;
+  }();
+  const float aim_probability = aim_share;
 
   /* Area, point, spot and sun lights. Each photon path picks a light with probability mostly
    * proportional to an estimate of its flux and divides its power by that probability, so any
@@ -1296,6 +1307,12 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
     light_cdf_.back() = 1.0f;
   }
 
+  /* Guiding: the arrays as computed here, and over them what was learned so far (a render's later
+   * works come through here again). */
+  guide_base_cdf_ = light_cdf_;
+  guide_base_aim_ = light_aim_probability_;
+  guide_apply();
+
   light_volume_init_.assign(light_ids_.size(), 0);
   for (size_t i = 0; i < light_ids_.size(); i++) {
     const int id = light_ids_[i];
@@ -1327,6 +1344,401 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
               << light_aim_probability_[i]
               << (light_volume_init_[i] ? ", may be inside a volume object" : "");
   }
+}
+
+/* -------------------------------------------------------------------- */
+/* Guiding (M3.7.T3, decision D101). */
+
+/* Test variables, read once per process. Only the scene's Guiding setting is a user setting. */
+struct PhotonGuideSettings {
+  /* CYCLES_PHOTON_GUIDE_BETA: the share of the aimed photons that sample the tables. */
+  float beta = 0.8f;
+  /* CYCLES_PHOTON_GUIDE_KEEP_W: the cost term's weight w, a path costing 1 + w x its stored
+   * photons; 0: the term off, every path traced. */
+  float keep_w = 3.0f;
+  /* CYCLES_PHOTON_GUIDE_TRAIN=0: emission is counted and credited, nothing is learned. */
+  bool train = true;
+  /* CYCLES_PHOTON_GUIDE_TABLES, _AIM, _PICK = 0: without that learned part. */
+  bool learn_tables = true;
+  bool learn_aim = true;
+  bool learn_pick = true;
+  /* CYCLES_PHOTON_GUIDE_AIM_MIN, _AIM_MAX: the learned aim share's bounds. */
+  float aim_min = 0.05f;
+  float aim_max = 0.95f;
+  /* CYCLES_PHOTON_GUIDE_PICK_BASE, _PICK_UNIFORM: the flux pick's and the uniform floor's parts
+   * of the learned pick. */
+  float pick_base = 0.2f;
+  float pick_uniform = 0.1f;
+  /* CYCLES_PHOTON_GUIDE_MIN_EVENTS: the credits an emitter needs before it trains. */
+  double min_events = 2000.0;
+  /* CYCLES_PHOTON_GUIDE_LOG=1: a line per emitter at each update, on stdout. */
+  bool log = false;
+};
+
+static const PhotonGuideSettings &photon_guide_settings()
+{
+  static const PhotonGuideSettings settings = []() {
+    PhotonGuideSettings s;
+    const auto number = [](const char *name, const double fallback) {
+      const char *value = getenv(name);
+      return value ? atof(value) : fallback;
+    };
+    s.beta = clamp(float(number("CYCLES_PHOTON_GUIDE_BETA", s.beta)), 0.0f, 0.99f);
+    s.keep_w = max(float(number("CYCLES_PHOTON_GUIDE_KEEP_W", s.keep_w)), 0.0f);
+    s.train = number("CYCLES_PHOTON_GUIDE_TRAIN", 1.0) != 0.0;
+    s.learn_tables = number("CYCLES_PHOTON_GUIDE_TABLES", 1.0) != 0.0;
+    s.learn_aim = number("CYCLES_PHOTON_GUIDE_AIM", 1.0) != 0.0;
+    s.learn_pick = number("CYCLES_PHOTON_GUIDE_PICK", 1.0) != 0.0;
+    s.aim_min = float(number("CYCLES_PHOTON_GUIDE_AIM_MIN", s.aim_min));
+    s.aim_max = float(number("CYCLES_PHOTON_GUIDE_AIM_MAX", s.aim_max));
+    s.pick_base = float(number("CYCLES_PHOTON_GUIDE_PICK_BASE", s.pick_base));
+    s.pick_uniform = float(number("CYCLES_PHOTON_GUIDE_PICK_UNIFORM", s.pick_uniform));
+    s.min_events = number("CYCLES_PHOTON_GUIDE_MIN_EVENTS", s.min_events);
+    s.log = number("CYCLES_PHOTON_GUIDE_LOG", 0.0) != 0.0;
+    return s;
+  }();
+  return settings;
+}
+
+/* A credit sum's value (photon_guide_sum_quantize()). */
+static double photon_guide_sum_value(const uint64_t *sums)
+{
+  double value = 0.0;
+  for (int s = 0; s < PHOTON_GUIDE_SUMS; s++) {
+    if (sums[s]) {
+      value += std::ldexp(double(sums[s]),
+                          PHOTON_GUIDE_SUM_LOW + PHOTON_GUIDE_SUM_OCTAVES * s - 15);
+    }
+  }
+  return value;
+}
+
+void PhotonCausticsPass::guide_apply()
+{
+  const PhotonGuideHost &g = guide_;
+  const size_t num_lights = light_ids_.size();
+  if (guide_base_aim_.size() != num_lights || guide_base_cdf_.size() != num_lights + 1) {
+    return;
+  }
+  light_aim_probability_ = guide_base_aim_;
+  light_cdf_ = guide_base_cdf_;
+  if (!g.active || size_t(g.num_emitters) > num_lights) {
+    return;
+  }
+  for (int e = 0; e < g.num_emitters; e++) {
+    /* An emitter that can't aim (share 0) draws no aim number: it stays so. */
+    if (g.aim[e] >= 0.0f && guide_base_aim_[e] > 0.0f) {
+      light_aim_probability_[e] = g.aim[e];
+    }
+  }
+  if (g.pick.size() == num_lights) {
+    double sum = 0.0;
+    for (size_t e = 0; e < num_lights; e++) {
+      sum += g.pick[e];
+      light_cdf_[e + 1] = float(sum);
+    }
+    light_cdf_.back() = 1.0f;
+  }
+}
+
+void PhotonCausticsPass::guide_begin_pass(const int pass)
+{
+  PhotonGuideHost &g = guide_;
+  const int num_lights = int(light_ids_.size());
+  const int num_emitters = min(num_lights, PHOTON_GUIDE_MAX_EMITTERS);
+  const int num_casters = scene_.num_casters;
+  const int num_tables = num_emitters * num_casters;
+  if (!guiding_ || num_tables == 0 || num_tables > PHOTON_GUIDE_MAX_TABLES) {
+    if (guiding_ && num_tables > PHOTON_GUIDE_MAX_TABLES && !guide_limit_logged_) {
+      LOG_INFO << "Caustic photons: " << num_emitters << " emitters x " << num_casters
+               << " casters are more than Guiding's " << PHOTON_GUIDE_MAX_TABLES
+               << " tables: the scene renders without Guiding";
+      guide_limit_logged_ = true;
+    }
+    if (g.active) {
+      g = PhotonGuideHost();
+      guide_apply();
+    }
+    return;
+  }
+  if (pass == 1 || !g.active || g.num_emitters != num_emitters || g.num_casters != num_casters) {
+    g = PhotonGuideHost();
+    g.active = true;
+    g.num_emitters = num_emitters;
+    g.num_casters = num_casters;
+    const size_t cells = size_t(num_tables) * PHOTON_GUIDE_CELLS;
+    g.trained.assign(num_emitters, 0);
+    g.weight.assign(num_tables, 0.0f);
+    g.tables.assign(num_tables, KernelPhotonGuideTable());
+    g.emitted.assign(cells, 0u);
+    g.emitted_sum.assign(cells, 0.0);
+    g.credit.assign(cells * PHOTON_GUIDE_SUMS, 0);
+    g.share.assign(size_t(num_emitters) * PHOTON_GUIDE_RHO_BINS * PHOTON_GUIDE_SHARE_STRIDE, 0);
+    g.q2.assign(cells, 0.0);
+    g.m_in.assign(num_emitters, 0.0);
+    g.m_out.assign(num_emitters, 0.0);
+    g.m_pick.assign(num_emitters, 0.0);
+    g.events.assign(num_emitters, 0.0);
+    g.paths.assign(num_emitters, 0.0);
+    g.aim.assign(num_emitters, -1.0f);
+    guide_apply();
+  }
+  const int done = g.passes_counted;
+  if (done >= 2 && done > g.last_update &&
+      ((done <= 128 && (done & (done - 1)) == 0) || done % 128 == 0))
+  {
+    guide_update();
+    guide_apply();
+  }
+}
+
+void PhotonCausticsPass::guide_fold_emitted()
+{
+  PhotonGuideHost &g = guide_;
+  for (size_t i = 0; i < g.emitted.size(); i++) {
+    if (g.emitted[i]) {
+      g.emitted_sum[i] += double(g.emitted[i]);
+      g.emitted[i] = 0u;
+    }
+  }
+  g.emitted_bound = 0.0;
+}
+
+void PhotonCausticsPass::guide_end_pass(const int traced_paths, const size_t num_stored)
+{
+  PhotonGuideHost &g = guide_;
+  if (!g.active || traced_paths <= 0) {
+    return;
+  }
+  /* The paths the cost term let through, in expectation: the same number in every run. */
+  const double traced = double(traced_paths) * double(g.keep);
+  for (int e = 0; e < g.num_emitters; e++) {
+    g.paths[e] += traced * double(light_cdf_[e + 1] - light_cdf_[e]);
+  }
+  g.interval_traced += traced;
+  g.interval_stored += double(num_stored);
+  g.interval_passes++;
+  g.passes_counted++;
+  /* A cell's 32-bit counter holds the paths of 2^32 / Photons passes (D59: 42 passes at 100M). */
+  g.emitted_bound += double(traced_paths);
+  if (g.emitted_bound > 3.0e9) {
+    guide_fold_emitted();
+  }
+}
+
+void PhotonCausticsPass::guide_set_map(KernelPhotonMap &map, const bool counted) const
+{
+  const PhotonGuideHost &g = guide_;
+  if (g.active && counted) {
+    map.guide_credit = const_cast<uint64_t *>(g.credit.data());
+    map.guide_share = const_cast<uint64_t *>(g.share.data());
+    map.guide_num_emitters = g.num_emitters;
+    map.guide_num_casters = g.num_casters;
+  }
+  else {
+    map.guide_credit = nullptr;
+    map.guide_share = nullptr;
+    map.guide_num_emitters = 0;
+    map.guide_num_casters = 0;
+  }
+}
+
+void PhotonCausticsPass::guide_update()
+{
+  PhotonGuideHost &g = guide_;
+  const PhotonGuideSettings &settings = photon_guide_settings();
+  const int E = g.num_emitters;
+  const int K = g.num_casters;
+  const double passes = double(max(g.interval_passes, 1));
+  const int done = g.passes_counted;
+  guide_fold_emitted();
+
+  for (int e = 0; settings.train && e < E; e++) {
+    /* The emitter's second moments inside and outside its aim domains: each credit estimates a
+     * sum of squared contributions, split by the aimed part's share of its path's density. */
+    double s_in = 0.0;
+    double s_out = 0.0;
+    double events = 0.0;
+    for (int r = 0; r < PHOTON_GUIDE_RHO_BINS; r++) {
+      const double rho = (r == 0) ? 0.0 : (double(r) - 0.5) / double(PHOTON_GUIDE_RHO_BINS - 1);
+      const uint64_t *sums = &g.share[(size_t(e) * PHOTON_GUIDE_RHO_BINS + r) *
+                                      PHOTON_GUIDE_SHARE_STRIDE];
+      const double x2 = photon_guide_sum_value(sums);
+      s_in += x2 * rho;
+      s_out += x2 * (1.0 - rho);
+      events += double(sums[PHOTON_GUIDE_SUMS]);
+    }
+    g.events[e] += events;
+    const double paths = g.paths[e];
+    const double a0 = double(light_aim_probability_[e]);
+    g.m_in[e] = 0.5 * g.m_in[e] + a0 * s_in * paths / passes;
+    g.m_out[e] = 0.5 * g.m_out[e] + (1.0 - a0) * s_out * paths / passes;
+    g.m_pick[e] = 0.5 * g.m_pick[e] + (s_in + s_out) * paths / passes;
+
+    /* Tables: a cell's mass is its size times the root mean square of the contribution, sqrt(sum
+     * of squares x paths emitted in the cell) / passes; old sums count half. */
+    double total = 0.0;
+    for (int k = 0; k < K; k++) {
+      const size_t t = size_t(e) * K + k;
+      for (int c = 0; c < PHOTON_GUIDE_CELLS; c++) {
+        const size_t i = t * PHOTON_GUIDE_CELLS + c;
+        const double s2 = photon_guide_sum_value(&g.credit[i * PHOTON_GUIDE_SUMS]);
+        g.q2[i] = 0.5 * g.q2[i] + s2 * g.emitted_sum[i] / passes;
+        total += sqrt(g.q2[i]);
+      }
+    }
+    const float old_aim = light_aim_probability_[e];
+    const bool enough = g.events[e] >= settings.min_events;
+    if (settings.learn_aim && enough && guide_base_aim_[e] > 0.0f && g.m_in[e] + g.m_out[e] > 0.0)
+    {
+      const double root_in = sqrt(g.m_in[e]);
+      const double root_out = sqrt(g.m_out[e]);
+      g.aim[e] = clamp(float(root_in / (root_in + root_out)), settings.aim_min, settings.aim_max);
+    }
+    double max_density = 0.0;
+    /* The world has no table (its aim disks get the unguided share): its paths are counted for
+     * its aim share and the pick only. */
+    if (settings.learn_tables && enough && total > 0.0 && e != world_emitter_) {
+      for (int k = 0; k < K; k++) {
+        const size_t t = size_t(e) * K + k;
+        KernelPhotonGuideTable &table = g.tables[t];
+        double cell[PHOTON_GUIDE_CELLS];
+        double sum = 0.0;
+        for (int c = 0; c < PHOTON_GUIDE_CELLS; c++) {
+          cell[c] = sqrt(g.q2[t * PHOTON_GUIDE_CELLS + c]);
+          sum += cell[c];
+        }
+        g.weight[t] = float(sum / total);
+        if (!(sum > 0.0) || g.weight[t] == 0.0f) {
+          g.weight[t] = 0.0f;
+          continue;
+        }
+        double cumulative = 0.0;
+        table.cdf_row[0] = 0.0f;
+        for (int r = 0; r < PHOTON_GUIDE_RES; r++) {
+          double row = 0.0;
+          for (int c = 0; c < PHOTON_GUIDE_RES; c++) {
+            row += cell[r * PHOTON_GUIDE_RES + c];
+          }
+          table.cdf_col[r][0] = 0.0f;
+          double in_row = 0.0;
+          for (int c = 0; c < PHOTON_GUIDE_RES; c++) {
+            in_row += cell[r * PHOTON_GUIDE_RES + c];
+            table.cdf_col[r][c + 1] = (row > 0.0) ? float(in_row / row) :
+                                                    float(c + 1) / float(PHOTON_GUIDE_RES);
+          }
+          table.cdf_col[r][PHOTON_GUIDE_RES] = 1.0f;
+          cumulative += row;
+          table.cdf_row[r + 1] = float(cumulative / sum);
+        }
+        table.cdf_row[PHOTON_GUIDE_RES] = 1.0f;
+        /* The density from the tables the kernel samples with, so the two agree exactly. */
+        for (int r = 0; r < PHOTON_GUIDE_RES; r++) {
+          for (int c = 0; c < PHOTON_GUIDE_RES; c++) {
+            const double p = double(table.cdf_row[r + 1] - table.cdf_row[r]) *
+                             double(table.cdf_col[r][c + 1] - table.cdf_col[r][c]);
+            table.density[r * PHOTON_GUIDE_RES + c] = float(p * double(PHOTON_GUIDE_CELLS));
+            max_density = max(max_density, p * double(PHOTON_GUIDE_CELLS));
+          }
+        }
+      }
+      g.trained[e] = 1;
+    }
+    if (settings.log) {
+      printf("PHOTON_GUIDE after %d passes: emitter %d credits %.0f paths %.0f aim %.4f -> %.4f "
+             "(m_in %.4g m_out %.4g) trained %d max density %.2f weights",
+             done,
+             e,
+             events,
+             paths,
+             double(old_aim),
+             double((g.aim[e] >= 0.0f) ? g.aim[e] : old_aim),
+             g.m_in[e],
+             g.m_out[e],
+             g.trained[e],
+             max_density);
+      for (int k = 0; k < K; k++) {
+        printf(" %.3f", double(g.weight[size_t(e) * K + k]));
+      }
+      printf("\n");
+    }
+  }
+
+  /* The pick: in proportion to the root of each emitter's second moment at pick probability one,
+   * mixed with the flux pick and a uniform floor over the emitters that emit. */
+  if (settings.train && settings.learn_pick && E > 1 && size_t(E) == light_ids_.size() &&
+      guide_base_cdf_.size() == size_t(E) + 1)
+  {
+    double root_sum = 0.0;
+    int num_emitting = 0;
+    for (int e = 0; e < E; e++) {
+      root_sum += sqrt(g.m_pick[e]);
+      num_emitting += (guide_base_cdf_[e + 1] > guide_base_cdf_[e]) ? 1 : 0;
+    }
+    if (root_sum > 0.0 && num_emitting > 0) {
+      g.pick.assign(E, 0.0);
+      double sum = 0.0;
+      for (int e = 0; e < E; e++) {
+        const double base = double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]);
+        if (base > 0.0) {
+          g.pick[e] = double(settings.pick_base) * base +
+                      double(1.0f - settings.pick_base - settings.pick_uniform) *
+                          sqrt(g.m_pick[e]) / root_sum +
+                      double(settings.pick_uniform) / double(num_emitting);
+        }
+        sum += g.pick[e];
+      }
+      for (int e = 0; e < E; e++) {
+        g.pick[e] /= sum;
+        if (settings.log) {
+          printf("PHOTON_GUIDE after %d passes: emitter %d pick %.4f -> %.4f (flux pick %.4f)\n",
+                 done,
+                 e,
+                 double(light_cdf_[e + 1] - light_cdf_[e]),
+                 g.pick[e],
+                 double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]));
+        }
+      }
+    }
+  }
+
+  /* The cost term. Trained emission stores more photons a path, and a path's cost follows its
+   * stored photons (about 1 + w x stored): the share of the paths to trace from here on, each
+   * with 1 / share of the power, holds the cost of a pass at the unguided emission's. The yield
+   * is the interval's, under the tables and shares of the update before this one; the first
+   * interval's is the unguided one. */
+  const double yield = (g.interval_traced > 0.0) ? g.interval_stored / g.interval_traced : 0.0;
+  const float old_keep = g.keep;
+  if (g.yield0 < 0.0) {
+    if (yield > 0.0) {
+      g.yield0 = yield;
+    }
+  }
+  else if (settings.train && settings.keep_w > 0.0f && yield > 0.0) {
+    const double w = double(settings.keep_w);
+    g.keep = float(min(max((1.0 + w * g.yield0) / (1.0 + w * yield), 0.05), 1.0));
+  }
+  if (settings.log) {
+    printf("PHOTON_GUIDE after %d passes: stored a traced path %.5f (unguided %.5f) keep %.4f -> "
+           "%.4f\n",
+           done,
+           yield,
+           g.yield0,
+           double(old_keep),
+           double(g.keep));
+    fflush(stdout);
+  }
+  LOG_DEBUG << "Caustic photons: Guiding updated after " << done << " passes, traced share "
+            << g.keep;
+
+  std::fill(g.emitted_sum.begin(), g.emitted_sum.end(), 0.0);
+  std::fill(g.credit.begin(), g.credit.end(), uint64_t(0));
+  std::fill(g.share.begin(), g.share.end(), uint64_t(0));
+  std::fill(g.paths.begin(), g.paths.end(), 0.0);
+  g.interval_passes = 0;
+  g.interval_traced = 0.0;
+  g.interval_stored = 0.0;
+  g.last_update = done;
 }
 
 KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
@@ -1363,6 +1775,15 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
   emit.roulette_ref = roulette.ref;
   emit.roulette_ref_volume = roulette.volume;
+  if (guide_.active) {
+    emit.guide_num_emitters = guide_.num_emitters;
+    emit.guide_beta = photon_guide_settings().beta;
+    emit.guide_keep = guide_.keep;
+    emit.guide_trained = guide_.trained.data();
+    emit.guide_weight = guide_.weight.data();
+    emit.guide_tables = guide_.tables.data();
+    emit.guide_emitted = const_cast<uint *>(guide_.emitted.data());
+  }
   return emit;
 }
 
