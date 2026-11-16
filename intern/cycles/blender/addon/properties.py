@@ -832,7 +832,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Learn during the render where photons reach the picture and send more of them "
         "there, for cleaner caustics in the same render time",
         update=update_photon_caustics,
-        default=True,
+        default=False,
     )
 
     # M3.T8-C (D68 A): the roughness threshold T of the photon pass. Its floor, 0.14, is the sharp-lobe
