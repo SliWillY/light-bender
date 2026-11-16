@@ -48,6 +48,14 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
    * photon trace and shading with shader ray-tracing nodes run the modules that don't have that
    * code, so a render with Guiding off never pays for it. */
   use.guide = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE);
+  /* CYCLES_PHOTON_GUIDE_MODULES=1 (debug): the guided pair with Guiding off too. The two pairs are
+   * two compiles of the same emission code, and nvcc may round a photon's power another way in
+   * each (an area light's Spread: one photon in 400,000 a packing step apart). Tests that hold a
+   * render with Guiding on to one with Guiding off bit for bit compare inside one pair. */
+  if (use.photons && !use.guide) {
+    const char *guide_modules = getenv("CYCLES_PHOTON_GUIDE_MODULES");
+    use.guide = (guide_modules != nullptr && atoi(guide_modules) != 0);
+  }
   /* Volume Caustics: the beam estimate's module, with volume shading for camera paths. */
   use.volume = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
   return use;
