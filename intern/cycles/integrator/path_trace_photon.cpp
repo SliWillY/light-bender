@@ -759,6 +759,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       const int sample = start_sample + i + num_maps;
       const int pass = sample - sample_offset + 1;
       if (!device_pass_waiting || cached_waiting) {
+        /* Guiding (M3.7.T3): the device's counts reach the host after the call's samples rendered
+         * (photon_guide_pull_device_maps() below), so a call ends where the passes counted with
+         * its maps make an update due: the tables change at the same passes as on the CPU, and
+         * every pass between two updates is traced with the same tables. */
+        if (num_maps > 0 && photon_caustics_pass_.guide_update_due(
+                                path_trace_work->photon_guide_counted_device_maps()))
+        {
+          break;
+        }
         int pass_paths = 0;
         KernelPhotonEmit emit;
         if (cached_waiting) {
@@ -770,6 +779,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
           save_pass_budget(pass);
           photon_caustics_pass_.update_volume_budget(
               pass, pass_paths, max_volume_bounces, photon_last_volume_);
+          /* Guiding: a new render starts untrained; an update that is due runs here, before the
+           * pass's emission is set (the call's first pass, see above). What it changes is
+           * uploaded again. */
+          const int guide_version = photon_caustics_pass_.guide_version();
+          photon_caustics_pass_.guide_begin_pass(pass);
+          if (photon_caustics_pass_.guide_version() != guide_version) {
+            emitters_uploaded = false;
+          }
           emit = photon_caustics_pass_.emit_params(pass, sample, scene_seed, pass_paths);
         }
         device_pass_waiting = false;
@@ -941,6 +958,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     path_trace_work->photon_use_device_maps(
         start_sample + i, photon_footprint_per_radius(), photon_caustics_params_.interactive);
     path_trace_work->render_samples(statistics, start_sample + i, num_maps, sample_offset);
+    /* Guiding: the rendered maps' emitted paths and their gathers' credits, counted pass by pass
+     * in the call's order (guide_end_pass()). After every call, so the device's credits are zero
+     * at each call's start and a new render needs no reset there. */
+    path_trace_work->photon_guide_pull_device_maps(photon_caustics_pass_);
     photon_cancel_check_.restart(time_dt());
     num_rendered += num_maps;
     num_calls++;

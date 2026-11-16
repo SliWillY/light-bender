@@ -83,11 +83,26 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   /* Light Bender: photon caustics. */
   const bool photon_shading = optix_device->use_photon_shading;
   const bool photon_volume_shading = optix_device->use_photon_volume_shading;
+  /* Guiding (M3.7.T3): a surface shading kernel's gathers leave their credits in the path states;
+   * the photon binary's credit kernel, launched after it with the same paths, adds them to the
+   * counters, so that the shade kernels' code holds none (kernel_photon.cu, photon_guide_credit).
+   * Only while the render call's maps take credits (OptiXDevice::use_photon_guide). */
+  const auto photon_guide_credit = [&]() {
+    int32_t reset = 0;
+    DeviceKernelArguments credit_args;
+    credit_args.add(DeviceKernelArguments::POINTER, args.values[0], sizeof(device_ptr));
+    credit_args.add(&work_size);
+    credit_args.add(&reset);
+    return CUDADeviceQueue::enqueue(DEVICE_KERNEL_PHOTON_GUIDE_CREDIT, work_size, credit_args);
+  };
   if (photon_shading && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
     /* The caustic photon pass: surface shading with the gather, a CUDA kernel of the photon
      * binary (kernel/device/cuda/kernel_photon.cu), compiled as the main binary's. */
-    return CUDADeviceQueue::enqueue(
-        DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON, work_size, args);
+    if (!CUDADeviceQueue::enqueue(DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON, work_size, args))
+    {
+      return false;
+    }
+    return !optix_device->use_photon_guide || photon_guide_credit();
   }
   if (photon_shading && optix_device->use_photon_camera && !osl_camera &&
       kernel == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA)
@@ -315,6 +330,16 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
                                   1));
 
   debug_enqueue_end();
+
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+  /* Light Bender: photon caustics. Guiding: the credits of the photon module's surface shading
+   * with shader ray tracing (above). */
+  if (photon_shading && optix_device->use_photon_guide &&
+      kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE && !optix_device->have_error())
+  {
+    return photon_guide_credit();
+  }
+#  endif
 
   return !(optix_device->have_error());
 }

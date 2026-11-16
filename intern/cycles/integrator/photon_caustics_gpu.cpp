@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 CCL_NAMESPACE_BEGIN
 
@@ -157,6 +158,17 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
       mesh_emitters_(device, "photon_mesh_emitters", MEM_READ_ONLY),
       mesh_prims_(device, "photon_mesh_prims", MEM_READ_ONLY),
       mesh_cdf_(device, "photon_mesh_cdf", MEM_READ_ONLY),
+      guide_slot_(device, "photon_guide_slot", MEM_READ_ONLY),
+      guide_trained_(device, "photon_guide_trained", MEM_READ_ONLY),
+      guide_weight_(device, "photon_guide_weight", MEM_READ_ONLY),
+      guide_tables_(device, "photon_guide_tables", MEM_READ_ONLY),
+      path_words_(device, "photon_guide_path_words"),
+      pass_words_(device, "photon_guide_pass_words"),
+      map_words_(device, "photon_guide_map_words"),
+      guide_credit_(device, "photon_guide_credit", MEM_READ_WRITE),
+      guide_share_(device, "photon_guide_share", MEM_READ_WRITE),
+      guide_emitted_(device, "photon_guide_emitted", MEM_READ_WRITE),
+      guide_emitted_sync_(device, "photon_guide_emitted_sync", MEM_READ_WRITE),
       batch_(device, "photon_batch", MEM_READ_ONLY),
       counters_(device, "photon_counters", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       batch_photons_(device, "photon_batch_photons"),
@@ -259,7 +271,9 @@ size_t PhotonCausticsGPU::pass_bytes_per_photon() const
 {
   /* Records in path order, keys and values of the sort (double buffered), and the map memory for
    * at least one map. */
-  return sizeof(KernelPhotonGPU) + 4 * sizeof(uint) + photon_map_bytes_per_photon();
+  /* With Guiding a word beside each record of the pass arrays and of the map memory. */
+  return sizeof(KernelPhotonGPU) + 4 * sizeof(uint) + photon_map_bytes_per_photon() +
+         (use_guiding_ ? 2 * sizeof(uint) : 0);
 }
 
 int PhotonCausticsGPU::max_maps() const
@@ -1041,7 +1055,18 @@ size_t PhotonCausticsGPU::memory_size()
                            &cache_accel_,
                            &volume_keys_,
                            &volume_coeffs_,
-                           &auto_radius_records_};
+                           &auto_radius_records_,
+                           &guide_slot_,
+                           &guide_trained_,
+                           &guide_weight_,
+                           &guide_tables_,
+                           &path_words_,
+                           &pass_words_,
+                           &map_words_,
+                           &guide_credit_,
+                           &guide_share_,
+                           &guide_emitted_,
+                           &guide_emitted_sync_};
   for (device_memory *mem : mems) {
     size += mem->memory_size();
   }
@@ -1065,6 +1090,279 @@ static void photon_upload(DeviceQueue *queue, device_vector<T> &v, const T *src,
     *dst = T();
   }
   queue->copy_to_device(v);
+}
+
+/* --------------------------------------------------------------------------------------------
+ * Guiding (M3.7.T3; kernel/integrator/photon_caustics_types.h, "Guiding"). The host learns from
+ * integer counters (PhotonCausticsPass::guide_update()). On the device, kernels of the photon
+ * binary count them (kernel_photon.cu, "Guiding"): the paths emitted per table cell from one word
+ * a batch path, never in the trace, whose emission is sampled more than once (the key launch, a
+ * batch traced again); the gathers' credits through one word a stored photon, which follows its
+ * record from the batch into the pass arrays and the map. A pass without the memory for that is
+ * traced and gathered the same and isn't counted, which the host's update allows for any pass. */
+
+size_t PhotonCausticsGPU::guide_cells() const
+{
+  return size_t(guide_num_emitters_) * size_t(guide_num_casters_) * PHOTON_GUIDE_CELLS;
+}
+
+int PhotonCausticsGPU::guide_counted_maps() const
+{
+  int counted = 0;
+  for (int i = 0; i < num_maps_ && i < int(guide_maps_.size()); i++) {
+    counted += int(guide_maps_[i].counted);
+  }
+  return counted;
+}
+
+PhotonCausticsGPU::GuideMap &PhotonCausticsGPU::guide_map(const int index)
+{
+  if (guide_maps_.size() <= size_t(index)) {
+    guide_maps_.resize(size_t(index) + 1);
+  }
+  return guide_maps_[index];
+}
+
+/* Whether the emitters' pick, aim shares or tables differ from the device's (the host copies of
+ * the uploads): an update of the host's ran. */
+bool PhotonCausticsGPU::guide_emit_changed(const KernelPhotonEmit &emit) const
+{
+  const size_t num_lights = size_t(emit.num_lights);
+  const size_t num_emitters = size_t(emit.guide_num_emitters);
+  const size_t num_tables = num_emitters * size_t(emit.num_casters);
+  if (light_cdf_.size() != num_lights + 1 || light_aim_probability_.size() != num_lights ||
+      guide_trained_.size() != num_emitters || guide_weight_.size() != num_tables ||
+      guide_tables_.size() != num_tables)
+  {
+    return true;
+  }
+  return memcmp(light_cdf_.data(), emit.light_cdf, (num_lights + 1) * sizeof(float)) != 0 ||
+         memcmp(light_aim_probability_.data(),
+                emit.light_aim_probability,
+                num_lights * sizeof(float)) != 0 ||
+         memcmp(guide_trained_.data(), emit.guide_trained, num_emitters * sizeof(int)) != 0 ||
+         memcmp(guide_weight_.data(), emit.guide_weight, num_tables * sizeof(float)) != 0 ||
+         memcmp(guide_tables_.data(),
+                emit.guide_tables,
+                num_tables * sizeof(KernelPhotonGuideTable)) != 0;
+}
+
+/* The emitters' tables to the device. False without the memory for them: the pass then emits as
+ * without Guiding. */
+bool PhotonCausticsGPU::guide_upload(const KernelPhotonEmit &emit)
+{
+  const int num_emitters = emit.guide_num_emitters;
+  const int num_tables = num_emitters * emit.num_casters;
+  if (guide_slot_.size() != size_t(emit.num_lights) ||
+      guide_trained_.size() != size_t(num_emitters) || guide_tables_.size() != size_t(num_tables))
+  {
+    const size_t bytes = size_t(emit.num_lights + num_emitters) * sizeof(int) +
+                         size_t(num_tables) * (sizeof(float) + sizeof(KernelPhotonGuideTable));
+    if (!device_has_memory(bytes)) {
+      return false;
+    }
+    /* Other sizes: another scene's. Nothing of the last render still reads the old arrays. */
+    queue_->synchronize();
+  }
+  photon_upload(queue_, guide_slot_, emit.guide_slot, emit.num_lights);
+  photon_upload(queue_, guide_trained_, emit.guide_trained, num_emitters);
+  photon_upload(queue_, guide_weight_, emit.guide_weight, num_tables);
+  photon_upload(queue_, guide_tables_, emit.guide_tables, num_tables);
+  return !device_->have_error();
+}
+
+/* The counters and the words of a counted pass, for the emitters and casters of `emit`, batches
+ * of up to max_batch_paths paths, the pass arrays and the map memory as they are now. Grown here
+ * only (the photon arrays keep their own policies), never while a map of the call reads them.
+ * False without the memory: the pass isn't counted. */
+bool PhotonCausticsGPU::guide_ensure_arrays(const KernelPhotonEmit &emit,
+                                            const int max_batch_paths)
+{
+  const int num_emitters = emit.guide_num_emitters;
+  const int num_casters = emit.num_casters;
+  const size_t cells = size_t(num_emitters) * size_t(num_casters) * PHOTON_GUIDE_CELLS;
+  const size_t num_credit = cells * PHOTON_GUIDE_SUMS;
+  const size_t num_share = size_t(num_emitters) * PHOTON_GUIDE_RHO_BINS *
+                           PHOTON_GUIDE_SHARE_STRIDE;
+  const size_t num_emitted = cells * size_t(max_maps());
+  const bool in_use = guide_counted_maps() > 0;
+  if (guide_num_emitters_ != num_emitters || guide_num_casters_ != num_casters ||
+      guide_credit_.size() != num_credit || guide_share_.size() != num_share ||
+      guide_emitted_.size() != num_emitted || guide_emitted_sync_.size() != cells)
+  {
+    /* Other emitters or casters are another render's (PhotonCausticsPass::guide_begin_pass()
+     * starts anew), and the last call's credits were pulled. */
+    const size_t bytes = (num_credit + num_share) * sizeof(uint64_t) +
+                         (num_emitted + cells) * sizeof(uint);
+    if (in_use || !device_has_memory(bytes)) {
+      return false;
+    }
+    queue_->synchronize();
+    guide_credit_.alloc(num_credit);
+    guide_share_.alloc(num_share);
+    guide_emitted_.alloc(num_emitted);
+    guide_emitted_sync_.alloc(cells);
+    queue_->zero_to_device(guide_credit_);
+    queue_->zero_to_device(guide_share_);
+    queue_->zero_to_device(guide_emitted_);
+    queue_->zero_to_device(guide_emitted_sync_);
+    guide_num_emitters_ = num_emitters;
+    guide_num_casters_ = num_casters;
+    if (device_->have_error()) {
+      return false;
+    }
+  }
+  const size_t want_paths = size_t(max(max_batch_paths, 1));
+  const size_t want_pass = capacity_;
+  const size_t want_map = map_photons_.data_size;
+  const bool grow_paths = path_words_.data_size < want_paths;
+  const bool grow_pass = pass_words_.data_size < want_pass;
+  const bool grow_map = map_words_.data_size < want_map;
+  if (grow_paths || grow_pass || grow_map) {
+    const size_t bytes = ((grow_paths ? want_paths : 0) + (grow_pass ? want_pass : 0) +
+                          (grow_map ? want_map : 0)) *
+                         sizeof(uint);
+    /* The call's counted maps read their words in map_words_. */
+    if ((grow_map && in_use) || !device_has_memory(bytes)) {
+      return false;
+    }
+    /* Kernels of a pass attempt that was given up may still write the old arrays. */
+    queue_->synchronize();
+    if (grow_paths) {
+      path_words_.alloc_to_device(want_paths, false);
+    }
+    if (grow_pass) {
+      pass_words_.alloc_to_device(want_pass, false);
+    }
+    if (grow_map) {
+      map_words_.alloc_to_device(want_map, false);
+    }
+    if (device_->have_error()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* A map's words and counters for its gathers' credits (words_base: its first record in the map
+ * memory), or none for a map that isn't counted. */
+void PhotonCausticsGPU::guide_set_map(KernelPhotonMap &map,
+                                      const bool counted,
+                                      const size_t words_base) const
+{
+  if (counted) {
+    map.guide_words = (const uint *)map_words_.device_pointer + words_base;
+    map.guide_credit = (uint64_t *)guide_credit_.device_pointer;
+    map.guide_share = (uint64_t *)guide_share_.device_pointer;
+    map.guide_num_emitters = guide_num_emitters_;
+    map.guide_num_casters = guide_num_casters_;
+  }
+  else {
+    map.guide_words = nullptr;
+    map.guide_credit = nullptr;
+    map.guide_share = nullptr;
+    map.guide_num_emitters = 0;
+    map.guide_num_casters = 0;
+  }
+}
+
+/* Count the first num_paths batch paths of the batch traced last, from their words: into the
+ * block at d_emitted, or with paths_per_pass into the block of each path's pass from there on
+ * (photon_guide_emitted). */
+void PhotonCausticsGPU::guide_enqueue_emitted(const int num_paths,
+                                              const int paths_per_pass,
+                                              const device_ptr d_emitted)
+{
+  device_ptr d_words = path_words_.device_pointer;
+  device_ptr d_out = d_emitted;
+  int n = num_paths;
+  int per_pass = paths_per_pass;
+  int block_stride = int(guide_cells());
+  int num_emitters = guide_num_emitters_;
+  int num_casters = guide_num_casters_;
+  const DeviceKernelArguments args(
+      &d_words, &n, &per_pass, &d_out, &block_stride, &num_emitters, &num_casters);
+  queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_EMITTED, n, args);
+}
+
+/* Whether the pass build_map() builds is counted: traced with words, all the photons it kept
+ * still here (a pass whose map found no memory is left out), and not built into the map cache's
+ * memory, whose maps outlive the call's words (a kept map's pass isn't counted when it is used
+ * either). */
+bool PhotonCausticsGPU::guide_pending_counted(const bool to_cache, const size_t num_photons) const
+{
+  return pending_guide_ && !to_cache && num_photons == pending_guide_stored_;
+}
+
+/* photon_grid_gather for the pass's words: the surface photons' words in the order of the map's
+ * records, at the map's place in the map memory. False without the memory. */
+bool PhotonCausticsGPU::guide_gather_words(const device_ptr d_order, const size_t num_surface)
+{
+  if (map_words_.data_size < map_photons_.data_size) {
+    /* The map memory grew for this map, the call's first (alloc_map_memory_for()). */
+    if (guide_counted_maps() > 0 || !device_has_memory(map_photons_.data_size * sizeof(uint))) {
+      return false;
+    }
+    queue_->synchronize();
+    map_words_.alloc_to_device(map_photons_.data_size, false);
+    if (device_->have_error()) {
+      return false;
+    }
+  }
+  device_ptr d_in = pass_words_.device_pointer;
+  device_ptr d_order_in = d_order;
+  device_ptr d_out = map_words_.device_pointer + map_photons_used_ * sizeof(uint);
+  int n = int(num_surface);
+  const DeviceKernelArguments args(&d_in, &d_order_in, &d_out, &n);
+  queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_GATHER_WORDS, n, args);
+  return !device_->have_error();
+}
+
+/* The map build_map() builds as the call's next: its words, and what the host gets for it. */
+void PhotonCausticsGPU::guide_finish_map(KernelPhotonMap &map,
+                                         const bool counted,
+                                         const size_t num_photons,
+                                         const size_t num_surface)
+{
+  guide_set_map(map, counted && num_surface > 0, map_photons_used_);
+  GuideMap &guide = guide_map(num_maps_);
+  guide = GuideMap();
+  if (counted) {
+    guide.counted = true;
+    guide.num_paths = pending_guide_paths_;
+    guide.num_stored = num_photons;
+    guide.emitted = pending_guide_emitted_;
+  }
+}
+
+void PhotonCausticsGPU::guide_pull(PhotonCausticsPass &pass)
+{
+  const int counted = guide_counted_maps();
+  if (counted == 0) {
+    guide_maps_.clear();
+    return;
+  }
+  /* The call's samples have rendered: their credits, and zero for the next call's. */
+  queue_->copy_from_device(guide_credit_);
+  queue_->copy_from_device(guide_share_);
+  queue_->zero_to_device(guide_credit_);
+  queue_->zero_to_device(guide_share_);
+  if (!queue_->synchronize()) {
+    guide_maps_.clear();
+    return;
+  }
+  pass.guide_add_credits(
+      guide_credit_.data(), guide_credit_.size(), guide_share_.data(), guide_share_.size());
+  for (int i = 0; i < num_maps_ && i < int(guide_maps_.size()); i++) {
+    const GuideMap &guide = guide_maps_[i];
+    if (guide.counted) {
+      pass.guide_add_emitted(guide.emitted.data(), guide.emitted.size());
+      pass.guide_end_pass(guide.num_paths, guide.num_stored);
+    }
+  }
+  LOG_TRACE << "Caustic photons (GPU): Guiding: " << counted << " of the call's " << num_maps_
+            << " maps counted";
+  guide_maps_.clear();
 }
 
 void PhotonCausticsGPU::scan(const device_ptr in,
@@ -1260,7 +1558,8 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.sort_layout = 0;
     batch.sort_keys = nullptr;
     batch.perm = (const uint *)d_perm;
-    batch.guide_words = nullptr;
+    /* Guiding: a counted pass's paths leave their words (trace_pass()). */
+    batch.guide_words = pass_guide_ ? (uint *)path_words_.device_pointer : nullptr;
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
 
@@ -1365,6 +1664,18 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     int num = int(min(size_t(num_batch), capacity_ - out_base));
     const DeviceKernelArguments args(&d_photons, &d_order, &d_out, &num);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, num, args);
+    if (pass_guide_) {
+      /* Guiding: the photons' words beside them, from the sorted keys' batch paths
+       * (photon_guide_words). */
+      device_ptr d_sorted_keys = in_b ? d_keys_b : d_keys;
+      device_ptr d_none = 0;
+      device_ptr d_words = path_words_.device_pointer;
+      device_ptr d_words_out = pass_words_.device_pointer + out_base * sizeof(uint);
+      int zero = 0;
+      const DeviceKernelArguments words_args(
+          &d_sorted_keys, &d_none, &num, &d_words, &d_none, &d_words_out, &zero, &zero);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_WORDS, num, words_args);
+    }
   }
   return !device_->have_error();
 }
@@ -1411,6 +1722,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   pending_max_batch_paths_ = max_batch_paths;
   pending_map_params_ = map;
   fast_pending_ = false;
+  pass_guide_ = false;
+  pending_guide_ = false;
   if (emit.pass <= 1) {
     /* A render's first pass (also after a reset) is traced synchronously: its exact count
      * estimates the room of the passes after it. */
@@ -1438,6 +1751,16 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     limit = beam_fit_limit_;
   }
 
+  /* Guiding (M3.7.T3): an update of the host's changed the emitters' pick, aim shares or tables
+   * (emitters_changed alone is true at every work's first pass). The passes traced without round
+   * trips have rooms for the most photons a path seen so far, which trained tables raise: this
+   * pass is traced synchronously and measures it anew. */
+  if (emitters_changed && emit.guide_num_emitters > 0) {
+    flush_group();
+    if (emit.pass > 1 && guide_emit_changed(emit)) {
+      fast_ratio_ = -1.0;
+    }
+  }
   /* Emission parameters, with device pointers. */
   if (emitters_changed) {
     photon_upload(queue_, light_ids_, emit.light_ids, emit.num_lights);
@@ -1470,6 +1793,40 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   device_emit.mesh_emitters = (const KernelPhotonMeshEmitter *)mesh_emitters_.device_pointer;
   device_emit.mesh_prims = (const int *)mesh_prims_.device_pointer;
   device_emit.mesh_cdf = (const float *)mesh_cdf_.device_pointer;
+  /* Guiding (M3.7.T3): the emitters' tables on the device, and whether this pass is counted (the
+   * paths emitted per table cell, and its photons' words for its gathers' credits). Without the
+   * memory for the tables the pass emits as without Guiding; without the memory for the counts
+   * it is traced the same and not counted. Nothing is counted by the trace itself: on the device
+   * a path's emission is sampled more than once (guide_enqueue_emitted()). */
+  device_emit.guide_slot = nullptr;
+  device_emit.guide_trained = nullptr;
+  device_emit.guide_weight = nullptr;
+  device_emit.guide_tables = nullptr;
+  device_emit.guide_emitted = nullptr;
+  if (emit.guide_num_emitters > 0) {
+    if (emitters_changed) {
+      guide_uploaded_ = use_guiding_ && guide_upload(emit);
+    }
+    if (guide_uploaded_ && guide_slot_.size() == size_t(emit.num_lights) &&
+        guide_trained_.size() == size_t(emit.guide_num_emitters) &&
+        guide_tables_.size() == size_t(emit.guide_num_emitters) * size_t(emit.num_casters))
+    {
+      device_emit.guide_slot = (const int *)guide_slot_.device_pointer;
+      device_emit.guide_trained = (const int *)guide_trained_.device_pointer;
+      device_emit.guide_weight = (const float *)guide_weight_.device_pointer;
+      device_emit.guide_tables = (const KernelPhotonGuideTable *)guide_tables_.device_pointer;
+      pass_guide_ = guide_ensure_arrays(emit, max_batch_paths);
+    }
+    else {
+      device_emit.guide_num_emitters = 0;
+    }
+    if (!pass_guide_ && !guide_logged_) {
+      LOG_INFO << "Caustic photons (GPU): Guiding: no memory for the "
+               << (device_emit.guide_num_emitters > 0 ? "counts" : "tables") << " of pass "
+               << emit.pass << ": it isn't counted (logged once)";
+      guide_logged_ = true;
+    }
+  }
   /* The homogeneous volumes' coefficients for this pass, before its trace (in queue order). */
   device_emit.volume_keys = nullptr;
   device_emit.volume_coeffs = nullptr;
@@ -1583,6 +1940,14 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     stats.num_capped = 0;
     stats.num_dropped = 0;
     stats.paths_kept = num_paths;
+    if (pass_guide_) {
+      /* Guiding: the words' arrays follow the pass arrays, which this attempt may have grown; the
+       * paths emitted are counted per attempt of the whole pass. */
+      pass_guide_ = guide_ensure_arrays(emit, max_batch_paths);
+      if (pass_guide_) {
+        queue_->zero_to_device(guide_emitted_sync_);
+      }
+    }
     for (int offset = 0; offset < num_paths;) {
       /* A check before each batch, also before one traced again (the photon arrays or the
        * batch output grown). */
@@ -1626,6 +1991,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         continue;
       }
       if (num_stored + batch_stored <= limit) {
+        if (pass_guide_) {
+          /* Guiding: the batch is kept: its paths are counted. */
+          guide_enqueue_emitted(work, 0, guide_emitted_sync_.device_pointer);
+        }
         num_stored += batch_stored;
         offset += work;
         continue;
@@ -1697,6 +2066,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       if (device_->have_error()) {
         return false;
       }
+      if (pass_guide_ && fit > 0) {
+        /* Guiding: the batch's first paths are kept, and counted. */
+        guide_enqueue_emitted(fit, 0, guide_emitted_sync_.device_pointer);
+      }
       const size_t kept = num_stored + batch_kept;
       stats.paths_kept = offset + fit;
       /* The rest of the pass isn't traced: its photons count as projected. */
@@ -1705,9 +2078,21 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       break;
     }
   }
+  if (pass_guide_) {
+    queue_->copy_from_device(guide_emitted_sync_);
+  }
   queue_->synchronize();
   stats.trace_time = time_dt() - trace_start;
   stats.num_stored = num_stored;
+  if (pass_guide_ && !device_->have_error()) {
+    /* Guiding: what the host gets for this pass once its map has rendered (build_map(),
+     * guide_pull()). */
+    pending_guide_ = true;
+    pending_guide_paths_ = stats.paths_kept;
+    pending_guide_stored_ = num_stored;
+    pending_guide_emitted_.assign(guide_emitted_sync_.data(),
+                                  guide_emitted_sync_.data() + guide_emitted_sync_.size());
+  }
   if (stats.paths_kept == num_paths && max_stored == 0) {
     /* The most photons per path so far, for the room of passes traced without round trips. */
     fast_ratio_ = std::max(fast_ratio_, double(num_stored) / double(num_paths));
@@ -1796,8 +2181,9 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   if (!group_fits(1)) {
     return false;
   }
-  if (!group_.empty() && (num_paths != group_num_paths_ || room != group_room_ ||
-                          table_size != group_table_size_ || !group_fits(group_.size() + 1)))
+  if (!group_.empty() &&
+      (num_paths != group_num_paths_ || room != group_room_ || table_size != group_table_size_ ||
+       pass_guide_ != group_guide_ || !group_fits(group_.size() + 1)))
   {
     flush_group();
   }
@@ -1822,6 +2208,8 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   if (group_.empty()) {
     group_num_paths_ = num_paths;
     group_room_ = room;
+    /* Guiding: a group's passes are all counted, or none (one batch, one array of words). */
+    group_guide_ = pass_guide_;
     group_table_size_ = table_size;
     group_photons_base_ = map_photons_used_;
     group_cells_base_ = map_cells_used_;
@@ -1841,6 +2229,10 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   map.table_mask = uint(table_size - 1);
   FastPass pass;
   pass.emit = *emit_.data();
+  /* Guiding: counted with its group (flush_group() sets the words, finish_maps() the counts). */
+  guide_set_map(map, false, 0);
+  guide_map(num_maps_) = GuideMap();
+  guide_map(num_maps_).counted = pass_guide_;
   pass.map_index = num_maps_;
   group_.push_back(pass);
   map_photons_used_ += room;
@@ -1867,6 +2259,11 @@ void PhotonCausticsGPU::flush_group()
     queue_->zero_to_device(call_counters_);
     call_counters_zeroed_ = true;
   }
+  if (group_guide_ && !guide_emitted_zeroed_) {
+    /* Guiding: the emitted paths' blocks, one a map of the call. */
+    queue_->zero_to_device(guide_emitted_);
+    guide_emitted_zeroed_ = true;
+  }
 
   /* The passes' emission parameters and maps (the grid build reads their cell sizes). */
   for (int j = 0; j < num_passes; j++) {
@@ -1875,6 +2272,8 @@ void PhotonCausticsGPU::flush_group()
     map.gpu_photons = (const KernelPhotonGPU *)map_photons_.device_pointer + group_photons_base_;
     map.cell_start = (const uint *)map_cells_.device_pointer + group_cells_base_ +
                      size_t(j) * (table_size + 1);
+    /* Guiding: the group's maps share one record array, and one array of words. */
+    guide_set_map(map, group_guide_, group_photons_base_);
   }
   queue_->copy_to_device(group_emits_);
   queue_->copy_to_device(maps_);
@@ -1911,7 +2310,7 @@ void PhotonCausticsGPU::flush_group()
   batch.sort_layout = 0;
   batch.sort_keys = nullptr;
   batch.perm = (const uint *)d_perm;
-  batch.guide_words = nullptr;
+  batch.guide_words = group_guide_ ? (uint *)path_words_.device_pointer : nullptr;
   queue_->copy_to_device(batch_);
   {
     /* The launch's memory, as in trace_batch(): the driver commits a kernel's local memory when
@@ -1922,6 +2321,13 @@ void PhotonCausticsGPU::flush_group()
     size_t free_after = 0;
     queue_->memory_info(launch_total, free_after);
     launch_room_seen(launch_free_before, free_after);
+  }
+  if (group_guide_) {
+    /* Guiding: the paths emitted per table cell, pass j's into the block of its map. */
+    guide_enqueue_emitted(num_paths,
+                          paths_per_pass,
+                          guide_emitted_.device_pointer +
+                              size_t(first_map) * guide_cells() * sizeof(uint));
   }
 
   /* Path order: each pass's photons into its room in the pass array, from the exclusive scan of
@@ -1947,6 +2353,17 @@ void PhotonCausticsGPU::flush_group()
     /* More batch photons than the rooms hold make a pass too large, found by finish_maps(). */
     queue_->enqueue(DEVICE_KERNEL_PHOTON_PATH_SCATTER, min(n, capacity), args);
   }
+  if (group_guide_) {
+    /* Guiding: the photons' words to the same places (photon_guide_words). */
+    device_ptr d_keys = batch_keys_.device_pointer;
+    device_ptr d_words = path_words_.device_pointer;
+    device_ptr d_words_out = pass_words_.device_pointer;
+    int capacity = int(batch_capacity_);
+    int room_int = int(room);
+    const DeviceKernelArguments args(
+        &d_keys, &d_counters, &capacity, &d_words, &d_offsets, &d_words_out, &room_int, &per_pass);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_WORDS, min(n, capacity), args);
+  }
 
   /* The grids of all passes in one sort (photon_grid_keys_group). */
   device_ptr d_keys = keys_.device_pointer;
@@ -1971,6 +2388,13 @@ void PhotonCausticsGPU::flush_group()
     const DeviceKernelArguments args(&d_pass, &d_order, &d_sorted, &n);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, n, args);
   }
+  if (group_guide_) {
+    /* Guiding: the words in the order of the group's records. */
+    device_ptr d_words = pass_words_.device_pointer;
+    device_ptr d_words_out = map_words_.device_pointer + group_photons_base_ * sizeof(uint);
+    const DeviceKernelArguments args(&d_words, &d_order, &d_words_out, &n);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_GATHER_WORDS, n, args);
+  }
   device_ptr d_cells = map_cells_.device_pointer + group_cells_base_ * sizeof(uint);
   {
     int slots = int(num_slots);
@@ -1993,6 +2417,7 @@ void PhotonCausticsGPU::flush_group()
     fast.num_paths = paths_per_pass;
     fast.room = room;
     fast.group = num_groups_;
+    fast.guide = group_guide_;
     fast_maps_.push_back(fast);
   }
   num_groups_++;
@@ -2015,8 +2440,17 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
   /* The call's one read-back. */
   const double start = time_dt();
   queue_->copy_from_device(call_counters_);
+  /* Guiding: the emitted paths of the counted passes, with the same read-back. */
+  bool guide_fast = false;
+  for (const FastMap &fast : fast_maps_) {
+    guide_fast |= fast.guide;
+  }
+  if (guide_fast) {
+    queue_->copy_from_device(guide_emitted_);
+  }
   if (!queue_->synchronize()) {
     fast_maps_.clear();
+    guide_maps_.clear();
     return 0;
   }
   const uint *counters = call_counters_.data();
@@ -2046,6 +2480,16 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
       continue;
     }
     maps_.data()[fast.map_index].num_photons = uint(num_stored);
+    if (fast.guide) {
+      /* Guiding: what the host gets for this pass once its map has rendered (guide_pull()). */
+      const size_t cells = guide_cells();
+      const uint *emitted = guide_emitted_.data() + size_t(fast.map_index) * cells;
+      GuideMap &guide = guide_map(fast.map_index);
+      guide.counted = true;
+      guide.num_paths = fast.num_paths;
+      guide.num_stored = num_stored;
+      guide.emitted.assign(emitted, emitted + cells);
+    }
     stats.num_fast++;
     stats.num_paths += fast.num_paths;
     stats.num_stored += num_stored;
@@ -2060,6 +2504,10 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
   fast_maps_.clear();
   num_groups_ = 0;
   num_maps_ = good;
+  /* Guiding: the dropped maps aren't rendered, so their passes aren't counted here. */
+  for (size_t i = size_t(good); i < guide_maps_.size(); i++) {
+    guide_maps_[i] = GuideMap();
+  }
   return good;
 }
 
@@ -2132,6 +2580,8 @@ void PhotonCausticsGPU::begin_maps()
   fast_enqueue_time_ = 0.0;
   call_counters_zeroed_ = false;
   num_maps_ = 0;
+  guide_maps_.clear();
+  guide_emitted_zeroed_ = false;
   map_photons_used_ = 0;
   map_cells_used_ = 0;
   map_volume_used_ = 0;
@@ -2245,6 +2695,10 @@ void PhotonCausticsGPU::free_growth()
   /* Scratch allocated where a pass needs it. */
   path_counts_.free();
   path_offsets_.free();
+  /* Guiding's words (guide_ensure_arrays()). */
+  path_words_.free();
+  pass_words_.free();
+  map_words_.free();
   caustic_pixels_.free();
   scan_block_sums_.clear();
   const auto shrink = [](auto &mem, const size_t size) {
@@ -2624,6 +3078,9 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   }
   PhotonCausticsPass::set_map_gather_radius(map, radius);
   map.caustic_pixels = caustic_pixels_pointer(int(emit.pass));
+  /* Guiding: a kept map's pass isn't counted. */
+  guide_set_map(map, false, 0);
+  guide_map(num_maps_) = GuideMap();
   maps_.data()[num_maps_] = map;
   num_maps_++;
   stats.num_paths = 0;
@@ -3455,6 +3912,8 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.volume_traversable = 0;
   map.caustic_pixels = caustic_pixels_pointer(int(pending_emit_.pass));
   size_t num_beam = 0;
+  /* Guiding (M3.7.T3): whether this pass is counted. */
+  bool guide_counted = guide_pending_counted(to_cache, num_photons);
   if (num_photons > 0) {
     bool order_in_b = false;
     const device_ptr d_order = build_grid(pass_photons_.device_pointer,
@@ -3465,6 +3924,10 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
                                           d_photons_out,
                                           d_cells_out,
                                           order_in_b);
+    if (guide_counted && num_surface > 0) {
+      /* Guiding: the words beside the records, before the volume build takes the order. */
+      guide_counted = guide_gather_words(d_order, num_surface);
+    }
     if (num_volume > 0 && !drop_volume) {
       build_volume(d_order, order_in_b, num_surface, num_volume, d_volume_out, map);
       if (build_volume_accel(d_volume_out,
@@ -3518,6 +3981,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.table_mask = (num_surface > 0) ? uint(table_size - 1) : 0u;
   map.num_volume_photons = uint(num_beam);
   map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)d_volume_out : nullptr;
+  guide_finish_map(map, guide_counted, num_photons, num_surface);
   /* A pass to keep whose beam failed was built again into the call's map memory (above), so a map
    * in the cache's memory is always kept: no cache memory is used by a map that isn't. */
   if (to_cache) {
@@ -3603,6 +4067,13 @@ void PhotonCausticsGPU::use_maps(const int first_sample,
     use_camera |= int(maps_.data()[i].time_slab_width > 0.0f);
   }
   device_->const_copy_to("photon_camera", &use_camera, sizeof(use_camera));
+  /* Guiding (M3.7.T3): where a map of the call takes its gathers' credits, the credit kernel
+   * runs after each surface shading kernel (OptiXDeviceQueue::enqueue()). */
+  int use_guide = 0;
+  for (int i = 0; i < num_maps_; i++) {
+    use_guide |= int(maps_.data()[i].guide_share != nullptr);
+  }
+  device_->const_copy_to("photon_guide", &use_guide, sizeof(use_guide));
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);
   KernelPhotonMapsGPU &table = *maps_table_.data();
@@ -3760,6 +4231,9 @@ void PhotonCausticsGPU::clear_map()
     /* Time slabs: camera paths start in the main binary's kernel again. */
     int use_camera = 0;
     device_->const_copy_to("photon_camera", &use_camera, sizeof(use_camera));
+    /* Guiding: no credit kernel either. */
+    int use_guide = 0;
+    device_->const_copy_to("photon_guide", &use_guide, sizeof(use_guide));
   }
   if (map_pointer_set_) {
     maps_table_.data()->num_maps = 0;

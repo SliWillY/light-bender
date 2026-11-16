@@ -289,6 +289,14 @@ class PathTraceWork {
   {
     return 0;
   }
+  /* Guiding (M3.7.T3) on a device that counts by itself: how many of the render call's maps so
+   * far are counted, and, after the call's samples rendered, the counted maps' emitted paths and
+   * the gathers' credits into the host's counters, map by map (PhotonCausticsGPU::guide_pull()). */
+  virtual int photon_guide_counted_device_maps() const
+  {
+    return 0;
+  }
+  virtual void photon_guide_pull_device_maps(PhotonCausticsPass & /*pass*/) {}
 
   /* The photon budget under Noise Threshold (PathTrace::photon_pass_paths()): one mark per pixel of
    * the work's render buffer, set by gathers that find photon light. photon_begin_caustic_pixels()

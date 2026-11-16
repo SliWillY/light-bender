@@ -144,6 +144,10 @@ class OptiXDevice : public CUDADevice {
   /* Time slabs (M3.6.T3 item 7): the render call's camera paths start in the CUDA photon binary's
    * camera kernel (PhotonCausticsGPU::use_maps(), photon_const_copy_to()). */
   bool use_photon_camera = false;
+  /* Guiding (M3.7.T3): the render call's maps take their gathers' credits, so the queue launches
+   * the photon binary's credit kernel after each surface shading kernel
+   * (PhotonCausticsGPU::use_maps(), OptiXDeviceQueue::enqueue()). */
+  bool use_photon_guide = false;
   /* Volume Caustics: the module with the beam estimate, and whether volume shading runs there. */
   OptixModule photon_volume_module = nullptr;
   bool use_photon_volume_shading = false;

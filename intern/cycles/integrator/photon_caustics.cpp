@@ -1421,6 +1421,7 @@ static double photon_guide_sum_value(const uint64_t *sums)
 void PhotonCausticsPass::guide_apply()
 {
   const PhotonGuideHost &g = guide_;
+  guide_version_++;
   const size_t num_lights = light_ids_.size();
   if (guide_base_aim_.size() != num_lights || guide_base_cdf_.size() != num_lights + 1) {
     return;
@@ -1444,6 +1445,56 @@ void PhotonCausticsPass::guide_apply()
       light_cdf_[e + 1] = float(sum);
     }
     light_cdf_.back() = 1.0f;
+  }
+}
+
+/* The last number of counted passes up to `done` at which the tables are updated: 2, 4, 8 ...
+ * 128, then every 128. */
+static int guide_update_point(const int done)
+{
+  if (done >= 128) {
+    return done - done % 128;
+  }
+  int point = 0;
+  for (int p = 2; p <= done; p *= 2) {
+    point = p;
+  }
+  return point;
+}
+
+bool PhotonCausticsPass::guide_update_due(const int counted) const
+{
+  return guide_.active &&
+         guide_update_point(guide_.passes_counted + counted) > guide_.last_update;
+}
+
+void PhotonCausticsPass::guide_add_credits(const uint64_t *credit,
+                                           const size_t num_credit,
+                                           const uint64_t *share,
+                                           const size_t num_share)
+{
+  PhotonGuideHost &g = guide_;
+  /* Counters of other emitters or casters are an earlier render's. */
+  if (!g.active || num_credit != g.credit.size() || num_share != g.share.size()) {
+    return;
+  }
+  for (size_t i = 0; i < num_credit; i++) {
+    g.credit[i] += credit[i];
+  }
+  for (size_t i = 0; i < num_share; i++) {
+    g.share[i] += share[i];
+  }
+}
+
+void PhotonCausticsPass::guide_add_emitted(const uint *emitted, const size_t num)
+{
+  PhotonGuideHost &g = guide_;
+  if (!g.active || num != g.emitted.size()) {
+    return;
+  }
+  /* guide_end_pass() folds the counters before a pass more can overflow them. */
+  for (size_t i = 0; i < num; i++) {
+    g.emitted[i] += emitted[i];
   }
 }
 
@@ -1519,10 +1570,10 @@ void PhotonCausticsPass::guide_begin_pass(const int pass)
     g.aim.assign(num_emitters, -1.0f);
     guide_apply();
   }
-  const int done = g.passes_counted;
-  if (done >= 2 && done > g.last_update &&
-      ((done <= 128 && (done & (done - 1)) == 0) || done % 128 == 0))
-  {
+  /* An update point passed since the last update: on the CPU, which counts a pass at a time, at
+   * the point itself; a device whose render call counted past it (a pass that waited for the
+   * next call's map memory) updates at the next call's start. */
+  if (guide_update_point(g.passes_counted) > g.last_update) {
     guide_update();
     guide_apply();
   }

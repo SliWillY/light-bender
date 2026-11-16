@@ -403,6 +403,23 @@ class PhotonCausticsPass {
    * none for a map whose emission wasn't counted. */
   void guide_begin_pass(int pass);
   void guide_end_pass(int traced_paths, size_t num_stored);
+  /* For a device that counts by itself and sets up several passes before their samples render
+   * (the GPU, PathTrace::render_samples_photon_caustics()): guide_version() changes whenever the
+   * emitters' pick, aim shares or tables may have (they are uploaded again);
+   * guide_update_due(): whether an update is due once `counted` more passes are counted, so the
+   * render call ends there and the tables change at the same passes as on the CPU;
+   * guide_add_credits() and guide_add_emitted(): the device's counters into the host's, before
+   * guide_end_pass() of each counted pass. */
+  int guide_version() const
+  {
+    return guide_version_;
+  }
+  bool guide_update_due(int counted) const;
+  void guide_add_credits(const uint64_t *credit,
+                         size_t num_credit,
+                         const uint64_t *share,
+                         size_t num_share);
+  void guide_add_emitted(const uint *emitted, size_t num);
   void guide_set_map(KernelPhotonMap &map, bool counted) const;
   void guide_set_pass_map(const bool counted)
   {
@@ -586,6 +603,7 @@ class PhotonCausticsPass {
   };
   PhotonGuideHost guide_;
   bool guiding_ = false;
+  int guide_version_ = 0;
   bool guide_limit_logged_ = false;
   vector<float> guide_base_cdf_;
   vector<float> guide_base_aim_;

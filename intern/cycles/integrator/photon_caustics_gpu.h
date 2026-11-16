@@ -114,6 +114,20 @@ class PhotonCausticsGPU {
    * Adds the checked passes' statistics to `stats`. */
   int finish_maps(PhotonPassGPUStats &stats);
 
+  /* Guiding (M3.7.T3; kernel/integrator/photon_caustics_types.h, "Guiding").
+   * set_use_guiding(): the path states have the members that carry a gather's credit
+   * (KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE); without them no pass is counted, and the reservation
+   * leaves no room for the words. guide_counted_maps(): how many of the call's maps so far are
+   * counted. guide_pull(): after the call's samples rendered, the gathers' credits and the
+   * counted maps' emitted paths go into the host's counters, map by map in the call's order
+   * (PhotonCausticsPass::guide_end_pass()), and the device's credits are zero again. */
+  void set_use_guiding(const bool use_guiding)
+  {
+    use_guiding_ = use_guiding;
+  }
+  int guide_counted_maps() const;
+  void guide_pull(PhotonCausticsPass &pass);
+
   /* The photon budget under Noise Threshold: begin_caustic_pixels() makes room for num_pixels
    * marks, one per pixel of the work's render buffer (false without the memory), clears them with
    * `clear`, and from then on the maps of passes up to mark_last_pass point at them
@@ -429,6 +443,59 @@ class PhotonCausticsGPU {
   device_vector<int> mesh_prims_;
   device_vector<float> mesh_cdf_;
 
+  /* Guiding (M3.7.T3). What the trace reads: per light its guided emitter, per guided emitter
+   * whether it is trained, per table its caster's weight and the table (KernelPhotonEmit),
+   * uploaded when the host's update changed them. What a counted pass adds: one word a batch path
+   * (path_words_, from the trace), from which a kernel counts the paths emitted per table cell
+   * (guide_emitted_: a block a map of the call for the passes traced without round trips;
+   * guide_emitted_sync_: the synchronous pass's) and which follow the photons beside their
+   * records into the pass arrays (pass_words_) and the map memory (map_words_), where the gathers'
+   * credits find them (guide_credit_, guide_share_: KernelPhotonMap). The words and counters are
+   * allocated where a pass is first counted and the device has the memory; a pass that isn't
+   * counted is traced and gathered the same. */
+  device_vector<int> guide_slot_;
+  device_vector<int> guide_trained_;
+  device_vector<float> guide_weight_;
+  device_vector<KernelPhotonGuideTable> guide_tables_;
+  device_only_memory<uint> path_words_;
+  device_only_memory<uint> pass_words_;
+  device_only_memory<uint> map_words_;
+  device_vector<uint64_t> guide_credit_;
+  device_vector<uint64_t> guide_share_;
+  device_vector<uint> guide_emitted_;
+  device_vector<uint> guide_emitted_sync_;
+  bool use_guiding_ = false;
+  bool guide_uploaded_ = false;
+  bool guide_logged_ = false;
+  int guide_num_emitters_ = 0;
+  int guide_num_casters_ = 0;
+  /* The pass being traced is counted; the synchronous pass traced last was, with its kept paths,
+   * stored photons and emitted paths per table cell, until build_map(). */
+  bool pass_guide_ = false;
+  bool pending_guide_ = false;
+  int pending_guide_paths_ = 0;
+  size_t pending_guide_stored_ = 0;
+  vector<uint> pending_guide_emitted_;
+  /* Per map of the call: whether it is counted, and what guide_pull() gives the host for it. */
+  struct GuideMap {
+    bool counted = false;
+    int num_paths = 0;
+    size_t num_stored = 0;
+    vector<uint> emitted;
+  };
+  vector<GuideMap> guide_maps_;
+  bool guide_emitted_zeroed_ = false;
+  GuideMap &guide_map(int index);
+  size_t guide_cells() const;
+  bool guide_emit_changed(const KernelPhotonEmit &emit) const;
+  bool guide_upload(const KernelPhotonEmit &emit);
+  bool guide_ensure_arrays(const KernelPhotonEmit &emit, int max_batch_paths);
+  void guide_set_map(KernelPhotonMap &map, bool counted, size_t words_base) const;
+  void guide_enqueue_emitted(int num_paths, int paths_per_pass, device_ptr d_emitted);
+  bool guide_pending_counted(bool to_cache, size_t num_photons) const;
+  bool guide_gather_words(device_ptr d_order, size_t num_surface);
+  void guide_finish_map(KernelPhotonMap &map, bool counted, size_t num_photons, size_t num_surface);
+
   /* One batch of photon paths (KernelPhotonBatch): its photons in the order they were stored,
    * their keys, and the sort into path order. */
   device_vector<KernelPhotonBatch> batch_;
@@ -611,6 +678,8 @@ class PhotonCausticsGPU {
     int num_paths = 0;
     size_t room = 0;
     int group = 0;
+    /* Guiding: its group is counted. */
+    bool guide = false;
   };
   bool trace_pass_fast(int num_paths, int max_batch_paths, PhotonPassGPUStats &stats);
   void flush_group();
@@ -619,6 +688,7 @@ class PhotonCausticsGPU {
   vector<FastPass> group_;
   int group_num_paths_ = 0;
   size_t group_room_ = 0;
+  bool group_guide_ = false;
   size_t group_table_size_ = 0;
   size_t group_photons_base_ = 0;
   size_t group_cells_base_ = 0;

@@ -377,8 +377,81 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
 /* Partial j of the query's sum: the compensated sum, in record order, of its visited records i
  * (counted among the visited ones: record r = offset + stride i of its cells' records in slot
  * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. */
+#  ifdef __PHOTON_GUIDE__
+/* Guiding's credit in the Lambertian gather (photon_caustics.h, PhotonGuideReservoir): a pick of
+ * one visited record with probability x_i / S, x_i = average(|term_i|), kept per partial sum and
+ * merged over the 32 partials in their order, so that a query's own thread and its warp pick the
+ * same record. The picked record's term is formed again afterwards (photon_fast_pick_value()),
+ * so the loops keep only S and an index. */
+struct PhotonFastPick {
+  uint rng;
+  float sum;
+  uint index;
+};
+
+ccl_device_forceinline void photon_fast_pick_init(ccl_private PhotonFastPick *p,
+                                                  const uint seed,
+                                                  const uint j)
+{
+  p->rng = hash_uint2(seed, j);
+  p->sum = 0.0f;
+  p->index = 0u;
+}
+
+/* One candidate of weight x (zero: never picked). */
+ccl_device_forceinline void photon_fast_pick_add(ccl_private PhotonFastPick *p,
+                                                 const float x,
+                                                 const uint index)
+{
+  p->sum += x;
+  p->rng = p->rng * 747796405u + 2891336453u;
+  if (float(p->rng >> 8) * (1.0f / 16777216.0f) * p->sum < x) {
+    p->index = index;
+  }
+}
+
+/* The seed of a gather's picks: photon_guide_reservoir_init()'s. */
+ccl_device_forceinline uint photon_fast_pick_seed(const int state)
+{
+  return hash_uint3(INTEGRATOR_STATE(state, path, rng_pixel),
+                    uint(INTEGRATOR_STATE(state, path, sample)),
+                    uint(INTEGRATOR_STATE(state, path, bounce)) ^ 0x67756964u);
+}
+
+/* The picked record's credit into the path state (photon_guide_credit(); the credit kernel adds
+ * it): V = (x k)^2 S / x', x = average(|term W|) as the CPU measures a photon, x' = average(|term|)
+ * the weight it was picked by, k the sum's scale (kernel area, subset stride) times the
+ * throughput. Its expectation over the pick is the sum of (x_i k)^2, as on the CPU. */
+ccl_device_forceinline void photon_fast_pick_write(const ccl_private PhotonFastQuery *q,
+                                                   const float pick_sum,
+                                                   const uint pick_index,
+                                                   const Spectrum weight,
+                                                   const Spectrum throughput,
+                                                   const float scale,
+                                                   const int state)
+{
+  if (!(pick_sum > 0.0f)) {
+    return;
+  }
+  const KernelPhotonGPU photon = q->map->gpu_photons[pick_index];
+  const float3 term = photon_fast_term(q, photon);
+  const float x_pick = average(fabs(term));
+  if (!(x_pick > 0.0f)) {
+    return;
+  }
+  const float k = scale * average(fabs(throughput));
+  const float x = average(fabs(term * weight)) * k;
+  INTEGRATOR_STATE_WRITE(state, path, photon_guide_index) = pick_index;
+  INTEGRATOR_STATE_WRITE(state, path, photon_guide_value) = x * x * (pick_sum / x_pick);
+}
+#  else
+struct PhotonFastPick;
+#  endif
+
+template<bool guide>
 ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonFastQuery *q,
-                                                       const uint j)
+                                                       const uint j,
+                                                       ccl_private PhotonFastPick *pick = nullptr)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
@@ -393,6 +466,14 @@ ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonF
                                           photon_gather_subset_first(base, first, step, len);
     for (uint k = q->begin[s] + skip; k < end; k += step) {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
+#  ifdef __PHOTON_GUIDE__
+      if (guide) {
+        const float3 term = photon_fast_term(q, photon);
+        photon_gather_sum_add(&sum, term);
+        photon_fast_pick_add(pick, average(fabs(term)), k);
+        continue;
+      }
+#  endif
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
     }
     base += len;
@@ -469,6 +550,68 @@ ccl_device_forceinline float3 photon_warp_pairwise_sum(float3 v)
   return v;
 }
 
+#  ifdef __PHOTON_GUIDE__
+/* The query's sum formed by its own thread, with the pick: *r_pick_sum is S (zero: no pick) and
+ * *r_pick_index the picked record. The partials and their merge are the warp's
+ * (photon_gather_deferred_finish()), value for value. */
+ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonFastQuery *q,
+                                                       const uint num_records,
+                                                       const uint seed,
+                                                       ccl_private float *r_pick_sum,
+                                                       ccl_private uint *r_pick_index)
+{
+  PhotonPairwiseSum tree;
+  PhotonFastPick merged;
+  photon_fast_pick_init(&merged, seed, 32u);
+  uint index = 0u;
+  if (num_records <= 32u && q->stride == 1u) {
+    /* One record per partial (photon_fast_sum_thread()): partial p's pick is its record, and
+     * the partials past the records are empty; the merge still takes its 32 steps. */
+    uint p = 0;
+#  pragma unroll
+    for (int s = 0; s < 8; s++) {
+      for (uint k = q->begin[s]; k < q->end[s]; k++, p++) {
+        const KernelPhotonGPU photon = q->map->gpu_photons[k];
+        const float3 term = photon_fast_term(q, photon);
+        photon_pairwise_push(&tree, p, zero_float3() + term);
+        const uint before = merged.index;
+        merged.index = 0xffffffffu;
+        photon_fast_pick_add(&merged, average(fabs(term)), p);
+        if (merged.index == p) {
+          index = k;
+        }
+        else {
+          merged.index = before;
+        }
+      }
+    }
+    for (; p < 32u; p++) {
+      photon_fast_pick_add(&merged, 0.0f, p);
+    }
+    *r_pick_sum = merged.sum;
+    *r_pick_index = index;
+    return photon_pairwise_finish(&tree, num_records);
+  }
+  for (uint j = 0; j < 32u; j++) {
+    PhotonFastPick pick;
+    photon_fast_pick_init(&pick, seed, j);
+    photon_pairwise_push(&tree, j, photon_fast_lane_partial<true>(q, j, &pick));
+    const uint before = merged.index;
+    merged.index = 0xffffffffu;
+    photon_fast_pick_add(&merged, pick.sum, j);
+    if (merged.index == j) {
+      index = pick.index;
+    }
+    else {
+      merged.index = before;
+    }
+  }
+  *r_pick_sum = merged.sum;
+  *r_pick_index = index;
+  return tree.root;
+}
+#  endif
+
 /* The query's sum formed by its own thread. */
 ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFastQuery *q,
                                                      const uint num_records)
@@ -487,7 +630,7 @@ ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFas
     return photon_pairwise_finish(&tree, num_records);
   }
   for (uint j = 0; j < 32u; j++) {
-    photon_pairwise_push(&tree, j, photon_fast_lane_partial(q, j));
+    photon_pairwise_push(&tree, j, photon_fast_lane_partial<false>(q, j));
   }
   return tree.root;
 }
@@ -1309,6 +1452,34 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return true;
   }
   /* Few records: here, by this thread. */
+#  ifdef __PHOTON_GUIDE__
+  if (map->guide_share != nullptr && mode != PHOTON_GATHER_MODE_FAST) {
+    /* Guiding: the sum with its pick, and the credit into the path state. */
+    float pick_sum = 0.0f;
+    uint pick_index = 0u;
+    const float3 S_pick = photon_fast_sum_thread_pick(
+        &q, num_records, photon_fast_pick_seed(state), &pick_sum, &pick_index);
+    photon_fast_pick_write(&q,
+                           pick_sum,
+                           pick_index,
+                           weight,
+                           throughput,
+                           kern.inv_kernel_area * float(q.stride),
+                           state);
+    photon_fast_write(map,
+                      kern.inv_kernel_area,
+                      S_pick * float(q.stride),
+                      weight,
+                      throughput,
+                      uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                      path_flag,
+                      INTEGRATOR_STATE(state, path, sample),
+                      INTEGRATOR_STATE(state, path, render_pixel_index),
+                      state,
+                      buffer);
+    return true;
+  }
+#  endif
   const float3 S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
                                                        photon_fast_sum_thread(&q, num_records);
   /* The subset's weight (exactly the sum without a subset). */
@@ -1351,6 +1522,14 @@ ccl_device_forceinline void photon_gather_deferred_finish(
   PhotonFastQuery q;
   uint num_records = 0;
   int mode = PHOTON_GATHER_MODE_AUTO;
+#  ifdef __PHOTON_GUIDE__
+  /* Guiding: the gather's seed (read only where the map is counted), and its pick. */
+  const uint pick_seed = (pending && d->map->guide_share != nullptr) ?
+                             photon_fast_pick_seed(d->state) :
+                             0u;
+  float pick_sum = 0.0f;
+  uint pick_index = 0u;
+#  endif
   if (pending) {
     q.P = d->P;
     q.Ng = d->Ng;
@@ -1395,7 +1574,40 @@ ccl_device_forceinline void photon_gather_deferred_finish(
     const int src = __ffs(m) - 1;
     PhotonFastQuery b;
     photon_fast_query_broadcast(&q, src, &b);
-    const float3 total = photon_warp_pairwise_sum(photon_fast_lane_partial(&b, lane));
+#  ifdef __PHOTON_GUIDE__
+    if (b.map->guide_share != nullptr) {
+      /* Guiding: lane j's partial with its pick, then the merge of the 32 picks in the order of
+       * j, in every lane alike (photon_fast_sum_thread_pick()). */
+      const uint seed = __shfl_sync(0xffffffffu, pick_seed, src);
+      PhotonFastPick pick;
+      photon_fast_pick_init(&pick, seed, lane);
+      const float3 total = photon_warp_pairwise_sum(
+          photon_fast_lane_partial<true>(&b, lane, &pick));
+      PhotonFastPick merged;
+      photon_fast_pick_init(&merged, seed, 32u);
+      uint winner = 0u;
+#    pragma unroll
+      for (int j = 0; j < 32; j++) {
+        const uint before = merged.index;
+        merged.index = 0xffffffffu;
+        photon_fast_pick_add(&merged, __shfl_sync(0xffffffffu, pick.sum, j), uint(j));
+        if (merged.index == uint(j)) {
+          winner = uint(j);
+        }
+        else {
+          merged.index = before;
+        }
+      }
+      const uint index = __shfl_sync(0xffffffffu, pick.index, int(winner));
+      if (int(lane) == src) {
+        S = total;
+        pick_sum = merged.sum;
+        pick_index = index;
+      }
+      continue;
+    }
+#  endif
+    const float3 total = photon_warp_pairwise_sum(photon_fast_lane_partial<false>(&b, lane));
     if (int(lane) == src) {
       S = total;
     }
@@ -1404,9 +1616,26 @@ ccl_device_forceinline void photon_gather_deferred_finish(
     return;
   }
   if (!coop && num_records > 0u) {
-    S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
-                                            photon_fast_sum_thread(&q, num_records);
+#  ifdef __PHOTON_GUIDE__
+    if (q.map->guide_share != nullptr && mode != PHOTON_GATHER_MODE_FAST) {
+      S = photon_fast_sum_thread_pick(&q, num_records, pick_seed, &pick_sum, &pick_index);
+    }
+    else
+#  endif
+    {
+      S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential(&q) :
+                                              photon_fast_sum_thread(&q, num_records);
+    }
   }
+#  ifdef __PHOTON_GUIDE__
+  photon_fast_pick_write(&q,
+                         pick_sum,
+                         pick_index,
+                         d->weight,
+                         d->throughput,
+                         d->inv_kernel_area * float(q.stride),
+                         d->state);
+#  endif
   /* The subset's weight (exactly the sum without a subset). */
   photon_gather_deferred_write(d, S * float(q.stride));
 }
@@ -1947,6 +2176,120 @@ PHOTON_GPU_KERNEL(photon_grid_gather)(const KernelPhotonGPU *in,
     out[index] = in[order[index]];
   }
 }
+
+#    ifdef __PHOTON_GUIDE__
+/* --------------------------------------------------------------------------------------------
+ * Guiding (M3.7.T3; photon_caustics_types.h, "Guiding"). The trace leaves one word a batch path
+ * (KernelPhotonBatch::guide_words); these kernels count the emitted paths from them, give every
+ * stored photon its path's word in the order of its map's records, and add the gathers' credits
+ * that the shade kernels left in the path states. All counters are integer atomics: exact,
+ * whatever the threads' order. */
+
+/* The paths emitted per table cell: one count for each of the n batch paths whose word lies
+ * inside an aim domain, into the block of the path's pass (block_stride uints a block, pass
+ * i / paths_per_pass; paths_per_pass 0: one block). */
+PHOTON_GPU_KERNEL(photon_guide_emitted)(const uint *path_words,
+                                        const uint n,
+                                        const uint paths_per_pass,
+                                        uint *emitted,
+                                        const uint block_stride,
+                                        const uint num_emitters,
+                                        const uint num_casters)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= n) {
+    return;
+  }
+  const uint word = path_words[index];
+  if (word == PHOTON_GUIDE_NONE || !(word & PHOTON_GUIDE_INSIDE)) {
+    return;
+  }
+  const uint emitter = photon_guide_word_emitter(word);
+  const uint caster = photon_guide_word_caster(word);
+  if (emitter >= num_emitters || caster >= num_casters) {
+    return;
+  }
+  const uint block = (paths_per_pass != 0u) ? uint(index) / paths_per_pass : 0u;
+  atomic_fetch_and_add_uint32(&emitted[size_t(block) * block_stride +
+                                       (size_t(emitter) * num_casters + caster) *
+                                           PHOTON_GUIDE_CELLS +
+                                       photon_guide_word_cell(word)],
+                              1);
+}
+
+/* Each batch photon's word, to the photon's place in path order. Without offsets (a batch sorted
+ * by its keys, PhotonCausticsGPU::trace_batch()): out[i] is the word of sorted key i's path, for
+ * i < capacity. With offsets: the place photon_path_scatter gives the photon in its pass's room. */
+PHOTON_GPU_KERNEL(photon_guide_words)(const uint *keys,
+                                      const uint *counters,
+                                      const uint capacity,
+                                      const uint *path_words,
+                                      const uint *offsets,
+                                      uint *out,
+                                      const uint room,
+                                      const uint paths_per_pass)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (offsets == nullptr) {
+    if (index < capacity) {
+      out[index] = path_words[keys[index] / PHOTON_GPU_KEY_STRIDE];
+    }
+    return;
+  }
+  if (index >= min(counters[PHOTON_GPU_COUNTER_STORED], capacity)) {
+    return;
+  }
+  const uint key = keys[index];
+  const uint path = key / PHOTON_GPU_KEY_STRIDE;
+  const uint pass = path / paths_per_pass;
+  const uint place = offsets[path] - offsets[pass * paths_per_pass] + key % PHOTON_GPU_KEY_STRIDE;
+  if (place < room) {
+    out[int64_t(pass) * room + place] = path_words[path];
+  }
+}
+
+/* photon_grid_gather for the words: the map's words in the order of its records. */
+PHOTON_GPU_KERNEL(photon_guide_gather_words)(const uint *in,
+                                             const uint *order,
+                                             uint *out,
+                                             const uint n)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index < n) {
+    out[index] = in[order[index]];
+  }
+}
+
+/* The credits of the camera paths a shade kernel just ran (OptiXDeviceQueue::enqueue() launches
+ * this after it, with the same paths): a state with a value adds it to the counters of its
+ * sample's map (photon_guide_credit_add()) and is cleared. With `reset` every state is cleared:
+ * state memory isn't zeroed when it is allocated. */
+PHOTON_GPU_KERNEL(photon_guide_credit)(const int *path_index_array,
+                                       const int work_size,
+                                       const int reset)
+{
+  const int64_t index = int64_t(blockIdx.x) * PHOTON_GPU_BLOCK_SIZE + threadIdx.x;
+  if (index >= work_size) {
+    return;
+  }
+  const int state = (path_index_array) ? path_index_array[index] : int(index);
+  if (reset) {
+    INTEGRATOR_STATE_WRITE(state, path, photon_guide_value) = 0.0f;
+    return;
+  }
+  const float value = INTEGRATOR_STATE(state, path, photon_guide_value);
+  if (!(value > 0.0f)) {
+    return;
+  }
+  INTEGRATOR_STATE_WRITE(state, path, photon_guide_value) = 0.0f;
+  const ccl_global KernelPhotonMap *map = photon_gpu_map(
+      kernel_photon_maps, uint(INTEGRATOR_STATE(state, path, sample)));
+  if (map == nullptr || map->guide_share == nullptr) {
+    return;
+  }
+  photon_guide_credit_add(map, INTEGRATOR_STATE(state, path, photon_guide_index), value);
+}
+#    endif /* __PHOTON_GUIDE__ */
 
 /* --------------------------------------------------------------------------------------------
  * Volume photons (Volume Caustics): counted, then, after the surface grid's sort has put them

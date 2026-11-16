@@ -1462,6 +1462,7 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
       device_, queue_.get(), photon_launch_room_needed_);
   photon_caustics_->set_denoiser_room(photon_denoiser_room_);
   photon_caustics_->set_volume_slots(photon_volume_slots_);
+  photon_caustics_->set_use_guiding((features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE) != 0);
   photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
 }
 
@@ -1533,6 +1534,9 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
   alloc_work_memory();
   photon_caustics_->set_use_volume(
       (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0);
+  /* Guiding: only with the path states' credit members is a pass counted. */
+  photon_caustics_->set_use_guiding(
+      (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE) != 0);
   photon_caustics_->set_cancel_check(photon_cancel_check_);
   return photon_caustics_->trace_pass(
       emit, emitters_changed, num_paths, max_num_paths_, map, stats, cache);
@@ -1590,6 +1594,19 @@ void PathTraceWorkGPU::photon_use_device_maps(const int first_sample,
 {
   if (photon_caustics_) {
     photon_caustics_->use_maps(first_sample, footprint_per_radius, interactive);
+    /* Guiding (M3.7.T3): the call's gathers leave their credits in the path states
+     * (photon_guide_value), which the credit kernel reads after each surface shading kernel: every
+     * state starts cleared, since state memory isn't zeroed when it is allocated. The states exist:
+     * a counted pass was traced with them as its scratch (photon_pass_device()). */
+    if (photon_caustics_->guide_counted_maps() > 0 && max_num_paths_ > 0 &&
+        (device_scene_->data.kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE) != 0)
+    {
+      device_ptr d_null = 0;
+      int work_size = max_num_paths_;
+      int reset = 1;
+      const DeviceKernelArguments args(&d_null, &work_size, &reset);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_CREDIT, work_size, args);
+    }
   }
 }
 
@@ -1603,6 +1620,18 @@ void PathTraceWorkGPU::photon_clear_device_map()
 int PathTraceWorkGPU::photon_finish_device_maps(PhotonPassGPUStats &stats)
 {
   return photon_caustics_ ? photon_caustics_->finish_maps(stats) : 0;
+}
+
+int PathTraceWorkGPU::photon_guide_counted_device_maps() const
+{
+  return photon_caustics_ ? photon_caustics_->guide_counted_maps() : 0;
+}
+
+void PathTraceWorkGPU::photon_guide_pull_device_maps(PhotonCausticsPass &pass)
+{
+  if (photon_caustics_) {
+    photon_caustics_->guide_pull(pass);
+  }
 }
 
 bool PathTraceWorkGPU::photon_begin_caustic_pixels(const bool clear, const int mark_last_pass)

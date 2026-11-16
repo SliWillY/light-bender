@@ -91,6 +91,8 @@ class PathTraceWorkGPU : public PathTraceWork {
                               bool interactive) override;
   void photon_clear_device_map() override;
   int photon_finish_device_maps(PhotonPassGPUStats &stats) override;
+  int photon_guide_counted_device_maps() const override;
+  void photon_guide_pull_device_maps(PhotonCausticsPass &pass) override;
   bool photon_begin_caustic_pixels(bool clear, int mark_last_pass) override;
   bool photon_count_caustic_pixels(uint64_t &r_marked) override;
   void photon_device_surface_positions(vector<float3> &r_positions) override;

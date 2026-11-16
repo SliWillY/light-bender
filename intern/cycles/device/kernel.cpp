@@ -244,6 +244,15 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "photon_grid_occupancy_group";
     case DEVICE_KERNEL_PHOTON_VOLUME_COEFFS:
       return "photon_volume_coeffs";
+    /* Light Bender (D63), M3.7.T3: Guiding on the GPU. */
+    case DEVICE_KERNEL_PHOTON_GUIDE_EMITTED:
+      return "photon_guide_emitted";
+    case DEVICE_KERNEL_PHOTON_GUIDE_WORDS:
+      return "photon_guide_words";
+    case DEVICE_KERNEL_PHOTON_GUIDE_GATHER_WORDS:
+      return "photon_guide_gather_words";
+    case DEVICE_KERNEL_PHOTON_GUIDE_CREDIT:
+      return "photon_guide_credit";
     case DEVICE_KERNEL_PHOTON_BEAM_CHECK:
       return "photon_beam_check";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON:

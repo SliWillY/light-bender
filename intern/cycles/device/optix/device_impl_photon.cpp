@@ -65,6 +65,7 @@ void OptiXDevice::photon_modules_destroy()
   }
   use_photon_shading = false;
   use_photon_camera = false;
+  use_photon_guide = false;
   use_photon_volume_shading = false;
 }
 
@@ -290,6 +291,14 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
     use_photon_camera = use_photon_shading && size == sizeof(int) &&
                         *static_cast<const int *>(host) != 0 &&
                         kernels.available(DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON);
+    return true;
+  }
+  /* Caustic photon pass, Guiding (M3.7.T3): whether the render call's maps take their gathers'
+   * credits, an int (PhotonCausticsGPU::use_maps(); 0 again from clear_map()). */
+  if (strcmp(name, "photon_guide") == 0) {
+    use_photon_guide = use_photon_shading && size == sizeof(int) &&
+                       *static_cast<const int *>(host) != 0 &&
+                       kernels.available(DEVICE_KERNEL_PHOTON_GUIDE_CREDIT);
     return true;
   }
   /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA
