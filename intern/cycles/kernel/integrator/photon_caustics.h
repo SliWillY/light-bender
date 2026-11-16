@@ -536,17 +536,31 @@ ccl_device_inline void photon_guide_reservoir_add(ccl_private PhotonGuideReservo
   }
 }
 
-/* The gather's one credit, to the counters of the map's pass (integer adds: the order of the
- * threads doesn't show). */
-ccl_photon_outline void photon_guide_credit(const ccl_global KernelPhotonMap *map,
-                                            const ccl_private PhotonGuideReservoir *r,
-                                            const Spectrum throughput)
+/* The value of a gather's one credit, S x_j in the camera sample's units. */
+ccl_device_inline float photon_guide_credit_value(const ccl_private PhotonGuideReservoir *r,
+                                                  const Spectrum throughput)
 {
-  if (!(r->x > 0.0f)) {
-    /* No photon was picked. */
-    return;
-  }
-  const uint word = map->guide_words[r->index];
+  const float k = r->scale * average(fabs(throughput));
+  return (r->sum * k) * (r->x * k);
+}
+
+/* 64-bit counters: the CPU's atomics, the GPU's own (util/atomic.h has none there). */
+#  ifdef __KERNEL_GPU__
+#    define photon_guide_atomic_add64(p, v) \
+      atomicAdd((unsigned long long *)(p), (unsigned long long)(v))
+#  else
+#    define photon_guide_atomic_add64(p, v) atomic_add_and_fetch_uint64((p), uint64_t(v))
+#  endif
+
+/* A gather's one credit, to the counters of the map's pass (integer adds: the order of the
+ * threads doesn't show). `index` is the picked photon's in the map, `value` its credit. On the CPU
+ * the gather calls this; on the GPU the gather writes both to its path state and the credit
+ * kernel calls it, so that the shade kernels' code holds no counter. */
+ccl_photon_outline void photon_guide_credit_add(const ccl_global KernelPhotonMap *map,
+                                                const uint index,
+                                                const float value)
+{
+  const uint word = map->guide_words[index];
   if (word == PHOTON_GUIDE_NONE) {
     return;
   }
@@ -554,26 +568,44 @@ ccl_photon_outline void photon_guide_credit(const ccl_global KernelPhotonMap *ma
   if (emitter >= uint(map->guide_num_emitters)) {
     return;
   }
-  const float k = r->scale * average(fabs(throughput));
   int sum;
   uint add;
-  if (!photon_guide_sum_quantize((r->sum * k) * (r->x * k), &sum, &add)) {
+  if (!photon_guide_sum_quantize(value, &sum, &add)) {
     return;
   }
   uint64_t *share = map->guide_share +
                     (size_t(emitter) * PHOTON_GUIDE_RHO_BINS + photon_guide_word_rho(word)) *
                         PHOTON_GUIDE_SHARE_STRIDE;
-  atomic_add_and_fetch_uint64(&share[sum], uint64_t(add));
-  atomic_add_and_fetch_uint64(&share[PHOTON_GUIDE_SUMS], 1);
+  photon_guide_atomic_add64(&share[sum], add);
+  photon_guide_atomic_add64(&share[PHOTON_GUIDE_SUMS], 1);
   const uint caster = photon_guide_word_caster(word);
   if ((word & PHOTON_GUIDE_INSIDE) && caster < uint(map->guide_num_casters)) {
     const size_t table = size_t(emitter) * size_t(map->guide_num_casters) + caster;
-    atomic_add_and_fetch_uint64(
+    photon_guide_atomic_add64(
         &map->guide_credit[(table * PHOTON_GUIDE_CELLS + photon_guide_word_cell(word)) *
                                PHOTON_GUIDE_SUMS +
                            sum],
-        uint64_t(add));
+        add);
   }
+}
+
+/* After a gather's loop: its credit, where a photon was picked. */
+ccl_device_inline void photon_guide_credit(IntegratorState state,
+                                           const ccl_global KernelPhotonMap *map,
+                                           const ccl_private PhotonGuideReservoir *r,
+                                           const Spectrum throughput)
+{
+  if (!(r->x > 0.0f)) {
+    /* No photon was picked. */
+    return;
+  }
+#  ifdef __KERNEL_GPU__
+  INTEGRATOR_STATE_WRITE(state, path, photon_guide_index) = r->index;
+  INTEGRATOR_STATE_WRITE(state, path, photon_guide_value) = photon_guide_credit_value(
+      r, throughput);
+#  else
+  photon_guide_credit_add(map, r->index, photon_guide_credit_value(r, throughput));
+#  endif
 }
 #else
 struct PhotonGuideReservoir;
@@ -1213,7 +1245,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
                          photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes, guide) :
                          photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr, guide);
   if (guide) {
-    photon_guide_credit(map, guide, throughput);
+    photon_guide_credit(state, map, guide, throughput);
   }
 #else
   const Spectrum L = use_passes ?

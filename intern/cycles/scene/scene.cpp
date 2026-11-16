@@ -622,6 +622,11 @@ void Scene::update_kernel_features()
     if (photon_params.use_volume) {
       kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME;
     }
+    /* Light Bender (D63), M3.7.T3: Guiding: the path states carry a gather's credit to the
+     * credit kernel. */
+    if (photon_params.use_guiding) {
+      kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE;
+    }
     /* The lean photon trace only if it holds every closure a shader evaluation of the trace can
      * make, so that photons never lose closures that camera paths keep (kernel_photon_lean.cu).
      * CYCLES_PHOTON_GPU_FULL_TRACE=1 takes the full one anyway (a debug setting, for

@@ -89,6 +89,12 @@ KERNEL_STRUCT_MEMBER(path, uint32_t, shader_sort_key, KERNEL_FEATURE_PATH_TRACIN
  * any sign) its gathers have found so far, so that the stop test's sums square the sample's total
  * (photon_nt_write()). Set at the sample's start (photon_nt_init_sample()); unused otherwise. */
 KERNEL_STRUCT_MEMBER(path, float, photon_probe, KERNEL_FEATURE_PHOTON_CAUSTICS)
+/* Light Bender (D63), M3.7.T3: Guiding on the GPU. A photon gather's credit, the picked photon's
+ * index in its map and the credited value, from the shade kernel to the credit kernel that runs
+ * after it (integrator_photon_guide_credit); the value is zero when there is none. Allocated only
+ * with Guiding on; the CPU adds its credits in the gather and leaves these alone. */
+KERNEL_STRUCT_MEMBER(path, uint32_t, photon_guide_index, KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE)
+KERNEL_STRUCT_MEMBER(path, float, photon_guide_value, KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE)
 #endif
 KERNEL_STRUCT_END(path)
 

@@ -775,6 +775,11 @@ struct KernelPhotonBatch {
    * and end together. The photons are keyed by their batch path (photon_gpu_store_record()): the
    * batch's output in path order, and so the map, is the same with any order. */
   const uint *perm = nullptr;
+  /* Guiding (M3.7.T3): if set, batch path i writes its word to guide_words[i]
+   * (photon_guide_gpu_word_store(); PHOTON_GUIDE_NONE where it has none), from which the host's
+   * kernels count the emitted paths and give each stored photon its word. Null: the pass isn't
+   * counted. */
+  uint *guide_words = nullptr;
 };
 
 /* The paths of a batch are ordered in chunks of this many (KernelPhotonBatch::perm): the sort's

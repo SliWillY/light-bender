@@ -1148,6 +1148,7 @@ device_ptr PhotonCausticsGPU::sort_batch_paths(const uint path_offset,
     batch.sort_narrow_tan = photon_gpu_sort_narrow_tan();
     batch.sort_keys = (uint *)path_sort_keys_.device_pointer;
     batch.perm = nullptr;
+    batch.guide_words = nullptr;
     queue_->copy_to_device(batch_);
     {
       device_ptr d_null = 0;
@@ -1259,6 +1260,7 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.sort_layout = 0;
     batch.sort_keys = nullptr;
     batch.perm = (const uint *)d_perm;
+    batch.guide_words = nullptr;
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
 
@@ -1909,6 +1911,7 @@ void PhotonCausticsGPU::flush_group()
   batch.sort_layout = 0;
   batch.sort_keys = nullptr;
   batch.perm = (const uint *)d_perm;
+  batch.guide_words = nullptr;
   queue_->copy_to_device(batch_);
   {
     /* The launch's memory, as in trace_batch(): the driver commits a kernel's local memory when

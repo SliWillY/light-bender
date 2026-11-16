@@ -1435,6 +1435,23 @@ ccl_device_inline float2 photon_guide_cone_uv(const ccl_private PhotonAimCone *c
   return photon_guide_square_of_disk(x, y, sqrtf(r2));
 }
 
+#  ifdef __KERNEL_GPU__
+/* The word of the path this thread traces, to the batch's array of them (one word a batch path;
+ * null: the pass isn't counted). A key launch stores none. */
+ccl_device_inline void photon_guide_gpu_word_store(const uint word)
+{
+  ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
+  if (batch->guide_words == nullptr || batch->sort_keys != nullptr) {
+    return;
+  }
+  const uint thread = optixGetLaunchIndex().x;
+  const uint batch_path = (batch->perm != nullptr) ?
+                              (thread & ~uint(PHOTON_GPU_SORT_CHUNK - 1)) + batch->perm[thread] :
+                              thread;
+  batch->guide_words[batch_path] = word;
+}
+#  endif
+
 /* The path left through cell `cell` of caster `caster`'s aim domain: count it, and set the word
  * its photons carry; rho is the aimed part's share of the path's density. */
 ccl_device_inline void photon_guide_path_inside(const ccl_private KernelPhotonEmit *emit,
@@ -1443,11 +1460,19 @@ ccl_device_inline void photon_guide_path_inside(const ccl_private KernelPhotonEm
                                                 const int cell,
                                                 const float rho)
 {
+  light->guide_word = photon_guide_word(light->guide_emitter, caster, cell, rho);
+#  ifdef __KERNEL_GPU__
+  /* On the GPU a path's emission is sampled more than once (the key launch of the sorted trace,
+   * a batch traced again), so nothing is counted here: the path's word goes to the batch
+   * (KernelPhotonBatch::guide_words) and a kernel counts the words of the passes that are kept
+   * (photon_guide_emitted). */
+  photon_guide_gpu_word_store(light->guide_word);
+#  else
   atomic_fetch_and_inc_uint32(
       &emit->guide_emitted[(light->guide_emitter * emit->num_casters + caster) *
                                PHOTON_GUIDE_CELLS +
                            cell]);
-  light->guide_word = photon_guide_word(light->guide_emitter, caster, cell, rho);
+#  endif
 }
 
 /* Whether a cone has a table: spheres around P stay untabled. */
@@ -5353,6 +5378,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.guide_emitter = (emit->guide_num_emitters > 0) ? emit->guide_slot[light_index] : -1;
   light.guide_word = (light.guide_emitter >= 0) ? photon_guide_word_outside(light.guide_emitter) :
                                                   PHOTON_GUIDE_NONE;
+#  ifdef __KERNEL_GPU__
+  /* The raygen program set PHOTON_GUIDE_NONE for a path that ends before this. */
+  if (light.guide_emitter >= 0) {
+    photon_guide_gpu_word_store(light.guide_word);
+  }
+#  endif
 #endif
   /* The kinds of camera ray that can carry the light of the first segment (PhotonRayKind). */
   const uint kind_volume = photon_kind_volume(kg);
@@ -5664,7 +5695,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.volume_bounce = photon_count_saturate(record_volume);
           photon.no_glossy_receiver = 0;
           photon.direct = 0;
-#  ifdef __PHOTON_GUIDE__
+#  if defined(__PHOTON_GUIDE__) && !defined(__KERNEL_GPU__)
           *r_guide_word = light.guide_word;
 #  endif
           photon.light_flags = (uint(light.is_mesh ? light.object : light.id) &
@@ -5934,7 +5965,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * light (M3.5.GF), read with the direct bit. */
         photon.no_glossy_receiver = uint8_t(!(kinds & PHOTON_KIND_GLOSSY));
         photon.direct = part_direct[p];
-#ifdef __PHOTON_GUIDE__
+#if defined(__PHOTON_GUIDE__) && !defined(__KERNEL_GPU__)
         *r_guide_word = light.guide_word;
 #endif
         const uint receiver_flags =

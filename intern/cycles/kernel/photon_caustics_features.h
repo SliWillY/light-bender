@@ -40,6 +40,10 @@
  * (kernel/device/optix/kernel_photon_volume.cu) with the beam estimate's programs and routes volume
  * shading to it. */
 #define KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME (1ULL << 35ULL)
+/* With the photon pass on the GPU: Guiding. A path state then holds its gather's credit
+ * (photon_guide_index, photon_guide_value in kernel/integrator/state_template.h) until the
+ * credit kernel adds it to the counters (integrator_photon_guide_credit). */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE (1ULL << 36ULL)
 /* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
  */
 #define PHOTON_GPU_LEAN_MAX_CLOSURE 16
@@ -60,10 +64,11 @@
 #  endif
 
 /* Guiding (M3.7.T3): emission by learned tables, the word a photon carries and the gather's
- * credit (kernel/integrator/photon_caustics_types.h, "Guiding"). On the CPU for now; the GPU's
- * photon binaries get it with their credit kernel. The struct members it reads are
+ * credit (kernel/integrator/photon_caustics_types.h, "Guiding"), wherever the photon pass is
+ * compiled. On the GPU a gather leaves its credit in the path state and a kernel of its own adds
+ * it to the counters, outside the shade kernels' call graph. The struct members it reads are
  * __PHOTON_LAYOUT__'s: always there. */
-#  if defined(__PHOTON_CAUSTICS__) && !defined(__KERNEL_GPU__)
+#  if defined(__PHOTON_CAUSTICS__)
 #    define __PHOTON_GUIDE__
 #  endif
 

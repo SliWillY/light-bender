@@ -73,6 +73,12 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_photon_trace()
     /* A key launch: a path that ends before its emission sample sorts last. */
     batch->sort_keys[batch_path] = 0xffffffffu;
   }
+#ifdef __PHOTON_GUIDE__
+  else if (batch->guide_words != nullptr) {
+    /* Guiding: a path that ends before its emission has no word. */
+    batch->guide_words[batch_path] = PHOTON_GUIDE_NONE;
+  }
+#endif
   bool capped = false;
   /* At most as many photons per path as the CPU's per-path buffer holds
    * (PathTraceWorkCPU::trace_photons()). */
