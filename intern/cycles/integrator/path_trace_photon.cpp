@@ -676,6 +676,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * final divider a pass that isn't kept traces Photons / divider^2 paths, the same per divided
    * pixel, and isn't kept. */
   photon_cache_begin(photon_caustics_params_.cache_generation);
+  /* Guiding (M3.7.T3): the passes that may be kept are emitted without it
+   * (PhotonCausticsPass::guide_begin_pass()). */
+  const int guide_kept_passes = photon_caustics_params_.use_cache ?
+                                    photon_caustics_cache_max_passes() :
+                                    0;
   const float divider = max(render_work.resolution_divider, 1.0f);
   const float navigation = max(render_work.denoised_resolution_divider /
                                    float(max(render_scheduler_.get_pixel_size(), 1)),
@@ -783,7 +788,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
            * pass's emission is set (the call's first pass, see above). What it changes is
            * uploaded again. */
           const int guide_version = photon_caustics_pass_.guide_version();
-          photon_caustics_pass_.guide_begin_pass(pass);
+          photon_caustics_pass_.guide_begin_pass(pass, guide_kept_passes);
           if (photon_caustics_pass_.guide_version() != guide_version) {
             emitters_uploaded = false;
           }
@@ -999,7 +1004,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         pass, pass_paths, max_volume_bounces, photon_last_volume_);
     /* Guiding (M3.7.T3): a new render starts untrained; an update that is due runs here, before
      * the pass's emission is set. */
-    photon_caustics_pass_.guide_begin_pass(pass);
+    photon_caustics_pass_.guide_begin_pass(pass, guide_kept_passes);
     KernelPhotonEmit emit = photon_caustics_pass_.emit_params(
         pass, sample, scene_seed, pass_paths);
     /* Its grids may be built again and kept below. */
@@ -1141,9 +1146,11 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     num_stored += photon_caustics_buffer_.size();
     num_capped += num_capped_pass;
-    /* Guiding: the pass's emission was counted. */
-    photon_caustics_pass_.guide_end_pass((emit.num_lights > 0) ? paths_kept : 0,
-                                         photon_caustics_buffer_.size());
+    /* Guiding: the pass's emission was counted (not that of a pass that may be kept). */
+    if (guide_words != nullptr) {
+      photon_caustics_pass_.guide_end_pass((emit.num_lights > 0) ? paths_kept : 0,
+                                           photon_caustics_buffer_.size());
+    }
     LOG_TRACE << "Caustic photon pass " << pass << ": "
               << ((emit.num_lights > 0) ? trace_paths : 0) << " photon paths traced, "
               << photon_caustics_buffer_.size() << " photons stored, " << num_capped_pass

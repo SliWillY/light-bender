@@ -400,8 +400,15 @@ class PhotonCausticsPass {
    * guide_begin_pass(): before emit_params() of every pass that may be traced; pass 1 starts
    * untrained. guide_end_pass(): after a pass was traced, with its paths and stored photons (a
    * kept map's pass isn't counted). guide_set_map(): the credit counters for a map's gathers, or
-   * none for a map whose emission wasn't counted. */
-  void guide_begin_pass(int pass);
+   * none for a map whose emission wasn't counted.
+   *
+   * kept_passes: the passes of the session's map cache (photon_caustics_cache_max_passes(); 0
+   * without one). A kept map is gathered by every later view of an interactive session and by
+   * every tile, so it may not carry what one of them learned: tables trained by a render's first
+   * tile left the other tiles' caustics with fewer photons than no Guiding does (M3.7.T3 run 17).
+   * So the passes that may be kept are emitted without Guiding and not counted, whether a pass
+   * is then kept or not: the same passes on every device, whatever its memory holds. */
+  void guide_begin_pass(int pass, int kept_passes);
   void guide_end_pass(int traced_paths, size_t num_stored);
   /* For a device that counts by itself and sets up several passes before their samples render
    * (the GPU, PathTrace::render_samples_photon_caustics()): guide_version() changes whenever the
@@ -605,6 +612,8 @@ class PhotonCausticsPass {
   bool guiding_ = false;
   int guide_version_ = 0;
   bool guide_limit_logged_ = false;
+  /* The passes that may be kept, emitted without Guiding (guide_begin_pass()). */
+  int guide_kept_passes_ = 0;
   vector<float> guide_base_cdf_;
   vector<float> guide_base_aim_;
   /* Whether each emitter may lie inside a volume object (KernelPhotonEmit). */

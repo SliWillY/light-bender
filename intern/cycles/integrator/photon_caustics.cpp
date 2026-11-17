@@ -1498,9 +1498,10 @@ void PhotonCausticsPass::guide_add_emitted(const uint *emitted, const size_t num
   }
 }
 
-void PhotonCausticsPass::guide_begin_pass(const int pass)
+void PhotonCausticsPass::guide_begin_pass(const int pass, const int kept_passes)
 {
   PhotonGuideHost &g = guide_;
+  guide_kept_passes_ = kept_passes;
   const int num_lights = int(light_ids_.size());
   const int num_casters = scene_.num_casters;
   /* A table per guided emitter and caster, at most PHOTON_GUIDE_MAX_TABLES: with more emitters
@@ -1867,7 +1868,9 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
   emit.roulette_ref = roulette.ref;
   emit.roulette_ref_volume = roulette.volume;
-  if (guide_.active) {
+  /* Guiding: not for a pass that may be kept (guide_begin_pass()): no words, nothing counted, and
+   * no table trained before it, since a render's earlier passes are of the same kind. */
+  if (guide_.active && pass > guide_kept_passes_) {
     emit.guide_num_emitters = guide_.num_emitters;
     emit.guide_slot = guide_.slot.data();
     emit.guide_beta = photon_guide_settings().beta;
