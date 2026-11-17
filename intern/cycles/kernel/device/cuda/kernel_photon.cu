@@ -141,6 +141,12 @@ struct PhotonGatherDeferred {
   /* The random number of the query's subset (photon_gather_subset()), if its cells hold more than
    * the map's gather_cap records. */
   float subset_rand;
+#  ifdef __PHOTON_GUIDE__
+  /* Guiding: the seed of the query's pick (photon_fast_pick_seed()) where its map is counted,
+   * taken where the query is formed, as its own thread would take it: at the end of the kernel
+   * the path's bounce is already the next vertex's. */
+  uint pick_seed;
+#  endif
 #  ifdef __KERNEL_CUDA_PHOTON_COOP__
   /* A general query (pending 2): what photon_general_term() reads of the receiver's ShaderData
    * besides P and Ng, its BSDF closures in their order, then their Fresnel data; extra[i] is the
@@ -416,7 +422,9 @@ ccl_device_forceinline void photon_fast_pick_add(ccl_private PhotonFastPick *p,
   }
 }
 
-/* The seed of a gather's picks: photon_guide_reservoir_init()'s. */
+/* The seed of a gather's picks: photon_guide_reservoir_init()'s. Read where the query is formed
+ * (a deferred query keeps it, PhotonGatherDeferred::pick_seed): once the vertex has bounced, the
+ * state's bounce is another, and a query's thread and its warp would pick by different seeds. */
 ccl_device_forceinline uint photon_fast_pick_seed(const int state)
 {
   return hash_uint3(INTEGRATOR_STATE(state, path, rng_pixel),
@@ -1404,10 +1412,10 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
   float3 S = zero_float3();
   uint stride = 1u;
 #    ifdef __PHOTON_GUIDE__
-  /* Guiding: whether this lane's query is of a counted map, its seed (read only there), and its
-   * pick. */
+  /* Guiding: whether this lane's query is of a counted map, its seed (set where the query was
+   * deferred), and its pick. */
   const uint pick_counted = (d->pending == 2 && d->map->guide_share != nullptr) ? 1u : 0u;
-  const uint pick_seed = pick_counted ? photon_fast_pick_seed(d->state) : 0u;
+  const uint pick_seed = pick_counted ? d->pick_seed : 0u;
   PhotonGeneralPick pick;
   photon_general_pick_init(&pick, 0u, 0u);
 #    endif
@@ -1532,6 +1540,9 @@ ccl_device_forceinline bool photon_gather_general_try(
     d->state = state;
     d->camera = *camera;
     d->subset_rand = subset_rand;
+#    ifdef __PHOTON_GUIDE__
+    d->pick_seed = (map->guide_share != nullptr) ? photon_fast_pick_seed(state) : 0u;
+#    endif
     d->wi = sd->wi;
     d->sd_N = sd->N;
     d->sd_type = sd->type;
@@ -1737,6 +1748,9 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     d->state = state;
     d->camera = *camera;
     d->subset_rand = subset_rand;
+#  ifdef __PHOTON_GUIDE__
+    d->pick_seed = (map->guide_share != nullptr) ? photon_fast_pick_seed(state) : 0u;
+#  endif
     return true;
   }
   /* Few records: here, by this thread. */
@@ -1811,10 +1825,8 @@ ccl_device_forceinline void photon_gather_deferred_finish(
   uint num_records = 0;
   int mode = PHOTON_GATHER_MODE_AUTO;
 #  ifdef __PHOTON_GUIDE__
-  /* Guiding: the gather's seed (read only where the map is counted), and its pick. */
-  const uint pick_seed = (pending && d->map->guide_share != nullptr) ?
-                             photon_fast_pick_seed(d->state) :
-                             0u;
+  /* Guiding: the gather's seed (set where the query was deferred), and its pick. */
+  const uint pick_seed = pending ? d->pick_seed : 0u;
   float pick_sum = 0.0f;
   uint pick_index = 0u;
 #  endif
