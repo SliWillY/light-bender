@@ -61,7 +61,8 @@ class PhotonCausticsGPU {
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
    * the gather parameters of `map` (PhotonCausticsPass::map_params()). With `emitters_changed` the
-   * emitter arrays that `emit` points to are uploaded first. With `max_stored`, the pass keeps at
+   * emitter arrays that `emit` points to are uploaded first; Guiding's tables also whenever they
+   * differ from the device's copies. With `max_stored`, the pass keeps at
    * most that many photons (those of its first paths) and the photon arrays don't grow. With
    * `cache`, build_map() puts its map in the map cache, if that has room (cache_wants()); such a
    * pass is traced synchronously. Returns false if the device has an error. */
@@ -466,6 +467,9 @@ class PhotonCausticsGPU {
   device_vector<uint> guide_emitted_sync_;
   bool use_guiding_ = false;
   bool guide_uploaded_ = false;
+  /* The tables' upload failed for memory: tried again when the caller says the emitters changed,
+   * not at every pass (trace_pass()). */
+  bool guide_upload_failed_ = false;
   bool guide_logged_ = false;
   int guide_num_emitters_ = 0;
   int guide_num_casters_ = 0;

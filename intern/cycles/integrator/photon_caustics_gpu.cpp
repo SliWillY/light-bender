@@ -1755,14 +1755,25 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
    * (emitters_changed alone is true at every work's first pass). The passes traced without round
    * trips have rooms for the most photons a path seen so far, which trained tables raise: this
    * pass is traced synchronously and measures it anew. */
-  if (emitters_changed && emit.guide_num_emitters > 0) {
+  /* The device's copies are this pass's by comparison where the caller's flag is silent: a pass
+   * in the middle of a work can be the first with tables (the passes that may be kept are emitted
+   * without Guiding, PhotonCausticsPass::guide_begin_pass()), with nothing uploaded in this
+   * render yet or with the last render's tables still on the device. An upload that failed for
+   * memory is tried again with the caller's flag only. */
+  if (emitters_changed) {
+    guide_upload_failed_ = false;
+  }
+  const bool emit_changed = emitters_changed ||
+                            (emit.guide_num_emitters > 0 && !guide_upload_failed_ &&
+                             guide_emit_changed(emit));
+  if (emit_changed && emit.guide_num_emitters > 0) {
     flush_group();
     if (emit.pass > 1 && guide_emit_changed(emit)) {
       fast_ratio_ = -1.0;
     }
   }
   /* Emission parameters, with device pointers. */
-  if (emitters_changed) {
+  if (emit_changed) {
     photon_upload(queue_, light_ids_, emit.light_ids, emit.num_lights);
     photon_upload(queue_, light_cdf_, emit.light_cdf, emit.num_lights + 1);
     photon_upload(queue_, light_aim_probability_, emit.light_aim_probability, emit.num_lights);
@@ -1804,8 +1815,9 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   device_emit.guide_tables = nullptr;
   device_emit.guide_emitted = nullptr;
   if (emit.guide_num_emitters > 0) {
-    if (emitters_changed) {
+    if (emit_changed) {
       guide_uploaded_ = use_guiding_ && guide_upload(emit);
+      guide_upload_failed_ = !guide_uploaded_;
     }
     if (guide_uploaded_ && guide_slot_.size() == size_t(emit.num_lights) &&
         guide_trained_.size() == size_t(emit.guide_num_emitters) &&
