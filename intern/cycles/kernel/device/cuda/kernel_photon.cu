@@ -25,7 +25,13 @@
  * (PhotonCausticsGPU::use_maps()), for the viewport's far views. Not one binary: the general
  * gather's code in the surface shading's call graph, even never run, made the compiler place the
  * whole kernel's registers and spills worse, a cost of 3-6% of the camera part on every scene
- * (M3.IQF item 1, the VPF-C regression). */
+ * (M3.IQF item 1, the VPF-C regression).
+ *
+ * For the same reason each of the two has a copy with Guiding (M3.7.T3 run 12;
+ * kernel_photon_guide.cu and kernel_photon_coop_guide.cu, __KERNEL_CUDA_PHOTON_GUIDE__, which
+ * turns on __PHOTON_GUIDE__ in kernel/photon_caustics_features.h): the gather's pick, the credit
+ * written to the path state and Guiding's own kernels ("Guiding", below) are in the copies only,
+ * which a render with Guiding on loads instead (CUDADevice::load_photon_kernels()). */
 
 #  include "kernel/device/cuda/compat.h"
 #  include "kernel/device/cuda/config.h"

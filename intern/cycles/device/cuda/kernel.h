@@ -32,10 +32,14 @@ class CUDADeviceKernels {
  public:
   void load(CUDADevice *device);
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
-  /* Light Bender: The caustic photon pass's kernels, from their own module. */
-  void load_photon(CUDADevice *device, CUmodule module);
-  /* The photon surface shading with the general gather, from the coop module (M3.IQF): get()
-   * returns it for DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON while set_photon_coop(true). */
+  /* Light Bender: The caustic photon pass's kernels, from their own module: the photon binary, or
+   * with `guide` its copy with Guiding's code, the only one that holds Guiding's own kernels
+   * (M3.7.T3 run 12). Called again when a render needs the other one (a session whose Guiding
+   * was switched): every photon kernel is then that module's. */
+  void load_photon(CUDADevice *device, CUmodule module, bool guide);
+  /* The photon surface shading with the general gather, from the coop module (M3.IQF) of the
+   * same pair, or none (a null module): get() returns it for
+   * DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON while set_photon_coop(true). */
   void load_photon_coop(CUDADevice *device, CUmodule module);
   void set_photon_coop(const bool use)
   {

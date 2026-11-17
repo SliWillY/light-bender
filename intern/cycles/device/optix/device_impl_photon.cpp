@@ -48,10 +48,12 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
    * photon trace and shading with shader ray-tracing nodes run the modules that don't have that
    * code, so a render with Guiding off never pays for it. */
   use.guide = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE);
-  /* CYCLES_PHOTON_GUIDE_MODULES=1 (debug): the guided pair with Guiding off too. The two pairs are
-   * two compiles of the same emission code, and nvcc may round a photon's power another way in
-   * each (an area light's Spread: one photon in 400,000 a packing step apart). Tests that hold a
-   * render with Guiding on to one with Guiding off bit for bit compare inside one pair. */
+  /* CYCLES_PHOTON_GUIDE_MODULES=1 (debug): the guided pair with Guiding off too, and with it the
+   * guided CUDA photon binaries (photon_pipelines_create()). The two pairs are two compiles of the
+   * same emission code, and nvcc may round a photon's power another way in each (an area light's
+   * Spread: one photon in 400,000 a packing step apart); the CUDA binaries are two compiles of the
+   * same surface shading. Tests that hold a render with Guiding on to one with Guiding off bit for
+   * bit compare inside one pair. */
   if (use.photons && !use.guide) {
     const char *guide_modules = getenv("CYCLES_PHOTON_GUIDE_MODULES");
     use.guide = (guide_modules != nullptr && atoi(guide_modules) != 0);
@@ -279,8 +281,9 @@ bool OptiXDevice::photon_pipelines_create(
     use_photon_volume_shading = true;
   }
 
-  /* The CUDA kernels that order the photon trace's output, build the grid and shade. */
-  if (!load_photon_kernels(kernel_features)) {
+  /* The CUDA kernels that order the photon trace's output, build the grid and shade: the
+   * binaries with Guiding's code beside the guided modules, else those without it. */
+  if (!load_photon_kernels(kernel_features, use.guide)) {
     return false;
   }
   /* No photon map, emission or batch until PhotonCausticsGPU sets them, once: they keep their

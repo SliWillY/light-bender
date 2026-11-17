@@ -150,15 +150,15 @@ CUDADevice::~CUDADevice()
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   }
   /* Light Bender: photon caustics. */
-  if (photon_general_pool_) {
-    cuda_assert(cuMemFree(photon_general_pool_));
-    stats.mem_free(photon_general_pool_bytes_);
-  }
-  if (cuPhotonCoopModule) {
-    cuda_assert(cuModuleUnload(cuPhotonCoopModule));
-  }
-  if (cuPhotonModule) {
-    cuda_assert(cuModuleUnload(cuPhotonModule));
+  for (int i = PHOTON_BINARY_NUM - 1; i >= 0; i--) {
+    PhotonBinary &binary = photon_binaries_[i];
+    if (binary.general_pool) {
+      cuda_assert(cuMemFree(binary.general_pool));
+      stats.mem_free(binary.general_pool_bytes);
+    }
+    if (binary.module) {
+      cuda_assert(cuModuleUnload(binary.module));
+    }
 #  endif
   }
   cuda_assert(cuDevicePrimaryCtxRelease(cuDevice));
@@ -499,84 +499,101 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
 }
 
 /* Light Bender: photon caustics. */
-bool CUDADevice::load_photon_kernels(const uint64_t kernel_features)
+bool CUDADevice::load_photon_kernels(const uint64_t kernel_features, const bool guide)
 {
-  if (cuPhotonModule) {
-    return true;
-  }
   if (cuContext == nullptr) {
     return false;
   }
-  const string cubin = compile_kernel(compile_kernel_get_common_cflags(kernel_features),
-                                      "kernel_photon");
-  if (cubin.empty()) {
-    return false;
+  /* The pair of binaries this render's photon kernels come from: with Guiding's code or without
+   * it (kernel_photon_guide.cu). A render with Guiding off never runs a kernel that holds it. */
+  const int pair = guide ? PHOTON_BINARY_GUIDE : PHOTON_BINARY_MAIN;
+  PhotonBinary &binary = photon_binaries_[pair];
+  PhotonBinary &coop = photon_binaries_[pair + PHOTON_BINARY_COOP];
+  string cubin;
+  if (binary.module == nullptr) {
+    cubin = compile_kernel(compile_kernel_get_common_cflags(kernel_features),
+                           guide ? "kernel_photon_guide" : "kernel_photon");
+    if (cubin.empty()) {
+      return false;
+    }
   }
   CUDAContextScope scope(this);
-  string cubin_data;
-  const CUresult result = path_read_compressed_text(cubin, cubin_data) ?
-                              cuModuleLoadData(&cuPhotonModule, cubin_data.c_str()) :
-                              CUDA_ERROR_FILE_NOT_FOUND;
-  if (result != CUDA_SUCCESS) {
-    cuPhotonModule = nullptr;
-    set_error(string_printf("Failed to load CUDA photon kernels from '%s' (%s)",
-                            cubin.c_str(),
-                            cuewErrorString(result)));
-    return false;
+  if (binary.module == nullptr) {
+    /* The photon binaries' surface shading reads kernel_params as the main binary's kernels do: a
+     * copy of the main binary's, kept equal by const_copy_to() from here on. */
+    size_t bytes = 0;
+    CUdeviceptr main_kernel_params = 0;
+    cuda_assert(cuModuleGetGlobal(&main_kernel_params, &bytes, cuModule, "kernel_params"));
+    assert(bytes == sizeof(KernelParamsCUDA));
+    if (!load_photon_binary(binary, cubin, main_kernel_params)) {
+      set_error(string_printf("Failed to load CUDA photon kernels from '%s'", cubin.c_str()));
+      return false;
+    }
+    /* The camera's surface shading with the general gather, for interactive sessions
+     * (kernel_photon_coop.cu, M3.IQF): the binary next to the photon binary, built with it
+     * (kernel_photon_coop_sm_XX beside kernel_photon_sm_XX, kernel_photon_coop_guide_sm_XX beside
+     * kernel_photon_guide_sm_XX). Without it (a runtime-compiled photon binary) every session
+     * gathers general receivers in place. */
+    string coop_cubin = cubin;
+    const size_t at = coop_cubin.rfind("kernel_photon_");
+    if (at != string::npos) {
+      coop_cubin.replace(at, strlen("kernel_photon_"), "kernel_photon_coop_");
+    }
+    if (at == string::npos || !path_exists(coop_cubin) ||
+        !load_photon_binary(coop, coop_cubin, main_kernel_params))
+    {
+      LOG_INFO << "Caustic photons: no binary " << coop_cubin
+               << ", interactive sessions gather general receivers in place";
+    }
+    LOG_INFO << "Caustic photons: CUDA photon kernels loaded from " << path_filename(cubin)
+             << (guide ? " (the guided binary)" : "");
   }
-  kernels.load_photon(this, cuPhotonModule);
-  /* The photon binary's surface shading reads kernel_params as the main binary's kernels do: a
-   * copy of the main binary's, kept equal by const_copy_to() from here on. */
-  size_t bytes = 0;
-  CUdeviceptr main_kernel_params = 0;
-  cuda_assert(cuModuleGetGlobal(&main_kernel_params, &bytes, cuModule, "kernel_params"));
-  cuda_assert(cuModuleGetGlobal(&photon_kernel_params_, &bytes, cuPhotonModule, "kernel_params"));
-  assert(bytes == sizeof(KernelParamsCUDA));
-  cuda_assert(
-      cuModuleGetGlobal(&photon_kernel_maps_, &bytes, cuPhotonModule, "kernel_photon_maps"));
-  cuda_assert(cuMemcpyDtoD(photon_kernel_params_, main_kernel_params, sizeof(KernelParamsCUDA)));
-  load_photon_coop_kernel(cubin, main_kernel_params);
+  /* The photon kernels in use from here on: this pair's. */
+  kernels.load_photon(this, binary.module, guide);
+  kernels.load_photon_coop(this, coop.module);
+  if (coop.module && !coop.general_pool_tried) {
+    coop.general_pool_tried = true;
+    photon_alloc_general_pool(coop);
+  }
+  LOG_INFO << "Caustic photons: CUDA photon kernels in use: the binaries "
+           << (guide ? "with Guiding's code" : "without Guiding's code");
   return !have_error();
 }
 
-void CUDADevice::load_photon_coop_kernel(const string &photon_cubin,
-                                         const CUdeviceptr main_kernel_params)
+bool CUDADevice::load_photon_binary(PhotonBinary &binary,
+                                    const string &cubin,
+                                    const CUdeviceptr main_kernel_params)
 {
-  /* The camera's surface shading with the general gather, for interactive sessions
-   * (kernel_photon_coop.cu, M3.IQF): the binary next to the photon binary, built with it. Without
-   * it (a runtime-compiled photon binary) every session gathers general receivers in place. */
-  string coop = photon_cubin;
-  const size_t at = coop.rfind("kernel_photon_");
-  string coop_data;
-  if (at == string::npos) {
-    return;
-  }
-  coop.replace(at, strlen("kernel_photon_"), "kernel_photon_coop_");
-  if (!path_exists(coop) || !path_read_compressed_text(coop, coop_data) ||
-      cuModuleLoadData(&cuPhotonCoopModule, coop_data.c_str()) != CUDA_SUCCESS)
+  string cubin_data;
+  if (!path_read_compressed_text(cubin, cubin_data) ||
+      cuModuleLoadData(&binary.module, cubin_data.c_str()) != CUDA_SUCCESS)
   {
-    cuPhotonCoopModule = nullptr;
-    LOG_INFO << "Caustic photons: no binary " << coop
-             << ", interactive sessions gather general receivers in place";
-    return;
+    binary.module = nullptr;
+    return false;
   }
   size_t bytes = 0;
-  cuda_assert(
-      cuModuleGetGlobal(&photon_coop_kernel_params_, &bytes, cuPhotonCoopModule, "kernel_params"));
+  cuda_assert(cuModuleGetGlobal(&binary.kernel_params, &bytes, binary.module, "kernel_params"));
   assert(bytes == sizeof(KernelParamsCUDA));
-  cuda_assert(cuModuleGetGlobal(
-      &photon_coop_kernel_maps_, &bytes, cuPhotonCoopModule, "kernel_photon_maps"));
-  cuda_assert(
-      cuMemcpyDtoD(photon_coop_kernel_params_, main_kernel_params, sizeof(KernelParamsCUDA)));
-  kernels.load_photon_coop(this, cuPhotonCoopModule);
-  photon_alloc_general_pool();
+  cuda_assert(cuModuleGetGlobal(&binary.kernel_maps, &bytes, binary.module, "kernel_photon_maps"));
+  cuda_assert(cuMemcpyDtoD(binary.kernel_params, main_kernel_params, sizeof(KernelParamsCUDA)));
+  /* A binary loaded after a render call set the photon maps (the other pair's, in a session whose
+   * Guiding was switched) gets the pointer the loaded binaries hold. */
+  for (const PhotonBinary &other : photon_binaries_) {
+    if (&other != &binary && other.module && other.kernel_maps && binary.kernel_maps) {
+      cuda_assert(cuMemcpyDtoD(binary.kernel_maps, other.kernel_maps, bytes));
+      break;
+    }
+  }
+  return true;
 }
 
-void CUDADevice::photon_alloc_general_pool()
+void CUDADevice::photon_alloc_general_pool(PhotonBinary &coop)
 {
   /* The general gather's per-warp slots in device memory (kernel_photon.cu, PhotonGeneralPool;
    * M3.IQF): one per warp that can be resident running the coop binary's surface shading. Without
-   * them (no memory) that binary gathers general receivers by thread. */
+   * them (no memory) that binary gathers general receivers by thread. Each coop binary has its
+   * own (under 1 MB), sized by its kernel: called with that binary's kernel in
+   * kernels.photon_coop_shade(). */
   struct {
     CUdeviceptr slots;
     CUdeviceptr used;
@@ -584,12 +601,12 @@ void CUDADevice::photon_alloc_general_pool()
   } pool = {0, 0, 0};
   CUdeviceptr pool_global = 0, slot_bytes_global = 0;
   size_t bytes = 0, slot_bytes_size = 0;
-  if (cuModuleGetGlobal(&pool_global, &bytes, cuPhotonCoopModule, "kernel_photon_general_pool") !=
+  if (cuModuleGetGlobal(&pool_global, &bytes, coop.module, "kernel_photon_general_pool") !=
           CUDA_SUCCESS ||
       bytes != sizeof(pool) ||
       cuModuleGetGlobal(&slot_bytes_global,
                         &slot_bytes_size,
-                        cuPhotonCoopModule,
+                        coop.module,
                         "kernel_photon_general_slot_bytes") != CUDA_SUCCESS ||
       slot_bytes_size != sizeof(uint))
   {
@@ -609,17 +626,17 @@ void CUDADevice::photon_alloc_general_pool()
                            max(kernel.num_threads_per_block / 32, 1);
   const size_t slots_bytes = align_up(num_slots * slot_bytes, 256);
   const size_t total = slots_bytes + num_slots * sizeof(uint);
-  if (cuMemAlloc(&photon_general_pool_, total) != CUDA_SUCCESS) {
-    photon_general_pool_ = 0;
+  if (cuMemAlloc(&coop.general_pool, total) != CUDA_SUCCESS) {
+    coop.general_pool = 0;
     LOG_WARNING
         << "Caustic photons: no memory for the general gather's slots, gathering by thread";
     return;
   }
-  photon_general_pool_bytes_ = total;
+  coop.general_pool_bytes = total;
   stats.mem_alloc(total);
-  cuda_assert(cuMemsetD8(photon_general_pool_ + slots_bytes, 0, num_slots * sizeof(uint)));
-  pool.slots = photon_general_pool_;
-  pool.used = photon_general_pool_ + slots_bytes;
+  cuda_assert(cuMemsetD8(coop.general_pool + slots_bytes, 0, num_slots * sizeof(uint)));
+  pool.slots = coop.general_pool;
+  pool.used = coop.general_pool + slots_bytes;
   pool.num_slots = uint(num_slots);
   cuda_assert(cuMemcpyHtoD(pool_global, &pool, sizeof(pool)));
   LOG_INFO << "Caustic photons: " << num_slots << " general gather slots of " << slot_bytes
@@ -628,13 +645,17 @@ void CUDADevice::photon_alloc_general_pool()
 
 void CUDADevice::photon_set_maps(const void *host, const size_t size)
 {
-  if (photon_kernel_maps_ == 0) {
+  if (photon_binaries_[PHOTON_BINARY_MAIN].kernel_maps == 0 &&
+      photon_binaries_[PHOTON_BINARY_GUIDE].kernel_maps == 0)
+  {
     return;
   }
+  /* Every loaded binary: the pair in use, and the other pair if this session loaded it. */
   CUDAContextScope scope(this);
-  cuda_assert(cuMemcpyHtoD(photon_kernel_maps_, host, size));
-  if (photon_coop_kernel_maps_) {
-    cuda_assert(cuMemcpyHtoD(photon_coop_kernel_maps_, host, size));
+  for (const PhotonBinary &binary : photon_binaries_) {
+    if (binary.kernel_maps) {
+      cuda_assert(cuMemcpyHtoD(binary.kernel_maps, host, size));
+    }
   }
 #  endif
 }
@@ -918,17 +939,15 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
   /* Update data storage pointers in launch parameters. */
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
-  /* The caustic photon pass's binary, while loaded, gets the same (load_photon_kernels()). */
+  /* The caustic photon pass's binaries, while loaded, get the same (load_photon_kernels()). */
 #    define KERNEL_DATA_ARRAY(data_type, data_name) \
       if (strcmp(name, #data_name) == 0) { \
         cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
-        if (photon_kernel_params_) { \
-          cuda_assert(cuMemcpyHtoD( \
-              photon_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
-        } \
-        if (photon_coop_kernel_params_) { \
-          cuda_assert(cuMemcpyHtoD( \
-              photon_coop_kernel_params_ + offsetof(KernelParamsCUDA, data_name), host, size)); \
+        for (const PhotonBinary &photon_binary : photon_binaries_) { \
+          if (photon_binary.kernel_params) { \
+            cuda_assert(cuMemcpyHtoD( \
+                photon_binary.kernel_params + offsetof(KernelParamsCUDA, data_name), host, size)); \
+          } \
         } \
         return; \
       }

@@ -18,6 +18,8 @@ if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   list(APPEND SRC_KERNEL_DEVICE_CUDA
     kernel_photon.cu
     kernel_photon_coop.cu
+    kernel_photon_coop_guide.cu
+    kernel_photon_guide.cu
   )
 endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
@@ -251,6 +253,10 @@ if(WITH_CYCLES_CUDA_BINARIES)
   # The camera's surface shading with the general photon gather (kernel_photon_coop.cu, M3.IQF):
   # a binary of its own, for interactive sessions.
   set(cuda_photon_coop_sources kernel_photon_coop.cu ${cuda_photon_sources})
+  # The same two with Guiding (kernel_photon_guide.cu, kernel_photon_coop_guide.cu include
+  # kernel_photon.cu): a scene with Guiding off loads the binaries without the guiding code.
+  set(cuda_photon_guide_sources kernel_photon_guide.cu ${cuda_photon_sources})
+  set(cuda_photon_coop_guide_sources kernel_photon_coop_guide.cu ${cuda_photon_sources})
   endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
   set(cuda_cubins "")
 
@@ -346,6 +352,8 @@ if(WITH_CYCLES_CUDA_BINARIES)
         # photon binaries follow the main binary of their architecture, one after the other.
         set(_photon_sources ${cuda_photon_sources})
         set(_photon_coop_sources ${cuda_photon_coop_sources})
+        set(_photon_guide_sources ${cuda_photon_guide_sources})
+        set(_photon_coop_guide_sources ${cuda_photon_coop_guide_sources})
         list(LENGTH CYCLES_CUDA_BINARIES_ARCH _photon_num_binaries)
         if(${arch} MATCHES "compute_.*")
           set(_photon_format "ptx")
@@ -356,19 +364,29 @@ if(WITH_CYCLES_CUDA_BINARIES)
            _photon_num_binaries LESS_EQUAL 2)
           list(APPEND _photon_sources kernel_${arch}.${_photon_format})
           list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
+          list(APPEND _photon_guide_sources kernel_photon_coop_${arch}.${_photon_format})
+          list(APPEND _photon_coop_guide_sources kernel_photon_guide_${arch}.${_photon_format})
         elseif(WITH_CYCLES_CUDA_BUILD_SERIAL)
           # Serial builds compile one binary at a time: the coop binary follows its architecture's
           # photon binary, which follows the previous architecture's (prev_photon_arch; M3.5.GF,
-          # gate review A-n6).
+          # gate review A-n6); the two guided binaries follow the coop binary, one after the other.
           list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
+          list(APPEND _photon_guide_sources kernel_photon_coop_${arch}.${_photon_format})
+          list(APPEND _photon_coop_guide_sources kernel_photon_guide_${arch}.${_photon_format})
         endif()
         unset(_photon_format)
         cycles_cuda_kernel_add(
           ${arch} ${prev_photon_arch} kernel_photon "" "${_photon_sources}" FALSE)
         cycles_cuda_kernel_add(
           ${arch} none kernel_photon_coop "" "${_photon_coop_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_guide "" "${_photon_guide_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_coop_guide "" "${_photon_coop_guide_sources}" FALSE)
         unset(_photon_sources)
         unset(_photon_coop_sources)
+        unset(_photon_guide_sources)
+        unset(_photon_coop_guide_sources)
         unset(_photon_num_binaries)
         if(WITH_CYCLES_CUDA_BUILD_SERIAL)
           set(prev_photon_arch ${arch})

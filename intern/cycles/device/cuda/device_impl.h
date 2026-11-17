@@ -30,21 +30,33 @@ class CUDADevice : public GPUDevice {
   CUmodule cuModule;
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
-  /* The caustic photon pass's kernels (load_photon_kernels()), or null; their binary's copy of
-   * kernel_params, which const_copy_to() keeps equal to the main binary's, and its pointer to the
-   * photon maps of the render call (photon_set_maps()). */
-  CUmodule cuPhotonModule = nullptr;
-  CUdeviceptr photon_kernel_params_ = 0;
-  CUdeviceptr photon_kernel_maps_ = 0;
-  /* The camera's surface shading with the general gather, for interactive sessions
-   * (kernel_photon_coop.cu, load_photon_coop_kernel()), or null; its binary's copies of
-   * kernel_params and the maps' pointer, kept as the photon binary's; the general gather's
-   * per-warp slots (kernel_photon.cu, PhotonGeneralPool). */
-  CUmodule cuPhotonCoopModule = nullptr;
-  CUdeviceptr photon_coop_kernel_params_ = 0;
-  CUdeviceptr photon_coop_kernel_maps_ = 0;
-  CUdeviceptr photon_general_pool_ = 0;
-  size_t photon_general_pool_bytes_ = 0;
+  /* The caustic photon pass's CUDA binaries (load_photon_kernels()). The photon binary
+   * (kernel_photon.cu) holds the pass's kernels; the coop binary beside it (kernel_photon_coop.cu,
+   * M3.IQF) the camera's surface shading with the general gather, for interactive sessions. Each
+   * exists without Guiding's code and with it (kernel_photon_guide.cu,
+   * kernel_photon_coop_guide.cu; M3.7.T3 run 12): a pair loads when a render first needs it and
+   * stays, and the kernels in use are those of the pair the last load_photon_kernels() asked for.
+   *
+   * Per binary: its module, or null; its copy of kernel_params, which const_copy_to() keeps equal
+   * to the main binary's; its pointer to the photon maps of the render call (photon_set_maps());
+   * and for a coop binary the general gather's per-warp slots (kernel_photon.cu,
+   * PhotonGeneralPool). */
+  enum {
+    PHOTON_BINARY_MAIN = 0,
+    PHOTON_BINARY_COOP = 1,
+    /* Added to the two above: their guided copies. */
+    PHOTON_BINARY_GUIDE = 2,
+    PHOTON_BINARY_NUM = 4,
+  };
+  struct PhotonBinary {
+    CUmodule module = nullptr;
+    CUdeviceptr kernel_params = 0;
+    CUdeviceptr kernel_maps = 0;
+    CUdeviceptr general_pool = 0;
+    size_t general_pool_bytes = 0;
+    bool general_pool_tried = false;
+  };
+  PhotonBinary photon_binaries_[PHOTON_BINARY_NUM];
 #  endif
   bool integrated_gpu = false;
   int pitch_alignment;
@@ -79,13 +91,14 @@ class CUDADevice : public GPUDevice {
   bool load_kernels(uint64_t kernel_features) override;
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   /* Light Bender: photon caustics. */
-  /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), once, compiled for
-   * kernel_features where kernels compile at run time. */
-  bool load_photon_kernels(uint64_t kernel_features);
+  /* Load the caustic photon pass's CUDA kernels (kernel_photon.cu), compiled for kernel_features
+   * where kernels compile at run time, and make them the photon kernels in use: the binaries
+   * with Guiding's code if `guide`, else those without it. Each pair is read once. */
+  bool load_photon_kernels(uint64_t kernel_features, bool guide);
   /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
   void photon_set_maps(const void *host, size_t size);
-  void load_photon_coop_kernel(const string &photon_cubin, CUdeviceptr main_kernel_params);
-  void photon_alloc_general_pool();
+  bool load_photon_binary(PhotonBinary &binary, const string &cubin, CUdeviceptr main_kernel_params);
+  void photon_alloc_general_pool(PhotonBinary &coop);
 #  endif
   void reserve_local_memory(uint64_t kernel_features);
 

@@ -43,13 +43,20 @@ void CUDADeviceKernels::load(CUDADevice *device)
 
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
-void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module)
+void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module, const bool guide)
 {
   for (int i = 0; i < (int)DEVICE_KERNEL_NUM; i++) {
     if (!device_kernel_is_photon_cuda((DeviceKernel)i)) {
       continue;
     }
     CUDADeviceKernel &kernel = kernels_[i];
+    if (!guide && i >= DEVICE_KERNEL_PHOTON_GUIDE_EMITTED && i <= DEVICE_KERNEL_PHOTON_GUIDE_CREDIT)
+    {
+      /* Guiding's own kernels are in the guided binary only (kernel_photon_guide.cu), and only a
+       * render with Guiding on launches them. */
+      kernel.function = nullptr;
+      continue;
+    }
     const std::string function_name = std::string("kernel_gpu_") +
                                       device_kernel_as_string((DeviceKernel)i);
     if (i == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA_PHOTON) {
@@ -99,7 +106,9 @@ void CUDADeviceKernels::load_photon_coop(CUDADevice *device, CUmodule module)
   const std::string function_name = std::string("kernel_gpu_") +
                                     device_kernel_as_string(
                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON);
-  if (cuModuleGetFunction(&kernel.function, module, function_name.c_str()) != CUDA_SUCCESS) {
+  if (module == nullptr ||
+      cuModuleGetFunction(&kernel.function, module, function_name.c_str()) != CUDA_SUCCESS)
+  {
     kernel.function = nullptr;
     return;
   }
