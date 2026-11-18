@@ -186,6 +186,9 @@ class PhotonCausticsGPU {
 
   /* Device memory in use, in bytes, with what the photon kernels' stack and local memory took. */
   size_t memory_size();
+  /* Of it, Guiding's arrays: the tables, the words and the counters; 0 once Guiding is off (a
+   * toggle reserves again, reservation_holds()). */
+  size_t guide_memory_size();
 
   /* Free the volume photons' memory (Volume Caustics): the maps, their beams' acceleration
    * structures, the build's scratch, and the kept maps that have volume photons (M3 design 5.4).

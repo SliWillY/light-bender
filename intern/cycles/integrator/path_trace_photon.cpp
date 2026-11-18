@@ -1258,6 +1258,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
              << " render calls, maps per call: "
              << (num_calls ? double(num_rendered) / double(num_calls) : 0.0) << "; photon memory "
              << string_human_readable_size(path_trace_work->photon_device_memory());
+    /* Exact, for the memory stage's toggle row (M3.7.T3F): none left once Guiding is off. */
+    LOG_DEBUG << "Caustic photons (GPU): of the photon memory, Guiding's arrays hold "
+              << path_trace_work->photon_guide_device_memory() << " bytes";
   }
 
   const double work_time = time_dt() - start_time;

@@ -68,6 +68,7 @@ class PathTraceWorkGPU : public PathTraceWork {
   void photon_set_denoiser_room(size_t bytes) override;
   void photon_set_volume_slots(size_t num_slots) override;
   size_t photon_device_memory() override;
+  size_t photon_guide_device_memory() override;
   bool photon_pass_device(const KernelPhotonEmit &emit,
                           bool emitters_changed,
                           int num_paths,

@@ -1496,6 +1496,11 @@ size_t PathTraceWorkGPU::photon_device_memory()
   return photon_caustics_ ? photon_caustics_->memory_size() : 0;
 }
 
+size_t PathTraceWorkGPU::photon_guide_device_memory()
+{
+  return photon_caustics_ ? photon_caustics_->guide_memory_size() : 0;
+}
+
 void PathTraceWorkGPU::photon_free_volume_memory()
 {
   if (photon_caustics_) {

@@ -1094,8 +1094,20 @@ size_t PhotonCausticsGPU::memory_size()
                            &cache_accel_,
                            &volume_keys_,
                            &volume_coeffs_,
-                           &auto_radius_records_,
-                           &guide_slot_,
+                           &auto_radius_records_};
+  for (device_memory *mem : mems) {
+    size += mem->memory_size();
+  }
+  for (const unique_ptr<device_only_memory<uint>> &sums : scan_block_sums_) {
+    size += sums->memory_size();
+  }
+  return size + guide_memory_size() + launch_memory_;
+}
+
+size_t PhotonCausticsGPU::guide_memory_size()
+{
+  size_t size = 0;
+  device_memory *mems[] = {&guide_slot_,
                            &guide_trained_,
                            &guide_weight_,
                            &guide_tables_,
@@ -1109,10 +1121,7 @@ size_t PhotonCausticsGPU::memory_size()
   for (device_memory *mem : mems) {
     size += mem->memory_size();
   }
-  for (const unique_ptr<device_only_memory<uint>> &sums : scan_block_sums_) {
-    size += sums->memory_size();
-  }
-  return size + launch_memory_;
+  return size;
 }
 
 /* Copies to the device go through the queue: ordered before the kernels launched after them on
@@ -1414,7 +1423,8 @@ void PhotonCausticsGPU::guide_pull(PhotonCausticsPass &pass)
       pass.guide_end_pass(guide.num_paths, guide.num_stored);
     }
   }
-  LOG_TRACE << "Caustic photons (GPU): Guiding: " << counted << " of the call's " << num_maps_
+  /* At debug level: the memory stage's toggle row reads it (M3.7.T3F). */
+  LOG_DEBUG << "Caustic photons (GPU): Guiding: " << counted << " of the call's " << num_maps_
             << " maps counted";
   guide_maps_.clear();
 }
