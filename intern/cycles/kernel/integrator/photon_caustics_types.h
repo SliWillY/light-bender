@@ -77,6 +77,19 @@ enum PhotonFlag {
 #  define ccl_photon_outline static ccl_never_inline
 #endif
 
+/* Guiding's emission helpers (photon_trace.h, the six photon_guide_* functions that sample and
+ * score the tables): out of line on the CPU, for ccl_photon_outline's reason. On the GPU they are
+ * compiled only into the photon modules with Guiding (__PHOTON_GUIDE__), which a render without
+ * Guiding never loads, and inline there: as calls they cost the sorted trace's emission-only
+ * (key) launches a third of their time, 1.2 to 4.5 % of the guided trace (M3.7.T3 runs 25, 26).
+ * None of them calls an OptiX device function (photon_guide_gpu_word_store() has the why), so
+ * the emitters that call them stay out of line and the ray generation program keeps its frame. */
+#ifdef __KERNEL_GPU__
+#  define ccl_photon_guide_helper ccl_device_inline
+#else
+#  define ccl_photon_guide_helper ccl_photon_outline
+#endif
+
 /* The roughness threshold T for reflection lobes (M3.T8, D67): lobes of roughness T or more act
  * as diffuse closures for the photon pass. The default of the scene's Glossy Threshold (M3.T8-C,
  * D68 A, from 0.14, the sharp-lobe bound, to 1), T7's quality crossover (M3-T7-design.md section

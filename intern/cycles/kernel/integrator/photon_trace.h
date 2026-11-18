@@ -1498,14 +1498,14 @@ ccl_device_inline bool photon_guide_cone_tabled(const ccl_private PhotonAimCone 
 /* A path of an untrained emitter, sampled by the unguided code: its word, from the first tabled
  * cone that contains D (the cone D was sampled from counts whatever rounding says, as in
  * photon_aim_pdf()). Out of line, so the unguided code around its call stays as it was. */
-ccl_photon_outline void photon_guide_cone_word(const ccl_private KernelPhotonEmit *emit,
-                                               ccl_private PhotonLight *light,
-                                               const ccl_private PhotonAimCone *cones,
-                                               const float total,
-                                               const float a,
-                                               const float3 D,
-                                               const float pdf,
-                                               const int picked)
+ccl_photon_guide_helper void photon_guide_cone_word(const ccl_private KernelPhotonEmit *emit,
+                                                    ccl_private PhotonLight *light,
+                                                    const ccl_private PhotonAimCone *cones,
+                                                    const float total,
+                                                    const float a,
+                                                    const float3 D,
+                                                    const float pdf,
+                                                    const int picked)
 {
   if (!(pdf > 0.0f)) {
     return;
@@ -1536,18 +1536,18 @@ ccl_photon_outline void photon_guide_cone_word(const ccl_private KernelPhotonEmi
  * the sums over the cones that contain D, g_k the table's density against uniform in D's cell, W
  * the sum of the weights of the tabled cones this photon has (beta is 0 where it has none). The
  * path's cell for the counters is the one of the first tabled cone that contains D. */
-ccl_photon_outline bool photon_guide_emit_direction(const ccl_private KernelPhotonEmit *emit,
-                                                    ccl_private PhotonLight *light,
-                                                    const ccl_private PhotonAimCone *cones,
-                                                    const float total,
-                                                    const float rand_aim,
-                                                    const float a,
-                                                    const PhotonEmitDirection type,
-                                                    const float3 N,
-                                                    const float cos_cone,
-                                                    const float2 rand_direction,
-                                                    ccl_private float3 *D,
-                                                    ccl_private float *pdf)
+ccl_photon_guide_helper bool photon_guide_emit_direction(const ccl_private KernelPhotonEmit *emit,
+                                                         ccl_private PhotonLight *light,
+                                                         const ccl_private PhotonAimCone *cones,
+                                                         const float total,
+                                                         const float rand_aim,
+                                                         const float a,
+                                                         const PhotonEmitDirection type,
+                                                         const float3 N,
+                                                         const float cos_cone,
+                                                         const float2 rand_direction,
+                                                         ccl_private float3 *D,
+                                                         ccl_private float *pdf)
 {
   const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
   const ccl_global KernelPhotonGuideTable *tables = emit->guide_tables +
@@ -1628,15 +1628,15 @@ ccl_photon_outline bool photon_guide_emit_direction(const ccl_private KernelPhot
 }
 
 /* photon_guide_cone_word() for a sun (and the world): the first caster disk that contains P. */
-ccl_photon_outline void photon_guide_sun_word(const ccl_private KernelPhotonEmit *emit,
-                                              ccl_private PhotonLight *light,
-                                              const float a,
-                                              const float3 D,
-                                              const float3 O,
-                                              const float3 P,
-                                              const int picked,
-                                              const float total,
-                                              const float pdf)
+ccl_photon_guide_helper void photon_guide_sun_word(const ccl_private KernelPhotonEmit *emit,
+                                                   ccl_private PhotonLight *light,
+                                                   const float a,
+                                                   const float3 D,
+                                                   const float3 O,
+                                                   const float3 P,
+                                                   const int picked,
+                                                   const float total,
+                                                   const float pdf)
 {
   if (!(pdf > 0.0f)) {
     return;
@@ -1674,15 +1674,15 @@ ccl_photon_outline void photon_guide_sun_word(const ccl_private KernelPhotonEmit
  *            + a [beta sum_k w_k g_k(x) / (W pi r_k^2) + (1 - beta) N(x) / sum_k (pi r_k^2)],
  *
  * the sums over the disks that contain x. */
-ccl_photon_outline bool photon_guide_sun_start(const ccl_private KernelPhotonEmit *emit,
-                                               ccl_private PhotonLight *light,
-                                               const uint photon_index,
-                                               const float a,
-                                               const float3 D,
-                                               const float2 rand_position,
-                                               const float total,
-                                               ccl_private float3 *P,
-                                               ccl_private float *pdf_area)
+ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhotonEmit *emit,
+                                                    ccl_private PhotonLight *light,
+                                                    const uint photon_index,
+                                                    const float a,
+                                                    const float3 D,
+                                                    const float2 rand_position,
+                                                    const float total,
+                                                    ccl_private float3 *P,
+                                                    ccl_private float *pdf_area)
 {
   const float radius = emit->bounds_radius;
   const float3 O = float3(emit->bounds_center) - D * radius;
@@ -2030,14 +2030,14 @@ ccl_device_inline float2 photon_area_uniform_uv(const bool is_ellipse, const flo
 #ifdef __PHOTON_GUIDE__
 /* Guiding: photon_guide_cone_word() for the aim boxes of a narrow-spread area light, a caster's
  * table lying over its box's own (u, v). */
-ccl_photon_outline void photon_guide_box_word(const ccl_private KernelPhotonEmit *emit,
-                                              ccl_private PhotonLight *light,
-                                              const ccl_private PhotonAreaAimFrame *frame,
-                                              const float a,
-                                              const float2 uv,
-                                              const int picked,
-                                              const float total,
-                                              const float pdf_uv)
+ccl_photon_guide_helper void photon_guide_box_word(const ccl_private KernelPhotonEmit *emit,
+                                                   ccl_private PhotonLight *light,
+                                                   const ccl_private PhotonAreaAimFrame *frame,
+                                                   const float a,
+                                                   const float2 uv,
+                                                   const int picked,
+                                                   const float total,
+                                                   const float pdf_uv)
 {
   if (!(pdf_uv > 0.0f)) {
     return;
@@ -2065,17 +2065,17 @@ ccl_photon_outline void photon_guide_box_word(const ccl_private KernelPhotonEmit
 
 /* The point of a trained narrow-spread area light and its density in (u, v), as
  * photon_guide_emit_direction() for a cone. False where the point falls off an ellipse. */
-ccl_photon_outline bool photon_guide_area_uv(const ccl_private KernelPhotonEmit *emit,
-                                             ccl_private PhotonLight *light,
-                                             const ccl_private PhotonAreaAimFrame *frame,
-                                             const float a,
-                                             const float total,
-                                             const float uniform_uv,
-                                             const bool is_ellipse,
-                                             const float rand_aim,
-                                             const float2 rand_position,
-                                             ccl_private float2 *r_uv,
-                                             ccl_private float *r_pdf_uv)
+ccl_photon_guide_helper bool photon_guide_area_uv(const ccl_private KernelPhotonEmit *emit,
+                                                  ccl_private PhotonLight *light,
+                                                  const ccl_private PhotonAreaAimFrame *frame,
+                                                  const float a,
+                                                  const float total,
+                                                  const float uniform_uv,
+                                                  const bool is_ellipse,
+                                                  const float rand_aim,
+                                                  const float2 rand_position,
+                                                  ccl_private float2 *r_uv,
+                                                  ccl_private float *r_pdf_uv)
 {
   const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
   const ccl_global KernelPhotonGuideTable *tables = emit->guide_tables +
