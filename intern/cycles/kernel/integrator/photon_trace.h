@@ -1092,6 +1092,14 @@ struct PhotonLight {
    * light. */
   int guide_emitter;
   uint guide_word;
+#  ifdef __KERNEL_GPU__
+  /* The thread that traces the path (its launch index), for the word's place in the batch
+   * (photon_guide_gpu_word_store()). Carried here and never read from OptiX below the ray
+   * generation program: OptiX inlines a function that calls one of its device functions into the
+   * entry program, with every function on the way to it, and their frames then belong to the
+   * program for the whole launch. */
+  uint guide_thread;
+#  endif
 #endif
 };
 
@@ -1436,15 +1444,21 @@ ccl_device_inline float2 photon_guide_cone_uv(const ccl_private PhotonAimCone *c
 }
 
 #  ifdef __KERNEL_GPU__
-/* The word of the path this thread traces, to the batch's array of them (one word a batch path;
- * null: the pass isn't counted). A key launch stores none. */
-ccl_device_inline void photon_guide_gpu_word_store(const uint word)
+/* The word of the path that thread `thread` traces, to the batch's array of them (one word a
+ * batch path; null: the pass isn't counted). A key launch stores none.
+ *
+ * The thread is the caller's (PhotonLight::guide_thread), not optixGetLaunchIndex() here: with
+ * that call the emission functions around this one, photon_emit_direction_aimed() and
+ * photon_emit_area_light_spread() with their shader data, were inlined into the ray generation
+ * program, whose direct stack grew from 288 bytes to 7 KB for every thread the device runs: 310 MB
+ * of an RTX 4070 Ti's memory, and every later photon trace of the session 0.5 to 2 % slower in
+ * the larger stack (M3.7.T3 run 23). */
+ccl_device_inline void photon_guide_gpu_word_store(const uint thread, const uint word)
 {
   ccl_global KernelPhotonBatch *batch = photon_gpu_batch();
   if (batch->guide_words == nullptr || batch->sort_keys != nullptr) {
     return;
   }
-  const uint thread = optixGetLaunchIndex().x;
   const uint batch_path = (batch->perm != nullptr) ?
                               (thread & ~uint(PHOTON_GPU_SORT_CHUNK - 1)) + batch->perm[thread] :
                               thread;
@@ -1466,7 +1480,7 @@ ccl_device_inline void photon_guide_path_inside(const ccl_private KernelPhotonEm
    * a batch traced again), so nothing is counted here: the path's word goes to the batch
    * (KernelPhotonBatch::guide_words) and a kernel counts the words of the passes that are kept
    * (photon_guide_emitted). */
-  photon_guide_gpu_word_store(light->guide_word);
+  photon_guide_gpu_word_store(light->guide_thread, light->guide_word);
 #  else
   atomic_fetch_and_inc_uint32(
       &emit->guide_emitted[(light->guide_emitter * emit->num_casters + caster) *
@@ -5379,9 +5393,11 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.guide_word = (light.guide_emitter >= 0) ? photon_guide_word_outside(light.guide_emitter) :
                                                   PHOTON_GUIDE_NONE;
 #  ifdef __KERNEL_GPU__
-  /* The raygen program set PHOTON_GUIDE_NONE for a path that ends before this. */
+  /* The raygen program set PHOTON_GUIDE_NONE for a path that ends before this. On the GPU `state`
+   * is the thread's launch index (kernel_photon.cu). */
+  light.guide_thread = uint(state);
   if (light.guide_emitter >= 0) {
-    photon_guide_gpu_word_store(light.guide_word);
+    photon_guide_gpu_word_store(light.guide_thread, light.guide_word);
   }
 #  endif
 #endif
