@@ -1497,7 +1497,8 @@ ccl_device_inline bool photon_guide_cone_tabled(const ccl_private PhotonAimCone 
 
 /* A path of an untrained emitter, sampled by the unguided code: its word, from the first tabled
  * cone that contains D (the cone D was sampled from counts whatever rounding says, as in
- * photon_aim_pdf()). Out of line, so the unguided code around its call stays as it was. */
+ * photon_aim_pdf()). Out of line on the CPU, so the unguided code around its call stays as it
+ * was; inline on the GPU, where only the modules with Guiding hold it (ccl_photon_guide_helper). */
 ccl_photon_guide_helper void photon_guide_cone_word(const ccl_private KernelPhotonEmit *emit,
                                                     ccl_private PhotonLight *light,
                                                     const ccl_private PhotonAimCone *cones,

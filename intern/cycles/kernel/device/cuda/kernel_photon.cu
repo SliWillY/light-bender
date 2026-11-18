@@ -391,10 +391,12 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
  * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. */
 #  ifdef __PHOTON_GUIDE__
 /* Guiding's credit in the Lambertian gather (photon_caustics.h, PhotonGuideReservoir): a pick of
- * one visited record with probability x_i / S, x_i = average(|term_i|), kept per partial sum and
- * merged over the 32 partials in their order, so that a query's own thread and its warp pick the
- * same record. The picked record's term is formed again afterwards (photon_fast_pick_value()),
- * so the loops keep only S and an index. */
+ * one visited record with probability x_i / S, x_i = the sum of |term_i|'s channels (three times
+ * the CPU's average: as in the general pick, a product in `sum += x` could be fused into the add
+ * in one loop and not in the other; photon_fast_pick_write() folds the third), kept per partial
+ * sum and merged over the 32 partials in their order, so that a query's own thread and its warp
+ * pick the same record. The picked record's term is formed again afterwards
+ * (photon_fast_pick_value()), so the loops keep only S and an index. */
 struct PhotonFastPick {
   uint rng;
   float sum;
@@ -433,9 +435,10 @@ ccl_device_forceinline uint photon_fast_pick_seed(const int state)
 }
 
 /* The picked record's credit into the path state (photon_guide_credit(); the credit kernel adds
- * it): V = (x k)^2 S / x', x = average(|term W|) as the CPU measures a photon, x' = average(|term|)
- * the weight it was picked by, k the sum's scale (kernel area, subset stride) times the
- * throughput. Its expectation over the pick is the sum of (x_i k)^2, as on the CPU. */
+ * it): V = (x k)^2 S / x', x = average(|term W|) as the CPU measures a photon, x' the weight it was
+ * picked by, k the sum's scale (kernel area, subset stride) times the throughput. S and x' are both
+ * sums over the channels, so their ratio is that of the averages and the third cancels. Its
+ * expectation over the pick is the sum of (x_i k)^2, as on the CPU. */
 ccl_device_forceinline void photon_fast_pick_write(const ccl_private PhotonFastQuery *q,
                                                    const float pick_sum,
                                                    const uint pick_index,
@@ -449,7 +452,7 @@ ccl_device_forceinline void photon_fast_pick_write(const ccl_private PhotonFastQ
   }
   const KernelPhotonGPU photon = q->map->gpu_photons[pick_index];
   const float3 term = photon_fast_term(q, photon);
-  const float x_pick = average(fabs(term));
+  const float x_pick = reduce_add(fabs(term));
   if (!(x_pick > 0.0f)) {
     return;
   }
@@ -484,7 +487,7 @@ ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonF
       if (guide) {
         const float3 term = photon_fast_term(q, photon);
         photon_gather_sum_add(&sum, term);
-        photon_fast_pick_add(pick, average(fabs(term)), k);
+        photon_fast_pick_add(pick, reduce_add(fabs(term)), k);
         continue;
       }
 #  endif
@@ -590,7 +593,7 @@ ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonF
         photon_pairwise_push(&tree, p, zero_float3() + term);
         const uint before = merged.index;
         merged.index = 0xffffffffu;
-        photon_fast_pick_add(&merged, average(fabs(term)), p);
+        photon_fast_pick_add(&merged, reduce_add(fabs(term)), p);
         if (merged.index == p) {
           index = k;
         }
