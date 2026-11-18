@@ -597,6 +597,12 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
       photons.reserve(std::min(std::max(total, photons.capacity() + photons.capacity() / 2),
                                first_photon + max_photons));
     }
+    if (guide_words != nullptr &&
+        guide_words->capacity() < guide_words->size() + (total - photons.size()))
+    {
+      /* One word a photon: the words grow with the photons, in the same steps. */
+      guide_words->reserve(guide_words->size() + (photons.capacity() - photons.size()));
+    }
     for (int c = 0; c < num_fitting; c++) {
       photons.insert(photons.end(), chunk_photons[c].begin(), chunk_photons[c].end());
       if (guide_words != nullptr) {

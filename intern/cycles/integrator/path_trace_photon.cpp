@@ -74,7 +74,9 @@ size_t PathTrace::photon_caustics_denoiser_room()
  * of the free host memory, beside the photon memory held already (`held_bytes`, which the next
  * pass reuses), so that a pass of up to 2^30 paths can't take all of it. Read once per render
  * call. CYCLES_PHOTON_CPU_MEMORY sets a budget in MB instead (a debug setting, as
- * CYCLES_PHOTON_GPU_MEMORY on the GPU). */
+ * CYCLES_PHOTON_GPU_MEMORY on the GPU). Guiding's host tables and counters (about 92 KB a table,
+ * 24 MB at the cap of 256 tables) are not counted here, small beside the photons; the GPU counts
+ * its tables in the photon budget (M3.7.T3F, review R-1 n3). */
 static size_t photon_cpu_budget(const size_t held_bytes)
 {
   if (const char *budget_mb = getenv("CYCLES_PHOTON_CPU_MEMORY")) {

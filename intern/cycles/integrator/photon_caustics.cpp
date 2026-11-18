@@ -1391,9 +1391,10 @@ static const PhotonGuideSettings &photon_guide_settings()
     s.learn_tables = number("CYCLES_PHOTON_GUIDE_TABLES", 1.0) != 0.0;
     s.learn_aim = number("CYCLES_PHOTON_GUIDE_AIM", 1.0) != 0.0;
     s.learn_pick = number("CYCLES_PHOTON_GUIDE_PICK", 1.0) != 0.0;
-    s.aim_min = float(number("CYCLES_PHOTON_GUIDE_AIM_MIN", s.aim_min));
-    s.aim_max = float(number("CYCLES_PHOTON_GUIDE_AIM_MAX", s.aim_max));
-    s.pick_base = float(number("CYCLES_PHOTON_GUIDE_PICK_BASE", s.pick_base));
+    /* Shares, so within [0, 1], and the aim's bounds in order (review R-1 n1). */
+    s.aim_min = clamp(float(number("CYCLES_PHOTON_GUIDE_AIM_MIN", s.aim_min)), 0.0f, 1.0f);
+    s.aim_max = clamp(float(number("CYCLES_PHOTON_GUIDE_AIM_MAX", s.aim_max)), s.aim_min, 1.0f);
+    s.pick_base = clamp(float(number("CYCLES_PHOTON_GUIDE_PICK_BASE", s.pick_base)), 0.0f, 1.0f);
     s.min_events = number("CYCLES_PHOTON_GUIDE_MIN_EVENTS", s.min_events);
     s.log = number("CYCLES_PHOTON_GUIDE_LOG", 0.0) != 0.0;
     s.max_tables = clamp(
@@ -2182,7 +2183,8 @@ void PhotonCausticsPass::build(vector<KernelPhoton> &photons,
     guide_words->resize(num_surface);
   }
   else {
-    guide_words_.clear();
+    /* Released, not cleared: a render's uncounted passes keep no words' memory (review R-1 n2). */
+    guide_words_ = vector<uint>();
   }
   kernel_map_.table_mask = photon_caustics_grid_build(
       photons, kernel_map_.cell_size_inv, photons_, cell_start_, guide_words, &guide_words_);
