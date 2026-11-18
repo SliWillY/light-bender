@@ -43,7 +43,10 @@ void CUDADeviceKernels::load(CUDADevice *device)
 
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
 /* Light Bender: photon caustics. */
-void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module, const bool guide)
+void CUDADeviceKernels::load_photon(CUDADevice *device,
+                                    CUmodule module,
+                                    const bool guide,
+                                    const bool keep_guide_kernels)
 {
   for (int i = 0; i < (int)DEVICE_KERNEL_NUM; i++) {
     if (!device_kernel_is_photon_cuda((DeviceKernel)i)) {
@@ -53,8 +56,11 @@ void CUDADeviceKernels::load_photon(CUDADevice *device, CUmodule module, const b
     if (!guide && i >= DEVICE_KERNEL_PHOTON_GUIDE_EMITTED && i <= DEVICE_KERNEL_PHOTON_GUIDE_CREDIT)
     {
       /* Guiding's own kernels are in the guided binary only (kernel_photon_guide.cu), and only a
-       * render with Guiding on launches them. */
-      kernel.function = nullptr;
+       * render with Guiding on launches them. Such a render keeps them while its passes without
+       * Guiding run this binary (CUDADevice::use_photon_kernels()). */
+      if (!keep_guide_kernels) {
+        kernel.function = nullptr;
+      }
       continue;
     }
     const std::string function_name = std::string("kernel_gpu_") +

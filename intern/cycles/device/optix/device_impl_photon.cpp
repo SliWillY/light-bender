@@ -18,6 +18,7 @@
 #  include "util/path.h"
 #  include "util/string.h"
 #  include "util/task.h"
+#  include "util/time.h"
 
 #  include <algorithm>
 #  include <cstdlib>
@@ -54,9 +55,18 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
    * Spread: one photon in 400,000 a packing step apart); the CUDA binaries are two compiles of the
    * same surface shading. Tests that hold a render with Guiding on to one with Guiding off bit for
    * bit compare inside one pair. */
+  const char *guide_modules = getenv("CYCLES_PHOTON_GUIDE_MODULES");
+  const bool guide_only = (guide_modules != nullptr && atoi(guide_modules) != 0);
+  /* Guiding on: the pair without its code too. The passes of the session's map cache are emitted
+   * without Guiding and count nothing (PhotonCausticsPass::guide_begin_pass()), and code compiled
+   * into a kernel costs the paths that never run it: such a pass took 2 to 4 % longer to trace
+   * in the guided modules and 2 to 7 % longer on the camera side than with Guiding off (M3.7.T3
+   * run 21). PhotonCausticsGPU names the pair before each trace and each render call
+   * ("photon_guide_kernels"). Not under CYCLES_PHOTON_GUIDE_MODULES=1, which keeps every pass of
+   * every render in the guided pair. */
+  use.plain = use.guide && !guide_only;
   if (use.photons && !use.guide) {
-    const char *guide_modules = getenv("CYCLES_PHOTON_GUIDE_MODULES");
-    use.guide = (guide_modules != nullptr && atoi(guide_modules) != 0);
+    use.guide = guide_only;
   }
   /* Volume Caustics: the beam estimate's module, with volume shading for camera paths. */
   use.volume = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME);
@@ -77,6 +87,16 @@ void OptiXDevice::photon_modules_destroy()
     optixModuleDestroy(photon_volume_module);
     photon_volume_module = nullptr;
   }
+  if (photon_plain_module != nullptr) {
+    optixModuleDestroy(photon_plain_module);
+    photon_plain_module = nullptr;
+  }
+  if (photon_lean_plain_module != nullptr) {
+    optixModuleDestroy(photon_lean_plain_module);
+    photon_lean_plain_module = nullptr;
+  }
+  photon_has_plain_kernels = false;
+  photon_plain_kernels = false;
   use_photon_shading = false;
   use_photon_camera = false;
   use_photon_guide = false;
@@ -102,6 +122,16 @@ bool OptiXDevice::photon_modules_read(
     return false;
   }
   if (use.volume && !load_optional_module("kernel_optix_photon_volume", load.volume_ptx_data)) {
+    return false;
+  }
+  /* Guiding: the same two without its code (photon_module_use()). */
+  if (use.plain && use.module && !load_optional_module("kernel_optix_photon", load.plain_ptx_data))
+  {
+    return false;
+  }
+  if (use.plain && use.lean_module &&
+      !load_optional_module("kernel_optix_photon_lean", load.lean_plain_ptx_data))
+  {
     return false;
   }
   return true;
@@ -134,16 +164,31 @@ void OptiXDevice::photon_modules_create(const PhotonModuleUse &use,
     create_optix_module(
         pool, load.module_options, load.volume_ptx_data, photon_volume_module, load.volume_result);
   }
+  if (use.plain && use.module) {
+    create_optix_module(
+        pool, load.module_options, load.plain_ptx_data, photon_plain_module, load.plain_result);
+  }
+  if (use.plain && use.lean_module) {
+    create_optix_module(pool,
+                        load.module_options,
+                        load.lean_plain_ptx_data,
+                        photon_lean_plain_module,
+                        load.lean_plain_result);
+  }
 }
 
 bool OptiXDevice::photon_modules_created(const PhotonModuleLoad &load)
 {
   if (load.result != OPTIX_SUCCESS || load.lean_result != OPTIX_SUCCESS ||
-      load.volume_result != OPTIX_SUCCESS)
+      load.volume_result != OPTIX_SUCCESS || load.plain_result != OPTIX_SUCCESS ||
+      load.lean_plain_result != OPTIX_SUCCESS)
   {
-    const OptixResult result = (load.result != OPTIX_SUCCESS)      ? load.result :
-                               (load.lean_result != OPTIX_SUCCESS) ? load.lean_result :
-                                                                     load.volume_result;
+    const OptixResult result = (load.result != OPTIX_SUCCESS)       ? load.result :
+                               (load.lean_result != OPTIX_SUCCESS)  ? load.lean_result :
+                               (load.plain_result != OPTIX_SUCCESS) ? load.plain_result :
+                               (load.lean_plain_result != OPTIX_SUCCESS) ?
+                                                                      load.lean_plain_result :
+                                                                      load.volume_result;
     set_error(string_printf("Failed to load OptiX photon kernel (%s)", optixGetErrorName(result)));
     return false;
   }
@@ -165,6 +210,22 @@ void OptiXDevice::photon_program_groups(const PhotonModuleUse &use,
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.entryFunctionName =
           "__raygen__kernel_optix_integrator_shade_surface_raytrace_photon";
+    }
+    if (use.plain) {
+      /* Guiding: the same entry points of the modules without its code. */
+      group_descs[PG_RGEN_PHOTON_TRACE_PLAIN].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+      group_descs[PG_RGEN_PHOTON_TRACE_PLAIN].raygen.module = use.full ? photon_plain_module :
+                                                                         photon_lean_plain_module;
+      group_descs[PG_RGEN_PHOTON_TRACE_PLAIN].raygen.entryFunctionName =
+          "__raygen__kernel_optix_integrator_photon_trace";
+      if (use_shader_raytrace) {
+        group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN].kind =
+            OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+        group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN].raygen.module =
+            photon_plain_module;
+        group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN].raygen.entryFunctionName =
+            "__raygen__kernel_optix_integrator_shade_surface_raytrace_photon";
+      }
     }
     if (use.volume) {
       group_descs[PG_RGEN_SHADE_VOLUME_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -202,10 +263,18 @@ bool OptiXDevice::photon_pipelines_create(
    * (OptiXDeviceQueue::enqueue() runs it instead of the shader ray-tracing module's). Both call
    * that module's direct callables for those nodes; other surface shading with the gather is a
    * CUDA kernel of the photon binary. */
-  for (const int pipeline : {int(PIP_PHOTON_TRACE), int(PIP_PHOTON_SHADE)}) {
-    const int raygen = (pipeline == PIP_PHOTON_TRACE) ? PG_RGEN_PHOTON_TRACE :
-                                                        PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON;
-    if (pipeline == PIP_PHOTON_SHADE && !use_shader_raytrace) {
+  for (const int pipeline : {int(PIP_PHOTON_TRACE),
+                             int(PIP_PHOTON_SHADE),
+                             int(PIP_PHOTON_TRACE_PLAIN),
+                             int(PIP_PHOTON_SHADE_PLAIN)})
+  {
+    /* Guiding: the two again from the modules without its code (photon_module_use()). */
+    const bool plain = (pipeline == PIP_PHOTON_TRACE_PLAIN || pipeline == PIP_PHOTON_SHADE_PLAIN);
+    const bool trace = (pipeline == PIP_PHOTON_TRACE || pipeline == PIP_PHOTON_TRACE_PLAIN);
+    const int raygen = trace ? (plain ? PG_RGEN_PHOTON_TRACE_PLAIN : PG_RGEN_PHOTON_TRACE) :
+                               (plain ? PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN :
+                                        PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON);
+    if ((!trace && !use_shader_raytrace) || (plain && !use.plain)) {
       continue;
     }
     vector<OptixProgramGroup> pipeline_groups;
@@ -233,16 +302,19 @@ bool OptiXDevice::photon_pipelines_create(
     const unsigned int dss = use_shader_raytrace ? std::max(stack_size[PG_CALL_SVM_AO].dssDC,
                                                             stack_size[PG_CALL_SVM_BEVEL].dssDC) :
                                                    0;
-    if (pipeline == PIP_PHOTON_TRACE) {
+    if (trace) {
       LOG_INFO << "OptiX: photon trace pipeline with the "
                << (use.full ? "full shader data (the scene's shaders have more than " :
                               "lean shader data (the scene's shaders have at most ")
                << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures)"
-               << (use.guide ? ", the guided module" : "") << ", continuation stack " << css
-               << " bytes";
+               << ((use.guide && !plain) ? ", the guided module" : "")
+               << (plain ? ", the module without Guiding for the passes emitted without it" : "")
+               << ", continuation stack " << css << " bytes";
     }
     else {
-      LOG_INFO << "OptiX: photon shading pipeline, continuation stack " << css << " bytes";
+      LOG_INFO << "OptiX: photon shading pipeline"
+               << (plain ? " without Guiding for the render calls that count nothing" : "")
+               << ", continuation stack " << css << " bytes";
     }
     optix_assert(optixPipelineSetStackSize(
         pipelines[pipeline], 0, dss, css, pipeline_options.usesMotionBlur ? 3 : 2));
@@ -283,9 +355,16 @@ bool OptiXDevice::photon_pipelines_create(
 
   /* The CUDA kernels that order the photon trace's output, build the grid and shade: the
    * binaries with Guiding's code beside the guided modules, else those without it. */
+  if (use.plain && !load_photon_kernels(kernel_features, false)) {
+    return false;
+  }
   if (!load_photon_kernels(kernel_features, use.guide)) {
     return false;
   }
+  /* Guiding: both pairs are loaded, and the guided one is in use until PhotonCausticsGPU names
+   * the other (photon_const_copy_to()). */
+  photon_has_plain_kernels = use.plain;
+  photon_plain_kernels = false;
   /* No photon map, emission or batch until PhotonCausticsGPU sets them, once: they keep their
    * values when the kernels load again (in the viewport). */
   if (!photon_launch_params_set) {
@@ -322,6 +401,24 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
     use_photon_guide = use_photon_shading && size == sizeof(int) &&
                        *static_cast<const int *>(host) != 0 &&
                        kernels.available(DEVICE_KERNEL_PHOTON_GUIDE_CREDIT);
+    return true;
+  }
+  /* Caustic photon pass, Guiding (M3.7.T3 run 21): the pair of modules and binaries of the photon
+   * trace or the render call that follows, an int: 1 those with Guiding's code, 0 those without
+   * it, for passes emitted without Guiding and render calls whose maps take no credits
+   * (PhotonCausticsGPU::use_guide_kernels()). Only a render with Guiding on has both. */
+  if (strcmp(name, "photon_guide_kernels") == 0) {
+    const bool plain = photon_has_plain_kernels && size == sizeof(int) &&
+                       *static_cast<const int *>(host) == 0;
+    if (plain != photon_plain_kernels) {
+      const double start = time_dt();
+      photon_plain_kernels = plain;
+      use_photon_kernels(!plain);
+      LOG_INFO << "Caustic photons (GPU): Guiding: photon kernels "
+               << (plain ? "without Guiding's code from here (passes emitted without it)" :
+                           "with Guiding's code from here")
+               << ", switched in " << (time_dt() - start) * 1e3 << " ms";
+    }
     return true;
   }
   /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA

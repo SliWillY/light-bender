@@ -35,7 +35,10 @@ class CUDADevice : public GPUDevice {
    * M3.IQF) the camera's surface shading with the general gather, for interactive sessions. Each
    * exists without Guiding's code and with it (kernel_photon_guide.cu,
    * kernel_photon_coop_guide.cu; M3.7.T3 run 12): a pair loads when a render first needs it and
-   * stays, and the kernels in use are those of the pair the last load_photon_kernels() asked for.
+   * stays, and the kernels in use are those of the pair the last load_photon_kernels() or
+   * use_photon_kernels() asked for. A render with Guiding on loads both pairs: its passes that are
+   * emitted without Guiding and its render calls that count nothing run the pair without Guiding's
+   * code (M3.7.T3 run 21).
    *
    * Per binary: its module, or null; its copy of kernel_params, which const_copy_to() keeps equal
    * to the main binary's; its pointer to the photon maps of the render call (photon_set_maps());
@@ -95,6 +98,10 @@ class CUDADevice : public GPUDevice {
    * where kernels compile at run time, and make them the photon kernels in use: the binaries
    * with Guiding's code if `guide`, else those without it. Each pair is read once. */
   bool load_photon_kernels(uint64_t kernel_features, bool guide);
+  /* Make a loaded pair the photon kernels in use (no binary is read here). Guiding's own kernels
+   * stay those of the guided binary while it is loaded: they are launched for counted passes
+   * only, whatever pair shades or sorts. */
+  void use_photon_kernels(bool guide);
   /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
   void photon_set_maps(const void *host, size_t size);
   bool load_photon_binary(PhotonBinary &binary, const string &cubin, CUdeviceptr main_kernel_params);

@@ -549,7 +549,7 @@ bool CUDADevice::load_photon_kernels(const uint64_t kernel_features, const bool 
              << (guide ? " (the guided binary)" : "");
   }
   /* The photon kernels in use from here on: this pair's. */
-  kernels.load_photon(this, binary.module, guide);
+  kernels.load_photon(this, binary.module, guide, false);
   kernels.load_photon_coop(this, coop.module);
   if (coop.module && !coop.general_pool_tried) {
     coop.general_pool_tried = true;
@@ -558,6 +558,22 @@ bool CUDADevice::load_photon_kernels(const uint64_t kernel_features, const bool 
   LOG_INFO << "Caustic photons: CUDA photon kernels in use: the binaries "
            << (guide ? "with Guiding's code" : "without Guiding's code");
   return !have_error();
+}
+
+void CUDADevice::use_photon_kernels(const bool guide)
+{
+  const int pair = guide ? PHOTON_BINARY_GUIDE : PHOTON_BINARY_MAIN;
+  const PhotonBinary &binary = photon_binaries_[pair];
+  if (binary.module == nullptr) {
+    return;
+  }
+  CUDAContextScope scope(this);
+  /* The plain pair beside a loaded guided binary keeps that binary's Guiding kernels. */
+  kernels.load_photon(
+      this, binary.module, guide, photon_binaries_[PHOTON_BINARY_GUIDE].module != nullptr);
+  kernels.load_photon_coop(this, photon_binaries_[pair + PHOTON_BINARY_COOP].module);
+  LOG_DEBUG << "Caustic photons: CUDA photon kernels in use: the binaries "
+            << (guide ? "with Guiding's code" : "without Guiding's code");
 }
 
 bool CUDADevice::load_photon_binary(PhotonBinary &binary,

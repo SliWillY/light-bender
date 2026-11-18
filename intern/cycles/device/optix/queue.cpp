@@ -194,9 +194,14 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       /* Light Bender: photon caustics. */
       if (photon_shading) {
-        pipeline = optix_device->pipelines[PIP_PHOTON_SHADE];
+        /* Guiding: from the module without its code where the render call's maps take no
+         * credits (OptiXDevice::photon_plain_kernels). */
+        const bool plain = optix_device->photon_plain_kernels;
+        pipeline = optix_device->pipelines[plain ? PIP_PHOTON_SHADE_PLAIN : PIP_PHOTON_SHADE];
         sbt_params.raygenRecord = sbt_data_ptr +
-                                  PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON * sizeof(SbtRecord);
+                                  (plain ? PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN :
+                                           PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON) *
+                                      sizeof(SbtRecord);
         break;
       }
 #  endif
@@ -205,6 +210,13 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       break;
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
+      /* Guiding: a pass emitted without it is traced by the module without its code
+       * (OptiXDevice::photon_plain_kernels). */
+      if (optix_device->photon_plain_kernels) {
+        pipeline = optix_device->pipelines[PIP_PHOTON_TRACE_PLAIN];
+        sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE_PLAIN * sizeof(SbtRecord);
+        break;
+      }
       pipeline = optix_device->pipelines[PIP_PHOTON_TRACE];
       sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE * sizeof(SbtRecord);
       break;

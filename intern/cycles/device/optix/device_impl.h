@@ -53,6 +53,9 @@ enum {
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON,
   PG_RGEN_SHADE_VOLUME_PHOTON,
   PG_RGEN_PHOTON_BEAM_CHECK,
+  /* Guiding: the first two from the modules without its code (PIP_PHOTON_TRACE_PLAIN). */
+  PG_RGEN_PHOTON_TRACE_PLAIN,
+  PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN,
 #  endif
 
   /* Miss */
@@ -109,13 +112,18 @@ static const int NUM_CALLABLE_PROGRAM_GROUPS = 2;
 /* Light Bender: photon caustics. */
 /* PIP_PHOTON_TRACE: the caustic photon pass's photon trace, in a pipeline of its own so that its
  * stack is set by it alone; PIP_PHOTON_SHADE: its shading with shader ray-tracing nodes;
- * PIP_PHOTON_VOLUME: volume shading with its beam estimate (Volume Caustics). */
+ * PIP_PHOTON_VOLUME: volume shading with its beam estimate (Volume Caustics).
+ * PIP_PHOTON_TRACE_PLAIN, PIP_PHOTON_SHADE_PLAIN: with Guiding on, the first two from the modules
+ * without Guiding's code, for the passes that are emitted without it and the render calls whose
+ * maps take no credits (OptiXDevice::photon_plain_kernels). */
 enum {
   PIP_SHADE,
   PIP_INTERSECT,
   PIP_PHOTON_TRACE,
   PIP_PHOTON_SHADE,
   PIP_PHOTON_VOLUME,
+  PIP_PHOTON_TRACE_PLAIN,
+  PIP_PHOTON_SHADE_PLAIN,
   NUM_PIPELINES
 };
 #  else
@@ -148,6 +156,18 @@ class OptiXDevice : public CUDADevice {
    * the photon binary's credit kernel after each surface shading kernel
    * (PhotonCausticsGPU::use_maps(), OptiXDeviceQueue::enqueue()). */
   bool use_photon_guide = false;
+  /* Guiding (M3.7.T3 run 21): a render with Guiding on emits some passes without it and counts
+   * nothing for them (the passes of the session's map cache, PhotonCausticsPass::
+   * guide_begin_pass()). Such a pass must cost what it costs with Guiding off, so the modules
+   * without Guiding's code are loaded beside the guided ones (photon_has_plain_kernels, their
+   * pipelines PIP_PHOTON_TRACE_PLAIN and PIP_PHOTON_SHADE_PLAIN), and PhotonCausticsGPU names the
+   * pair before each photon trace and each render call (photon_const_copy_to(),
+   * "photon_guide_kernels"): photon_plain_kernels while the plain pair is the one in use, for the
+   * queue's choice of pipeline and, in CUDADevice, of the photon binaries. */
+  OptixModule photon_plain_module = nullptr;
+  OptixModule photon_lean_plain_module = nullptr;
+  bool photon_has_plain_kernels = false;
+  bool photon_plain_kernels = false;
   /* Volume Caustics: the module with the beam estimate, and whether volume shading runs there. */
   OptixModule photon_volume_module = nullptr;
   bool use_photon_volume_shading = false;
@@ -216,6 +236,8 @@ class OptiXDevice : public CUDADevice {
     bool full = false;
     /* Guiding: the modules are their guided copies (kernel_photon_guide.cu). */
     bool guide = false;
+    /* Guiding: the modules without its code are loaded too, for the passes emitted without it. */
+    bool plain = false;
     /* The photon module, the lean photon module, the volume module (Volume Caustics). */
     bool module = false;
     bool lean_module = false;
@@ -226,10 +248,14 @@ class OptiXDevice : public CUDADevice {
     string ptx_data;
     string lean_ptx_data;
     string volume_ptx_data;
+    string plain_ptx_data;
+    string lean_plain_ptx_data;
     OptixModuleCompileOptions module_options = {};
     OptixResult result = OPTIX_SUCCESS;
     OptixResult lean_result = OPTIX_SUCCESS;
     OptixResult volume_result = OPTIX_SUCCESS;
+    OptixResult plain_result = OPTIX_SUCCESS;
+    OptixResult lean_plain_result = OPTIX_SUCCESS;
   };
   static PhotonModuleUse photon_module_use(uint64_t kernel_features,
                                            bool use_osl_shading,

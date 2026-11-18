@@ -714,6 +714,8 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
   device_ptr d_render_buffer = 0;
   int d_work_size = 0;
   const DeviceKernelArguments shade_args(&d_path_index, &d_render_buffer, &d_work_size);
+  /* Guiding: measured with the guided pair, whose stacks are the larger ones. */
+  use_guide_kernels(true);
   /* The free memory after launching `kernel` with no work. */
   const auto free_after_launch = [&](const DeviceKernel kernel,
                                      const DeviceKernelArguments &args) {
@@ -1104,6 +1106,21 @@ static void photon_upload(DeviceQueue *queue, device_vector<T> &v, const T *src,
 size_t PhotonCausticsGPU::guide_cells() const
 {
   return size_t(guide_num_emitters_) * size_t(guide_num_casters_) * PHOTON_GUIDE_CELLS;
+}
+
+void PhotonCausticsGPU::use_guide_kernels(const bool guide)
+{
+  /* Which pair of photon modules and binaries the launches that follow run: those with Guiding's
+   * code, or those without it (OptiXDevice::photon_const_copy_to()). Code compiled into a kernel
+   * costs the paths that never run it, so a pass emitted without Guiding and a render call that
+   * counts nothing run what a render with Guiding off runs, at its cost (M3.7.T3 run 21: the 16
+   * passes of the map cache took 2 to 4 % longer in the guided modules). The device keeps the
+   * last choice and has one pair only with Guiding off. */
+  if (!use_guiding_) {
+    return;
+  }
+  int use_guide = int(guide);
+  device_->const_copy_to("photon_guide_kernels", &use_guide, sizeof(use_guide));
 }
 
 int PhotonCausticsGPU::guide_counted_maps() const
@@ -1519,6 +1536,8 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
   r_num_stored = 0;
   r_output_full = false;
   batch_cancelled_ = false;
+  /* Guiding: the pass's key launches and trace run the pair it needs. */
+  use_guide_kernels(pass_guide_kernels_);
   /* A batch traced again (an image cache miss, a larger output): a cancel check between the two
    * launches (M3.VPF); on a cancel the caller abandons the pass. */
   const auto retry_cancelled = [&]() {
@@ -1723,6 +1742,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   pending_map_params_ = map;
   fast_pending_ = false;
   pass_guide_ = false;
+  pass_guide_kernels_ = false;
   pending_guide_ = false;
   if (emit.pass <= 1) {
     /* A render's first pass (also after a reset) is traced synchronously: its exact count
@@ -1828,6 +1848,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       device_emit.guide_weight = (const float *)guide_weight_.device_pointer;
       device_emit.guide_tables = (const KernelPhotonGuideTable *)guide_tables_.device_pointer;
       pass_guide_ = guide_ensure_arrays(emit, max_batch_paths);
+      /* Emitted from the tables, counted or not: the guided module's trace. */
+      pass_guide_kernels_ = true;
     }
     else {
       device_emit.guide_num_emitters = 0;
@@ -2222,6 +2244,7 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
     group_room_ = room;
     /* Guiding: a group's passes are all counted, or none (one batch, one array of words). */
     group_guide_ = pass_guide_;
+    group_guide_kernels_ = false;
     group_table_size_ = table_size;
     group_photons_base_ = map_photons_used_;
     group_cells_base_ = map_cells_used_;
@@ -2245,6 +2268,8 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
   guide_set_map(map, false, 0);
   guide_map(num_maps_) = GuideMap();
   guide_map(num_maps_).counted = pass_guide_;
+  /* One launch traces the group: the guided module if a pass of it needs it. */
+  group_guide_kernels_ |= pass_guide_kernels_;
   pass.map_index = num_maps_;
   group_.push_back(pass);
   map_photons_used_ += room;
@@ -2267,6 +2292,8 @@ void PhotonCausticsGPU::flush_group()
   const size_t room = group_room_;
   const size_t table_size = group_table_size_;
   const int first_map = group_.front().map_index;
+  /* Guiding: the group's key launch and trace run the pair its passes need. */
+  use_guide_kernels(group_guide_kernels_);
   if (!call_counters_zeroed_) {
     queue_->zero_to_device(call_counters_);
     call_counters_zeroed_ = true;
@@ -4086,6 +4113,9 @@ void PhotonCausticsGPU::use_maps(const int first_sample,
     use_guide |= int(maps_.data()[i].guide_share != nullptr);
   }
   device_->const_copy_to("photon_guide", &use_guide, sizeof(use_guide));
+  /* And its surface shading runs the binaries with Guiding's code only then: a call whose maps
+   * take no credits (the passes of the map cache) shades as a render with Guiding off does. */
+  use_guide_kernels(use_guide != 0);
   /* The maps first: a device_vector has its device pointer from its first copy on. */
   queue_->copy_to_device(maps_);
   KernelPhotonMapsGPU &table = *maps_table_.data();

@@ -476,6 +476,13 @@ class PhotonCausticsGPU {
   /* The pass being traced is counted; the synchronous pass traced last was, with its kept paths,
    * stored photons and emitted paths per table cell, until build_map(). */
   bool pass_guide_ = false;
+  /* The pass, or a pass of the group, is emitted from Guiding's tables or counted: its trace
+   * runs the guided module. Any other pass of a render with Guiding on (the passes of the map
+   * cache) runs the module without Guiding's code, as a render with Guiding off does, and a
+   * render call whose maps take no credits the binaries without it (use_guide_kernels()). */
+  bool pass_guide_kernels_ = false;
+  bool group_guide_kernels_ = false;
+  void use_guide_kernels(bool guide);
   bool pending_guide_ = false;
   int pending_guide_paths_ = 0;
   size_t pending_guide_stored_ = 0;
