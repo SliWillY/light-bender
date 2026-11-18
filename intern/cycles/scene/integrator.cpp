@@ -188,8 +188,9 @@ NODE_DEFINE(Integrator)
               PHOTON_CAUSTICS_CASTERS_ALL);
   SOCKET_FLOAT(photon_caustics_intensity, "Photon Caustics Intensity", 1.0f);
   SOCKET_BOOLEAN(photon_caustics_volume, "Photon Caustics Volume", false);
-  /* Guiding (M3.7.T3, D101): photon emission learns where its photons are seen. */
-  SOCKET_BOOLEAN(photon_caustics_guiding, "Photon Caustics Guiding", false);
+  /* Guiding (M3.7.T3, D101): photon emission learns where its photons are seen. On by default
+   * (D105), as the add-on's property: it acts only while photons render. */
+  SOCKET_BOOLEAN(photon_caustics_guiding, "Photon Caustics Guiding", true);
   /* Glossy Threshold (M3.T8-C, D68 A): the roughness T of the photon pass's threshold. */
   SOCKET_FLOAT(photon_caustics_glossy_threshold,
                "Photon Caustics Glossy Threshold",

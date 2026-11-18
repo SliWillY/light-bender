@@ -826,13 +826,14 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=False,
     )
 
-    # M3.7.T3 (D101): photon emission learns where its photons are seen.
+    # M3.7.T3 (D101): photon emission learns where its photons are seen. On by default (D105); the socket
+    # default in scene/integrator.cpp says the same.
     photon_caustics_guiding: BoolProperty(
         name="Guiding",
         description="Learn during the render where photons reach the picture and send more of them "
         "there, for cleaner caustics in the same render time",
         update=update_photon_caustics,
-        default=False,
+        default=True,
     )
 
     # M3.T8-C (D68 A): the roughness threshold T of the photon pass. Its floor, 0.14, is the sharp-lobe
