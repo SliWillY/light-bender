@@ -70,29 +70,34 @@ size_t PathTrace::photon_caustics_denoiser_room()
  * buffers' growth. */
 #define PHOTON_CPU_PEAK_BYTES_PER_PHOTON 192
 
-/* The most photons one CPU photon pass keeps (PathTraceWorkCPU::trace_photons()): what half of
- * the free host memory holds, beside the photon memory held already (`held_bytes`, which the next
- * pass reuses), so that a pass of up to 2^30 paths can't take all of it. At least what one chunk
- * of the trace can store. CYCLES_PHOTON_CPU_MEMORY sets a budget in MB instead (a debug setting,
- * as CYCLES_PHOTON_GPU_MEMORY on the GPU). With Guiding a photon also has its word, in the pass's
- * buffer and in the map. */
-static size_t photon_cpu_max_stored(const size_t held_bytes, const bool guiding)
+/* The host memory a CPU photon pass may keep photons in (PathTraceWorkCPU::trace_photons()): half
+ * of the free host memory, beside the photon memory held already (`held_bytes`, which the next
+ * pass reuses), so that a pass of up to 2^30 paths can't take all of it. Read once per render
+ * call. CYCLES_PHOTON_CPU_MEMORY sets a budget in MB instead (a debug setting, as
+ * CYCLES_PHOTON_GPU_MEMORY on the GPU). */
+static size_t photon_cpu_budget(const size_t held_bytes)
 {
-  size_t budget;
   if (const char *budget_mb = getenv("CYCLES_PHOTON_CPU_MEMORY")) {
-    budget = size_t(std::max(atoll(budget_mb), 1LL)) << 20;
+    return size_t(std::max(atoll(budget_mb), 1LL)) << 20;
   }
-  else {
-    size_t available = system_available_ram();
-    if (available == 0) {
-      available = system_physical_ram() / 2;
-    }
-    budget = available / 2 + held_bytes;
+  size_t available = system_available_ram();
+  if (available == 0) {
+    available = system_physical_ram() / 2;
   }
+  return available / 2 + held_bytes;
+}
+
+/* The most photons one CPU photon pass keeps in `budget`: at least what one chunk of the trace
+ * can store. A photon of a pass that counts Guiding's emission (`words`) also has its word, in the
+ * pass's buffer and in the map; a pass without words keeps as many photons as with Guiding off
+ * (M3.7.T3F, review R-1 m2: the word's bytes on every pass of a guided render kept fewer photons
+ * in the uncounted passes, under a binding budget). */
+static size_t photon_cpu_max_stored(const size_t budget, const bool words)
+{
   const size_t min_photons = size_t(1024) *
                              (PHOTON_MAX_STORED_PER_PATH + PHOTON_MAX_VOLUME_STORED_PER_PATH);
   const size_t bytes_per_photon = PHOTON_CPU_PEAK_BYTES_PER_PHOTON +
-                                  (guiding ? 2 * sizeof(uint) : 0);
+                                  (words ? 2 * sizeof(uint) : 0);
   return std::max(budget / bytes_per_photon, min_photons);
 }
 
@@ -974,17 +979,20 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   }
 
   /* On the CPU a pass keeps at most the photons the host memory for photons holds. */
-  const size_t max_cpu_photons = map_on_device ?
-                                     0 :
-                                     photon_cpu_max_stored(
-                                         photon_caustics_buffer_.capacity() *
-                                                 sizeof(KernelPhoton) +
-                                             photon_caustics_guide_words_.capacity() *
-                                                 sizeof(uint) +
-                                             photon_caustics_pass_.memory_size(),
-                                         photon_caustics_params_.use_guiding);
+  const size_t cpu_photon_budget = map_on_device ?
+                                       0 :
+                                       photon_cpu_budget(photon_caustics_buffer_.capacity() *
+                                                             sizeof(KernelPhoton) +
+                                                         photon_caustics_guide_words_.capacity() *
+                                                             sizeof(uint) +
+                                                         photon_caustics_pass_.memory_size());
   if (!map_on_device) {
-    LOG_DEBUG << "Caustic photons: at most " << max_cpu_photons << " photons kept per pass";
+    LOG_DEBUG << "Caustic photons: at most " << photon_cpu_max_stored(cpu_photon_budget, false)
+              << " photons kept per pass"
+              << (photon_caustics_params_.use_guiding ?
+                      ", " + std::to_string(photon_cpu_max_stored(cpu_photon_budget, true)) +
+                          " in a pass that counts Guiding's emission" :
+                      string());
   }
   for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
@@ -1103,6 +1111,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     else if (photon_caustics_guide_words_.capacity() != 0) {
       photon_caustics_guide_words_ = vector<uint>();
     }
+    const size_t max_cpu_photons = photon_cpu_max_stored(cpu_photon_budget,
+                                                         guide_words != nullptr);
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
     int paths_kept = trace_paths;

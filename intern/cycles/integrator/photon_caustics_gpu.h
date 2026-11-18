@@ -54,9 +54,11 @@ class PhotonCausticsGPU {
    * full one (KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES). Call before the integrator states
    * are allocated; later calls do nothing (the arrays grow by need while passes are traced).
    * reservation_holds(): whether the reservation serves such passes (up to twice the paths
-   * reserved, no pipeline it didn't claim the launch memory of). */
+   * reserved, no pipeline it didn't claim the launch memory of, and Guiding as reserved: its
+   * words are in the reservation's bytes per photon, M3.7.T3F, review R-2 m2). */
   void reserve(int num_paths, bool shade_raytrace, bool volume, bool full);
-  bool reservation_holds(int num_paths, bool shade_raytrace, bool volume, bool full) const;
+  bool reservation_holds(
+      int num_paths, bool shade_raytrace, bool volume, bool full, bool guiding) const;
 
   /* Trace pass `emit` of `num_paths` photon paths, in batches of at most `max_batch_paths` (the
    * integrator states, which the trace uses as scratch), keeping its photons for build_map() with
@@ -589,6 +591,7 @@ class PhotonCausticsGPU {
   bool reserved_raytrace_ = false;
   bool reserved_volume_ = false;
   bool reserved_full_ = false;
+  bool reserved_guiding_ = false;
 
   /* The pass's photons in path order, and the grid sort's keys and values. */
   device_only_memory<KernelPhotonGPU> pass_photons_;

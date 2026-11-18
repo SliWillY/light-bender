@@ -392,6 +392,10 @@ size_t PhotonCausticsGPU::sort_histogram_entries(const size_t capacity) const
          1;
 }
 
+/* With Guiding the arrays' bytes count the photons' words, beside the records of the pass arrays
+ * and of the map memory (pass_words_, map_words_: guide_ensure_arrays(), guide_gather_words()), as
+ * the reservation does (pass_bytes_per_photon()), so that a growth leaves room for them (M3.7.T3F,
+ * review R-2 m2). */
 size_t PhotonCausticsGPU::pass_arrays_bytes(const size_t capacity) const
 {
   size_t bytes = capacity * (sizeof(KernelPhotonGPU) + 4 * sizeof(uint)) +
@@ -400,15 +404,19 @@ size_t PhotonCausticsGPU::pass_arrays_bytes(const size_t capacity) const
     bytes += capacity * sizeof(KernelPhotonGPU) +
              (photon_grid_table_size(capacity) + 1) * sizeof(uint);
   }
+  if (use_guiding_) {
+    bytes += capacity * sizeof(uint) * (num_maps_ == 0 ? 2 : 1);
+  }
   return bytes;
 }
 
 size_t PhotonCausticsGPU::pass_arrays_memory()
 {
   size_t bytes = pass_photons_.memory_size() + keys_.memory_size() + keys_b_.memory_size() +
-                 values_.memory_size() + values_b_.memory_size() + histogram_.memory_size();
+                 values_.memory_size() + values_b_.memory_size() + histogram_.memory_size() +
+                 pass_words_.memory_size();
   if (num_maps_ == 0) {
-    bytes += map_photons_.memory_size() + map_cells_.memory_size();
+    bytes += map_photons_.memory_size() + map_cells_.memory_size() + map_words_.memory_size();
   }
   return bytes;
 }
@@ -430,6 +438,11 @@ size_t PhotonCausticsGPU::pass_arrays_growth(const size_t capacity) const
      * (alloc_map_memory_for()). */
     bytes += growth(map_photons_, capacity, sizeof(KernelPhotonGPU)) +
              growth(map_cells_, photon_grid_table_size(capacity) + 1, sizeof(uint));
+  }
+  if (use_guiding_) {
+    /* The words, grown where a pass is counted (guide_ensure_arrays()). */
+    bytes += growth(pass_words_, capacity, sizeof(uint)) +
+             (num_maps_ == 0 ? growth(map_words_, capacity, sizeof(uint)) : size_t(0));
   }
   return bytes;
 }
@@ -541,6 +554,9 @@ bool PhotonCausticsGPU::fit_pass_arrays()
         bytes += max(capacity, growth_floor_map_photons_) * sizeof(KernelPhotonGPU) +
                  max(photon_grid_table_size(capacity) + 1, growth_floor_map_cells_) *
                      sizeof(uint);
+        if (use_guiding_) {
+          bytes += (max(capacity, growth_floor_map_photons_) - capacity) * sizeof(uint);
+        }
       }
       return bytes;
     };
@@ -586,6 +602,14 @@ bool PhotonCausticsGPU::resize_pass_arrays(size_t capacity)
     map_cells_.alloc_to_device(max(photon_grid_table_size(capacity) + 1, growth_floor_map_cells_),
                                true);
   }
+  /* Guiding's words, counted with the arrays (pass_arrays_memory()): no larger than the arrays
+   * they follow; grown again where a pass is counted (guide_ensure_arrays()). */
+  if (pass_words_.data_size > capacity_) {
+    pass_words_.alloc_to_device(capacity_, true);
+  }
+  if (num_maps_ == 0 && map_words_.data_size > map_photons_.data_size) {
+    map_words_.alloc_to_device(map_photons_.data_size, true);
+  }
   return !device_->have_error();
 }
 
@@ -601,7 +625,10 @@ bool PhotonCausticsGPU::alloc_map_memory_for(const size_t capacity, const bool f
 {
   DCHECK(num_maps_ == 0);
   const size_t cells = photon_grid_table_size(capacity) + 1;
-  const size_t map_bytes = capacity * sizeof(KernelPhotonGPU) + cells * sizeof(uint);
+  /* With Guiding a map's photons have their words too (guide_gather_words()). */
+  const size_t words_each = use_guiding_ ? sizeof(uint) : 0;
+  const size_t map_bytes = capacity * (sizeof(KernelPhotonGPU) + words_each) +
+                           cells * sizeof(uint);
   for (size_t num_maps = std::clamp(map_budget_ / map_bytes, size_t(1), size_t(max_maps()));
        num_maps > 0;
        num_maps--)
@@ -620,7 +647,11 @@ bool PhotonCausticsGPU::alloc_map_memory_for(const size_t capacity, const bool f
     if (growth == 0) {
       return true;
     }
-    if (device_has_memory(growth)) {
+    /* The words grow with the records they follow, where a pass is counted. */
+    const size_t words_growth = (num_photons > map_words_.data_size) ?
+                                    (num_photons - map_words_.data_size) * words_each :
+                                    0;
+    if (device_has_memory(growth + words_growth)) {
       return alloc_map_memory(num_photons, num_cells);
     }
   }
@@ -871,12 +902,17 @@ size_t PhotonCausticsGPU::batch_bytes_per_photon()
 bool PhotonCausticsGPU::reservation_holds(const int num_paths,
                                           const bool shade_raytrace,
                                           const bool volume,
-                                          const bool full) const
+                                          const bool full,
+                                          const bool guiding) const
 {
-  /* A lower count keeps the memory: no thrashing while Photons is dragged. */
+  /* A lower count keeps the memory: no thrashing while Photons is dragged. Guiding as reserved:
+   * its words are in pass_bytes_per_photon(), so a reservation made with Guiding keeps fewer
+   * photons than one made without it, and one made without it has no room for the words; a
+   * toggle reserves again, and the guide arrays go with the old memory (M3.7.T3F, review R-2 m2:
+   * Guiding turned off in a viewport session kept the guided reservation's capacity and arrays). */
   return int64_t(num_paths) <= 2 * int64_t(reserved_paths_) &&
          (!shade_raytrace || reserved_raytrace_) && (!volume || reserved_volume_) &&
-         full == reserved_full_;
+         full == reserved_full_ && guiding == reserved_guiding_;
 }
 
 void PhotonCausticsGPU::reserve(const int num_paths,
@@ -891,6 +927,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
   reserved_raytrace_ = shade_raytrace;
   reserved_volume_ = volume;
   reserved_full_ = full;
+  reserved_guiding_ = use_guiding_;
   /* The photon kernels' stack and local memory first, so that the free memory below and the
    * integrator states after it leave them out. */
   reserve_launch_memory(shade_raytrace, volume);

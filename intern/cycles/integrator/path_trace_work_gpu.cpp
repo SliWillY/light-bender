@@ -1437,7 +1437,9 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
   const bool shade_raytrace = (features & KERNEL_FEATURE_NODE_RAYTRACE) != 0;
   const bool volume = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME) != 0;
   const bool full = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_FULL_CLOSURES) != 0;
-  if (photon_caustics_ && photon_caustics_->reservation_holds(num_paths, shade_raytrace, volume, full))
+  const bool guiding = (features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE) != 0;
+  if (photon_caustics_ &&
+      photon_caustics_->reservation_holds(num_paths, shade_raytrace, volume, full, guiding))
   {
     if (!volume) {
       photon_caustics_->volume_off();
@@ -1451,7 +1453,7 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
                                     "photon memory reserved")
              << " for " << num_paths << " photon paths per pass"
              << (volume ? ", Volume Caustics" : "") << (full ? ", the full photon trace" : "")
-             << ", and the integrator states sized again";
+             << (guiding ? ", Guiding" : "") << ", and the integrator states sized again";
     if (photon_caustics_) {
       photon_launch_room_needed_ |= photon_caustics_->launch_room_needed();
     }
@@ -1462,7 +1464,7 @@ void PathTraceWorkGPU::photon_reserve(const int num_paths)
       device_, queue_.get(), photon_launch_room_needed_);
   photon_caustics_->set_denoiser_room(photon_denoiser_room_);
   photon_caustics_->set_volume_slots(photon_volume_slots_);
-  photon_caustics_->set_use_guiding((features & KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE) != 0);
+  photon_caustics_->set_use_guiding(guiding);
   photon_caustics_->reserve(num_paths, shade_raytrace, volume, full);
 }
 
