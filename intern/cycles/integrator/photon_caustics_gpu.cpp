@@ -2516,18 +2516,27 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
   /* The call's one read-back. */
   const double start = time_dt();
   queue_->copy_from_device(call_counters_);
-  /* Guiding: the emitted paths of the counted passes, with the same read-back. */
   bool guide_fast = false;
   for (const FastMap &fast : fast_maps_) {
     guide_fast |= fast.guide;
-  }
-  if (guide_fast) {
-    queue_->copy_from_device(guide_emitted_);
   }
   if (!queue_->synchronize()) {
     fast_maps_.clear();
     guide_maps_.clear();
     return 0;
+  }
+  if (guide_fast) {
+    /* Guiding: the emitted paths of the counted passes, only the blocks of the call's maps (the
+     * array holds max_maps() blocks of the tables' cells: up to 16 MiB at the table cap where a
+     * call has a few maps, M3.7.T3F, review R-2 m3). The device's copy runs outside the queue's
+     * stream, after the synchronization above. */
+    const size_t num = std::min(size_t(num_maps_) * guide_cells(), guide_emitted_.size());
+    guide_emitted_.copy_from_device(0, 1, num);
+    if (device_->have_error()) {
+      fast_maps_.clear();
+      guide_maps_.clear();
+      return 0;
+    }
   }
   const uint *counters = call_counters_.data();
   const auto block = [counters](const int index) {
