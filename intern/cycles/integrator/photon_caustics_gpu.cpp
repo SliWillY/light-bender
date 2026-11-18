@@ -2542,6 +2542,10 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
      * stream, after the synchronization above. */
     const size_t num = std::min(size_t(num_maps_) * guide_cells(), guide_emitted_.size());
     guide_emitted_.copy_from_device(0, 1, num);
+    /* For the memory stage's read-back row (M3.7.T3F): num_maps_ x cells x 4 bytes. */
+    LOG_DEBUG << "Caustic photons (GPU): Guiding: the emitted paths of " << num_maps_
+              << " maps read back, " << num * sizeof(uint) << " bytes (" << guide_cells()
+              << " cells a map; the array holds " << guide_emitted_.size() << " cells)";
     if (device_->have_error()) {
       fast_maps_.clear();
       guide_maps_.clear();
