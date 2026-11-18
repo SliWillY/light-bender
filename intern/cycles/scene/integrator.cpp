@@ -708,7 +708,11 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.radius = photon_caustics_radius;
   params.casters_selected = (photon_caustics_casters == PHOTON_CAUSTICS_CASTERS_SELECTED);
   params.intensity = max(photon_caustics_intensity, 0.0f);
-  params.use_guiding = photon_caustics_guiding;
+  /* On the GPU Guiding also needs its own binary and modules (M3.7.T3F): without them the photon
+   * pass renders unguided, and the device logs why. */
+  params.use_guiding = photon_caustics_guiding &&
+                       !(params.use && device->info.type == DEVICE_OPTIX &&
+                         !device->has_photon_guide_kernels());
   /* The roughness threshold (M3.T8), off while surface Path Guiding is on (M3.T8-B, the Lead's
    * call): with guiding the threshold counts part of the caustic twice (row t8guide, caustic +5.8%),
    * without it guided renders match path tracing. Decided from the settings that turn guiding on

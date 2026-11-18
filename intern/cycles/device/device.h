@@ -224,6 +224,14 @@ class Device {
     return false;
   }
 
+  /* Guiding of the caustic photon pass on this GPU (M3.7.T3F): whether the build also has its
+   * kernels (OptiXDevice: the guided CUDA binary and OptiX modules). Without them photons render
+   * unguided there. Logs the reason once if not. */
+  virtual bool has_photon_guide_kernels() const
+  {
+    return false;
+  }
+
   /* Time slabs of the caustic photon pass (M3.6.T3 item 7): whether the device can start camera
    * paths in the slab of their photon map. The CPU kernel always can; OptiXDevice needs the photon
    * binary's camera kernel. Without it the frame renders without slabs, photons and camera alike

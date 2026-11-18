@@ -439,6 +439,30 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
   return false;
 }
 
+/* Whether the build has a photon CUDA binary named NAME (kernel_photon, kernel_photon_guide) for a
+ * card of compute capability MAJOR.MINOR, found as CUDADevice::compile_kernel() searches for the
+ * closest binary or PTX. */
+static bool photon_cuda_binary_found(const char *name, const int major, const int minor)
+{
+  bool found = false;
+  for (int cubin_minor = minor; cubin_minor >= 0 && !found; cubin_minor--) {
+    found = path_exists(
+        path_get(string_printf("lib/%s_sm_%d%d.cubin.zst", name, major, cubin_minor)));
+  }
+  for (int ptx_major = major, ptx_minor = minor; ptx_major >= 5 && !found;) {
+    found = path_exists(
+        path_get(string_printf("lib/%s_compute_%d%d.ptx.zst", name, ptx_major, ptx_minor)));
+    if (ptx_minor > 0) {
+      ptx_minor--;
+    }
+    else {
+      ptx_major--;
+      ptx_minor = 9;
+    }
+  }
+  return found;
+}
+
 string OptiXDevice::photon_kernels_missing_reason(const int cuda_device)
 {
   int major = 0;
@@ -455,31 +479,14 @@ string OptiXDevice::photon_kernels_missing_reason(const int cuda_device)
   else if (!DebugFlags().cuda.adaptive_compile && have_precompiled_kernels()) {
     /* The build's kernels, found as loading finds them: the photon pass's CUDA binary as
      * CUDADevice::compile_kernel() searches for the closest binary or PTX, its OptiX modules as
-     * load_kernels() does. Without them loading would fail, so the pass is off instead. */
-    bool found = false;
-    for (int cubin_minor = minor; cubin_minor >= 0 && !found; cubin_minor--) {
-      found = path_exists(
-          path_get(string_printf("lib/kernel_photon_sm_%d%d.cubin.zst", major, cubin_minor)));
-    }
-    for (int ptx_major = major, ptx_minor = minor; ptx_major >= 5 && !found;) {
-      found = path_exists(path_get(
-          string_printf("lib/kernel_photon_compute_%d%d.ptx.zst", ptx_major, ptx_minor)));
-      if (ptx_minor > 0) {
-        ptx_minor--;
-      }
-      else {
-        ptx_major--;
-        ptx_minor = 9;
-      }
-    }
-    if (!found) {
+     * load_kernels() does. Without them loading would fail, so the pass is off instead. Guiding's
+     * binary and modules are asked for apart (photon_guide_kernels_missing_reason()). */
+    if (!photon_cuda_binary_found("kernel_photon", major, minor)) {
       reason = string_printf(
           "the build has no photon kernels for compute capability %d.%d", major, minor);
     }
     else if (path_file_size(path_get("lib/kernel_optix_photon.ptx.zst")) == -1 ||
-             path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1 ||
-             path_file_size(path_get("lib/kernel_optix_photon_guide.ptx.zst")) == -1 ||
-             path_file_size(path_get("lib/kernel_optix_photon_lean_guide.ptx.zst")) == -1)
+             path_file_size(path_get("lib/kernel_optix_photon_lean.ptx.zst")) == -1)
     {
       reason = "the build has no OptiX photon modules";
     }
@@ -487,6 +494,32 @@ string OptiXDevice::photon_kernels_missing_reason(const int cuda_device)
   /* Otherwise Cycles compiles its kernels at run time, and the photon pass's with them. The
    * photon volume module is needed with Volume Caustics only (has_photon_volume_kernels()). */
   return reason;
+}
+
+string OptiXDevice::photon_guide_kernels_missing_reason(const int cuda_device)
+{
+  /* A render with Guiding on loads the guided CUDA binary (CUDADevice::load_photon_kernels()) and
+   * the guided OptiX modules (load_kernels()) beside the plain ones. A build or an install without
+   * them (a copy step that missed the new files, an arch list that dropped one) would fail every
+   * guided render, Guiding's default included (D105), so Guiding is off there instead and the
+   * photon pass renders unguided. The coop binaries stay optional, as for the plain pair. */
+  if (DebugFlags().cuda.adaptive_compile || !have_precompiled_kernels()) {
+    return "";
+  }
+  int major = 0;
+  int minor = 0;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuda_device);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuda_device);
+  if (!photon_cuda_binary_found("kernel_photon_guide", major, minor)) {
+    return string_printf(
+        "the build has no guided photon kernels for compute capability %d.%d", major, minor);
+  }
+  if (path_file_size(path_get("lib/kernel_optix_photon_guide.ptx.zst")) == -1 ||
+      path_file_size(path_get("lib/kernel_optix_photon_lean_guide.ptx.zst")) == -1)
+  {
+    return "the build has no guided OptiX photon modules";
+  }
+  return "";
 }
 
 bool OptiXDevice::has_photon_caustics_kernels() const
@@ -523,6 +556,23 @@ bool OptiXDevice::has_photon_volume_kernels() const
     }
   });
   return photon_volume_kernels_available_;
+}
+
+bool OptiXDevice::has_photon_guide_kernels() const
+{
+  if (!has_photon_caustics_kernels()) {
+    return false;
+  }
+  /* Once per device, at the first scene that asks for Guiding. */
+  std::call_once(photon_guide_kernels_once_, [this]() {
+    const string reason = photon_guide_kernels_missing_reason(cuDevId);
+    photon_guide_kernels_available_ = reason.empty();
+    if (!photon_guide_kernels_available_) {
+      LOG_WARNING << "Caustic photons: Guiding off on " << info.description << " (" << reason
+                  << "); photons render unguided there";
+    }
+  });
+  return photon_guide_kernels_available_;
 }
 
 bool OptiXDevice::has_photon_camera_kernel() const
