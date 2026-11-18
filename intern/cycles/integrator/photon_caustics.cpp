@@ -1817,12 +1817,19 @@ void PhotonCausticsPass::guide_update()
    * interval's is the unguided one. */
   const double yield = (g.interval_traced > 0.0) ? g.interval_stored / g.interval_traced : 0.0;
   const float old_keep = g.keep;
+  /* The term answers trained emission: where no emitter has trained its tables (a lamp inside its
+   * casters' bounds, a world alone), it would thin the paths on the noise of the yield alone, and
+   * every path is traced instead (M3.7.T3F, review R-1 m3). */
+  bool any_trained = false;
+  for (int e = 0; e < E; e++) {
+    any_trained |= g.trained[e] != 0;
+  }
   if (g.yield0 < 0.0) {
     if (yield > 0.0) {
       g.yield0 = yield;
     }
   }
-  else if (settings.train && settings.keep_w > 0.0f && yield > 0.0) {
+  else if (settings.train && settings.keep_w > 0.0f && yield > 0.0 && any_trained) {
     const double w = double(settings.keep_w);
     g.keep = float(min(max((1.0 + w * g.yield0) / (1.0 + w * yield), 0.05), 1.0));
   }
