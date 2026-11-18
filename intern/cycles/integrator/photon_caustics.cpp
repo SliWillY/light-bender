@@ -1275,16 +1275,14 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                        exact_floor * double(power.size() - num_floor);
   const double uniform = 1.0 / double(max(num_floor, size_t(1)));
   vector<double> pick(power.size());
+  /* Each emitter's floor, for Guiding's learned pick (guide_update()). */
+  vector<double> floors(power.size());
   double raised = 0.0;
   double rest = 0.0;
   for (size_t i = 0; i < power.size(); i++) {
     pick[i] = share * (power[i] / total);
-    if (!exact[i]) {
-      pick[i] += 0.1 * uniform;
-    }
-    else {
-      pick[i] += exact_floor;
-    }
+    floors[i] = exact[i] ? exact_floor : 0.1 * uniform;
+    pick[i] += floors[i];
     if (exact[i] && pick[i] < PHOTON_PICK_MINIMUM) {
       raised += PHOTON_PICK_MINIMUM;
     }
@@ -1297,8 +1295,9 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   double sum = 0.0;
   for (size_t i = 0; i < power.size(); i++) {
     if (raised > 0.0) {
-      pick[i] = (exact[i] && pick[i] < PHOTON_PICK_MINIMUM) ? PHOTON_PICK_MINIMUM :
-                                                              pick[i] * ((1.0 - raised) / rest);
+      const bool raise = exact[i] && pick[i] < PHOTON_PICK_MINIMUM;
+      pick[i] = raise ? PHOTON_PICK_MINIMUM : pick[i] * ((1.0 - raised) / rest);
+      floors[i] = raise ? PHOTON_PICK_MINIMUM : floors[i] * ((1.0 - raised) / rest);
     }
     sum += pick[i];
     light_cdf_[i + 1] = float(sum);
@@ -1311,6 +1310,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
    * works come through here again). */
   guide_base_cdf_ = light_cdf_;
   guide_base_aim_ = light_aim_probability_;
+  guide_base_floor_ = std::move(floors);
   guide_apply();
 
   light_volume_init_.assign(light_ids_.size(), 0);
@@ -1365,10 +1365,9 @@ struct PhotonGuideSettings {
   /* CYCLES_PHOTON_GUIDE_AIM_MIN, _AIM_MAX: the learned aim share's bounds. */
   float aim_min = 0.05f;
   float aim_max = 0.95f;
-  /* CYCLES_PHOTON_GUIDE_PICK_BASE, _PICK_UNIFORM: the flux pick's and the uniform floor's parts
-   * of the learned pick. */
+  /* CYCLES_PHOTON_GUIDE_PICK_BASE: the flux pick's part of the learned pick, over the unguided
+   * pick's floors (guide_update()). */
   float pick_base = 0.2f;
-  float pick_uniform = 0.1f;
   /* CYCLES_PHOTON_GUIDE_MIN_EVENTS: the credits an emitter needs before it trains. */
   double min_events = 2000.0;
   /* CYCLES_PHOTON_GUIDE_LOG=1: a line per emitter at each update, on stdout. */
@@ -1395,7 +1394,6 @@ static const PhotonGuideSettings &photon_guide_settings()
     s.aim_min = float(number("CYCLES_PHOTON_GUIDE_AIM_MIN", s.aim_min));
     s.aim_max = float(number("CYCLES_PHOTON_GUIDE_AIM_MAX", s.aim_max));
     s.pick_base = float(number("CYCLES_PHOTON_GUIDE_PICK_BASE", s.pick_base));
-    s.pick_uniform = float(number("CYCLES_PHOTON_GUIDE_PICK_UNIFORM", s.pick_uniform));
     s.min_events = number("CYCLES_PHOTON_GUIDE_MIN_EVENTS", s.min_events);
     s.log = number("CYCLES_PHOTON_GUIDE_LOG", 0.0) != 0.0;
     s.max_tables = clamp(
@@ -1756,40 +1754,57 @@ void PhotonCausticsPass::guide_update()
     }
   }
 
-  /* The pick: in proportion to the root of each emitter's second moment at pick probability one,
-   * mixed with the flux pick and a uniform floor over the emitters that emit. Only where every
-   * emitter is guided (each is then its own light: g.light[e] == e); the flux pick otherwise. */
+  /* The pick: each emitter keeps its floor of the unguided pick (update_lights(): F / N for an
+   * exact emitter, D86 B; 0.1 / M for the others), and the rest is shared between the flux pick
+   * (pick_base) and the learned pick, in proportion to the root of each emitter's second moment at
+   * pick probability one (T2's design: 0.2 flux + 0.8 learned). So no emitter gets less than its
+   * unguided floor, and an exact emitter that brings nothing (a near-black world that casts) gets
+   * that floor and no more, as unguided (M3.7.T3F, review R-1 m1: a uniform floor over every
+   * emitter gave such a world about 10x its pick again). Only where every emitter is guided (each
+   * is then its own light: g.light[e] == e); the flux pick otherwise. */
   if (settings.train && settings.learn_pick && E > 1 && size_t(E) == light_ids_.size() &&
-      guide_base_cdf_.size() == size_t(E) + 1)
+      guide_base_cdf_.size() == size_t(E) + 1 && guide_base_floor_.size() == size_t(E))
   {
     double root_sum = 0.0;
-    int num_emitting = 0;
+    double floor_sum = 0.0;
+    double flux_sum = 0.0;
     for (int e = 0; e < E; e++) {
-      root_sum += sqrt(g.m_pick[e]);
-      num_emitting += (guide_base_cdf_[e + 1] > guide_base_cdf_[e]) ? 1 : 0;
+      const double base = double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]);
+      if (base > 0.0) {
+        root_sum += sqrt(g.m_pick[e]);
+        floor_sum += guide_base_floor_[e];
+        flux_sum += max(base - guide_base_floor_[e], 0.0);
+      }
     }
-    if (root_sum > 0.0 && num_emitting > 0) {
+    if (root_sum > 0.0) {
       g.pick.assign(E, 0.0);
+      const double rest = max(1.0 - floor_sum, 0.0);
       double sum = 0.0;
       for (int e = 0; e < E; e++) {
         const double base = double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]);
         if (base > 0.0) {
-          g.pick[e] = double(settings.pick_base) * base +
-                      double(1.0f - settings.pick_base - settings.pick_uniform) *
-                          sqrt(g.m_pick[e]) / root_sum +
-                      double(settings.pick_uniform) / double(num_emitting);
+          const double flux = (flux_sum > 0.0) ?
+                                  max(base - guide_base_floor_[e], 0.0) / flux_sum :
+                                  0.0;
+          const double learned = sqrt(g.m_pick[e]) / root_sum;
+          g.pick[e] = max(guide_base_floor_[e] +
+                              rest * (double(settings.pick_base) * flux +
+                                      double(1.0f - settings.pick_base) * learned),
+                          PHOTON_PICK_MINIMUM);
         }
         sum += g.pick[e];
       }
       for (int e = 0; e < E; e++) {
         g.pick[e] /= sum;
         if (settings.log) {
-          printf("PHOTON_GUIDE after %d passes: emitter %d pick %.4f -> %.4f (flux pick %.4f)\n",
+          printf("PHOTON_GUIDE after %d passes: emitter %d pick %.4f -> %.4f (flux pick %.4f, "
+                 "floor %.4f)\n",
                  done,
                  e,
                  double(light_cdf_[e + 1] - light_cdf_[e]),
                  g.pick[e],
-                 double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]));
+                 double(guide_base_cdf_[e + 1] - guide_base_cdf_[e]),
+                 guide_base_floor_[e]);
         }
       }
     }

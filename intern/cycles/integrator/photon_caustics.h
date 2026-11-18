@@ -616,6 +616,9 @@ class PhotonCausticsPass {
   int guide_kept_passes_ = 0;
   vector<float> guide_base_cdf_;
   vector<float> guide_base_aim_;
+  /* Each emitter's floor in the unguided pick (update_lights(): F / N for exact emitters, 0.1 / M
+   * for the others), which the learned pick keeps (guide_update()). */
+  vector<double> guide_base_floor_;
   /* Whether each emitter may lie inside a volume object (KernelPhotonEmit). */
   vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;
