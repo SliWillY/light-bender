@@ -133,6 +133,23 @@ static size_t photon_grid_table_size(const size_t num_photons)
   return table_size;
 }
 
+/* CYCLES_PHOTON_GUIDE_LOG=1 (M3.7.VF): a line per counted pass with its photons and grid table, on
+ * stdout beside Guiding's update lines; the guiding stage's table check reads them. */
+static void photon_guide_log_table(const int pass, const size_t num_photons, const size_t table_size)
+{
+  static const bool log = []() {
+    const char *value = getenv("CYCLES_PHOTON_GUIDE_LOG");
+    return value != nullptr && atof(value) != 0.0;
+  }();
+  if (log) {
+    printf("PHOTON_GUIDE table: pass %d photons %zu table %zu load %.4f\n",
+           pass,
+           num_photons,
+           table_size,
+           (table_size > 0) ? double(num_photons) / double(table_size) : 0.0);
+  }
+}
+
 static int photon_bits_for(const size_t num_values)
 {
   int bits = 1;
@@ -1357,6 +1374,29 @@ bool PhotonCausticsGPU::guide_pending_counted(const bool to_cache, const size_t 
   return pending_guide_ && !to_cache && num_photons == pending_guide_stored_;
 }
 
+/* Guiding (M3.7.VF): the grid table of a pass of num_paths paths and num_surface surface photons.
+ * Guiding's credit picks a photon among the records a gather visits in slot order, so the table's
+ * size picks the photon. A table sized from the pass's own count (synchronous) or from the fast
+ * path's estimate (fast_ratio_, raised call by call) would make the credits, and the passes emitted
+ * from them, depend on how the passes fall into render calls. A counted pass's table follows the
+ * photons per path of the pass that measured the room after the last reset (synchronous in every
+ * grouping) instead. Any table holds any number of photons (records sorted by slot); its size only
+ * sets the slots' sharing. Passes not counted, kept maps and Volume Caustics (every pass
+ * synchronous) keep their own count's table. */
+size_t PhotonCausticsGPU::counted_table_size(const size_t num_surface,
+                                             const bool counted,
+                                             const int num_paths) const
+{
+  if (!counted || use_volume_ || table_paths_ <= 0 || num_paths <= 0) {
+    return photon_grid_table_size(num_surface);
+  }
+  /* Integer arithmetic, rounded up: 2^30 photons times 10^8 paths holds in 64 bits (D59). */
+  const uint64_t scaled = (uint64_t(table_stored_) * uint64_t(num_paths) + uint64_t(table_paths_) -
+                           1) /
+                          uint64_t(table_paths_);
+  return photon_grid_table_size(size_t(scaled));
+}
+
 /* photon_grid_gather for the pass's words: the surface photons' words in the order of the map's
  * records, at the map's place in the map memory. False without the memory. */
 bool PhotonCausticsGPU::guide_gather_words(const device_ptr d_order, const size_t num_surface)
@@ -1795,6 +1835,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     /* A render's first pass (also after a reset) is traced synchronously: its exact count
      * estimates the room of the passes after it. */
     fast_ratio_ = -1.0;
+    table_stored_ = 0;
+    table_paths_ = 0;
   }
   /* The integrator states are allocated: the room the trace's stack takes is free from here on,
    * and photon memory leaves it free (reserve_launch_memory(), device_has_memory()). */
@@ -1837,6 +1879,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     flush_group();
     if (emit.pass > 1 && guide_emit_changed(emit)) {
       fast_ratio_ = -1.0;
+      table_stored_ = 0;
+      table_paths_ = 0;
     }
   }
   /* Emission parameters, with device pointers. */
@@ -2177,6 +2221,11 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   if (stats.paths_kept == num_paths && max_stored == 0) {
     /* The most photons per path so far, for the room of passes traced without round trips. */
     fast_ratio_ = std::max(fast_ratio_, double(num_stored) / double(num_paths));
+    if (table_paths_ == 0) {
+      /* The pass that measured the room: synchronous in every grouping of passes into calls. */
+      table_stored_ = num_stored;
+      table_paths_ = num_paths;
+    }
   }
   fast_off_next_ = false;
 
@@ -2236,6 +2285,7 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
     batch_limit = std::min(batch_limit, int(path_counts_.data_size));
   }
   if (sync_only || dump || fast_ratio_ < 0.0 || fast_off_next_ || use_volume_ ||
+      (pass_guide_ && table_paths_ == 0) ||
       num_paths > batch_limit || num_maps_ >= max_maps() ||
       num_groups_ >= PHOTON_GPU_FAST_GROUP_BLOCKS)
   {
@@ -2252,7 +2302,19 @@ bool PhotonCausticsGPU::trace_pass_fast(const int num_paths,
     return value ? size_t(std::max(atoll(value), 1LL)) : size_t(0);
   }();
   const size_t room = (debug_room != 0) ? debug_room : margin + 1024;
-  const size_t table_size = photon_grid_table_size(estimate);
+  /* A counted pass's table follows the pass, not the call (counted_table_size()); it is never larger
+   * than the estimate's, since the measuring pass's photons per path are at most fast_ratio_.
+   * CYCLES_PHOTON_GPU_FAST_TABLE=K: these passes' tables 2^K times that (a debug setting, the
+   * negative control of the guiding stage's table check). */
+  static const int debug_table_shift = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_FAST_TABLE");
+    return value ? std::clamp(atoi(value), 0, 8) : 0;
+  }();
+  const size_t table_size = std::min(
+      (pass_guide_ ? counted_table_size(estimate, true, num_paths) :
+                     photon_grid_table_size(estimate))
+          << debug_table_shift,
+      PHOTON_GPU_MAX_TABLE);
   /* A group of n such passes: their paths in one batch, their photons in its output, their rooms
    * in the pass array, their grids in one sort. */
   const auto group_fits = [&](const size_t n) {
@@ -2504,6 +2566,8 @@ void PhotonCausticsGPU::flush_group()
     fast.room = room;
     fast.group = num_groups_;
     fast.guide = group_guide_;
+    fast.pass = group_[j].emit.pass;
+    fast.table_size = group_table_size_;
     fast_maps_.push_back(fast);
   }
   num_groups_++;
@@ -2588,6 +2652,7 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
       guide.num_paths = fast.num_paths;
       guide.num_stored = num_stored;
       guide.emitted.assign(emitted, emitted + cells);
+      photon_guide_log_table(fast.pass, num_stored, fast.table_size);
     }
     stats.num_fast++;
     stats.num_paths += fast.num_paths;
@@ -3779,9 +3844,15 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   /* Whether the map memory has room beside the call's other maps for a map of num_surface surface
    * and num_volume volume photons, the latter's beam acceleration structure built in chunks of
    * `chunk` clusters (0: not even the smallest chunks' build gets the memory). */
+  /* The grid table of such a map in the map memory (counted_table_size()). */
+  const auto table_for = [this](const size_t num_surface, const size_t num_volume) {
+    return counted_table_size(num_surface,
+                              guide_pending_counted(false, num_surface + num_volume),
+                              pending_guide_paths_);
+  };
   const auto map_fits =
-      [this](const size_t num_surface, const size_t num_volume, const int chunk) {
-        const size_t num_cells = (num_surface > 0) ? photon_grid_table_size(num_surface) + 1 : 0;
+      [this, &table_for](const size_t num_surface, const size_t num_volume, const int chunk) {
+        const size_t num_cells = (num_surface > 0) ? table_for(num_surface, num_volume) + 1 : 0;
         return map_photons_used_ + num_surface <= map_photons_.data_size &&
                map_cells_used_ + num_cells <= map_cells_.data_size &&
                map_volume_used_ + num_volume <= map_volume_photons_.data_size &&
@@ -3872,9 +3943,10 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     /* A pass larger than the map memory, after its photon arrays grew while the map memory held
      * the last call's maps: grow it for the maps of this call, as many as its budget allows, if
      * the device has the memory. */
-    const bool surface_fits = map_fits(num_surface, 0, 0) ||
-                              (alloc_map_memory_for(num_surface, false) &&
-                               map_fits(num_surface, 0, 0));
+    const bool surface_fits =
+        map_fits(num_surface, 0, 0) ||
+        (alloc_map_memory_for(std::max(num_surface, table_for(num_surface, 0) / 2), false) &&
+         map_fits(num_surface, 0, 0));
     if (device_->have_error()) {
       return false;
     }
@@ -3976,7 +4048,11 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   const size_t num_photons = pending_photons_;
   const size_t num_volume = pending_volume_;
   const size_t num_surface = num_photons - num_volume;
-  const size_t table_size = (num_surface > 0) ? photon_grid_table_size(num_surface) : 0;
+  const size_t table_size = (num_surface > 0) ? counted_table_size(
+                                                    num_surface,
+                                                    guide_pending_counted(to_cache, num_photons),
+                                                    pending_guide_paths_) :
+                                                0;
   const size_t num_cells = (num_surface > 0) ? table_size + 1 : 0;
   if (!to_cache && num_maps_ == 0 && max_maps() > 1 && !logged_one_map_ && num_photons > 0 &&
       (map_photons_.data_size < 2 * num_surface || map_cells_.data_size < 2 * num_cells ||
@@ -4026,6 +4102,9 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     if (guide_counted && num_surface > 0) {
       /* Guiding: the words beside the records, before the volume build takes the order. */
       guide_counted = guide_gather_words(d_order, num_surface);
+    }
+    if (guide_counted) {
+      photon_guide_log_table(int(pending_emit_.pass), num_surface, table_size);
     }
     if (num_volume > 0 && !drop_volume) {
       build_volume(d_order, order_in_b, num_surface, num_volume, d_volume_out, map);

@@ -692,6 +692,9 @@ class PhotonCausticsGPU {
   };
   struct FastMap {
     int map_index = 0;
+    /* The pass and its grid table (the guide log's table lines). */
+    int pass = 0;
+    size_t table_size = 0;
     int num_paths = 0;
     size_t room = 0;
     int group = 0;
@@ -712,6 +715,12 @@ class PhotonCausticsGPU {
   int num_groups_ = 0;
   vector<FastMap> fast_maps_;
   double fast_ratio_ = -1.0;
+  /* Guiding (M3.7.VF): the stored photons and paths of the pass that measured the room after the
+   * last reset (0 paths: none yet), which size a counted pass's grid table
+   * (counted_table_size()). */
+  size_t table_stored_ = 0;
+  int table_paths_ = 0;
+  size_t counted_table_size(size_t num_surface, bool counted, int num_paths) const;
   bool fast_off_next_ = false;
   double fast_enqueue_time_ = 0.0;
   device_only_memory<uint> path_counts_;
