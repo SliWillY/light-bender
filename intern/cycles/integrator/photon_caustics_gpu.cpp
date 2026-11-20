@@ -4233,11 +4233,39 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
      * memory holds, traced once more, scaled to the pass (decision D52: cap, and the render goes
      * on); without room for any, or still too many, the pass's light is lost (logged). */
     const size_t fitting_surface = map_photons_fitting();
+    double share = (num_surface > 0) ?
+                       std::min(double(fitting_surface) / double(num_surface), 1.0) :
+                       0.0;
+    /* A counted pass's map takes the rule's table (counted_table_size()), which follows the paths
+     * kept and the measuring pass's photons per path, not the photons kept: the retrace keeps no
+     * more paths than leave the rule's table within the map memory's cells too. Sized by the
+     * photons' own table alone, a pass with fewer photons a path than the measuring pass was
+     * traced again to a table that still did not fit, and its light was left out (M3.8.G1 U).
+     * CYCLES_PHOTON_GPU_RETRACE_OWN_TABLE=1: the old sizing (the guard's negative control). */
+    static const bool retrace_own_table = []() {
+      const char *value = getenv("CYCLES_PHOTON_GPU_RETRACE_OWN_TABLE");
+      return value != nullptr && atoi(value) != 0;
+    }();
+    if (share > 0.0 && !retrace_own_table && !use_volume_ && table_paths_ > 0 &&
+        table_stored_ > 0 && pending_guide_paths_ > 0 &&
+        guide_pending_counted(false, num_surface + num_volume))
+    {
+      /* The largest table the cells hold (photon_grid_table_size() of at most half its size). */
+      size_t table = 1024;
+      while (table < PHOTON_GPU_MAX_TABLE && 2 * table + 1 <= map_cells_.data_size) {
+        table *= 2;
+      }
+      if (table + 1 > map_cells_.data_size) {
+        share = 0.0;
+      }
+      else if (table < PHOTON_GPU_MAX_TABLE) {
+        share = std::min(share,
+                         double(table / 2) * double(table_paths_) /
+                             (double(table_stored_) * double(pending_guide_paths_)));
+      }
+    }
     const size_t fitting = (num_surface > 0) ?
-                               size_t(double(pending_photons_) *
-                                      std::min(double(fitting_surface) / double(num_surface),
-                                               1.0) *
-                                      0.95) :
+                               size_t(double(pending_photons_) * share * 0.95) :
                                0;
     LOG_WARNING << "Caustic photons (GPU): no memory for the photon map of pass "
                 << pending_emit_.pass << " (" << pending_photons_ << " photons, " << num_volume
