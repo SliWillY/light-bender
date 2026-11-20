@@ -580,6 +580,10 @@ class PhotonCausticsGPU {
    * (Volume Caustics; trace_pass()): the growth and fit_pass_arrays() leave room for their volume map
    * and beam. 0 without volume photons. */
   double growth_volume_share_ = 0.0;
+  /* M3.8.G1 run 8: the memory limited the pass arrays below the pass (fit_pass_arrays()), which then
+   * fills them: the volume room keeps a margin over growth_volume_share_ (PHOTON_GPU_VOLUME_MARGIN).
+   * Forgotten with the render's other limits. */
+  bool volume_margin_ = false;
   /* M3.5.T0F-C: the most photons the pass arrays may grow to for the rest of the render, 0 for no
    * limit: set where they had to shrink back (fit_pass_arrays()), since the driver's free memory then
    * comes back with the shrink and the next growth would take and lose it again (in M3.5.T0F-C's
