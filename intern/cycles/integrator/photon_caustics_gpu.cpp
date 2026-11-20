@@ -1707,7 +1707,19 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     if (measure) {
       size_t free_after_launch = 0;
       queue_->memory_info(total, free_after_launch);
-      launch_room_seen(free_before_launch, free_after_launch);
+      /* The first launch on grown pass arrays may commit the memory they took, and on Windows the
+       * free memory then falls by a cut of several GB, after rising as much where the arrays
+       * shrank (the cut comes back with the memory resize_pass_arrays() gave back and leaves again
+       * when a launch touches the new arrays). Such a fall isn't the launches' stack taken anew:
+       * keeping that room free from then on shrank the arrays a second time, by 12-15 %, though
+       * every later launch read the same free memory before and after it (M3.8.G1 run 4). A driver
+       * that does take the room anew takes it at every pass's first launch, the next one too. */
+      const size_t fall = (free_before_launch > free_after_launch) ?
+                              free_before_launch - free_after_launch :
+                              0;
+      if (!growth_unsettled_ || fall <= launch_room_bytes_ + PHOTON_GPU_HIDDEN_MIN) {
+        launch_room_seen(free_before_launch, free_after_launch);
+      }
       LOG_TRACE << "Caustic photons (GPU): free memory "
                 << string_human_readable_size(free_before_launch)
                 << " before the photon trace launch of paths " << path_offset << " to "
