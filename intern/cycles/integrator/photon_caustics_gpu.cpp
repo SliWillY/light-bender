@@ -140,20 +140,52 @@ static size_t photon_grid_table_size(const size_t num_photons)
 }
 
 /* CYCLES_PHOTON_GUIDE_LOG=1 (M3.7.VF): a line per counted pass with its photons and grid table, on
- * stdout beside Guiding's update lines; the guiding stage's table check reads them. */
-static void photon_guide_log_table(const int pass, const size_t num_photons, const size_t table_size)
+ * stdout beside Guiding's update lines; the guiding stage's table check reads them. The pass's paths
+ * and the measuring pass's photons and paths (table_stored_, table_paths_) follow (M3.8.G1 F4), so
+ * the check recomputes the rule's table (counted_table_size()) from each line alone. */
+static void photon_guide_log_table(const int pass,
+                                   const size_t num_photons,
+                                   const size_t table_size,
+                                   const int num_paths,
+                                   const size_t table_stored,
+                                   const int table_paths)
 {
   static const bool log = []() {
     const char *value = getenv("CYCLES_PHOTON_GUIDE_LOG");
     return value != nullptr && atof(value) != 0.0;
   }();
   if (log) {
-    printf("PHOTON_GUIDE table: pass %d photons %zu table %zu load %.4f\n",
+    printf("PHOTON_GUIDE table: pass %d photons %zu table %zu load %.4f paths %d stored_m %zu "
+           "paths_m %d\n",
            pass,
            num_photons,
            table_size,
-           (table_size > 0) ? double(num_photons) / double(table_size) : 0.0);
+           (table_size > 0) ? double(num_photons) / double(table_size) : 0.0,
+           num_paths,
+           table_stored,
+           table_paths);
   }
+}
+
+/* CYCLES_PHOTON_GPU_TABLE_RATIO=K (M3.8.G1 U, test only): the measuring pass's photons taken K times,
+ * so every counted pass's table (counted_table_size()) is sized for K times the photons a path it
+ * has. The memory stage's part u uses it to reach build_map()'s retrace with a rule's table larger
+ * than the pass's own, which no natural render reached. Unset or 1: inert. Read on the first
+ * measured pass, so only while photons render. */
+static double photon_gpu_table_ratio()
+{
+  static const double ratio = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_TABLE_RATIO");
+    const double k = (value != nullptr) ? atof(value) : 1.0;
+    if (!(k > 0.0) || k == 1.0) {
+      return 1.0;
+    }
+    LOG_INFO << "Caustic photons (GPU): CYCLES_PHOTON_GPU_TABLE_RATIO=" << k
+             << ": counted passes' grid tables sized for " << k
+             << "x the measuring pass's photons a path (test only)";
+    return k;
+  }();
+  return ratio;
 }
 
 static int photon_bits_for(const size_t num_values)
@@ -2419,7 +2451,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     fast_ratio_ = std::max(fast_ratio_, double(num_stored) / double(num_paths));
     if (table_paths_ == 0) {
       /* The pass that measured the room: synchronous in every grouping of passes into calls. */
-      table_stored_ = num_stored;
+      const double ratio = photon_gpu_table_ratio();
+      table_stored_ = (ratio == 1.0) ? num_stored : size_t(double(num_stored) * ratio + 0.5);
       table_paths_ = num_paths;
     }
   }
@@ -2849,7 +2882,8 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
       guide.num_paths = fast.num_paths;
       guide.num_stored = num_stored;
       guide.emitted.assign(emitted, emitted + cells);
-      photon_guide_log_table(fast.pass, num_stored, fast.table_size);
+      photon_guide_log_table(
+          fast.pass, num_stored, fast.table_size, fast.num_paths, table_stored_, table_paths_);
     }
     stats.num_fast++;
     stats.num_paths += fast.num_paths;
@@ -4342,7 +4376,12 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
       guide_counted = guide_gather_words(d_order, num_surface);
     }
     if (guide_counted) {
-      photon_guide_log_table(int(pending_emit_.pass), num_surface, table_size);
+      photon_guide_log_table(int(pending_emit_.pass),
+                             num_surface,
+                             table_size,
+                             pending_guide_paths_,
+                             table_stored_,
+                             table_paths_);
     }
     if (num_volume > 0 && !drop_volume) {
       build_volume(d_order, order_in_b, num_surface, num_volume, d_volume_out, map);
