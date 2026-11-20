@@ -322,9 +322,10 @@ size_t PhotonCausticsGPU::device_reserve(const size_t total) const
    * after every photon trace launch, measured in M4core GF), this is conservative. */
   const size_t room = (launch_room_released_ && launch_room_needed_) ? launch_room_bytes_ : 0;
   /* And the memory of a denoiser that runs on this device when it runs (set_denoiser_room()): it
-   * allocates it only then, after the passes grew (M3.GF, gate review B-m2). And the memory the
-   * driver's free memory was seen to count as free but wasn't (hidden_memory_seen()). */
-  return total / 10 + room + denoiser_room_ + hidden_bytes_;
+   * allocates it only then, after the passes grew (M3.GF, gate review B-m2). Memory that came back
+   * after a cut of the free memory is kept free beside this, by the reading that shows it
+   * (hidden_part()). */
+  return total / 10 + room + denoiser_room_;
 }
 
 size_t PhotonCausticsGPU::device_memory_short()
@@ -332,8 +333,25 @@ size_t PhotonCausticsGPU::device_memory_short()
   size_t total = 0;
   size_t free = 0;
   queue_->memory_info(total, free);
-  const size_t reserve = device_reserve(total) + volume_room(capacity_);
+  const size_t reserve = device_reserve(total) + hidden_part(free) + volume_room(capacity_);
   return (free < reserve) ? reserve - free : 0;
+}
+
+size_t PhotonCausticsGPU::hidden_part(const size_t free)
+{
+  /* After a cut (hidden_memory_seen()) the driver's free memory shows it: free memory and photon
+   * memory then add up to the ceiling. Free memory a later reading shows above the ceiling came
+   * back without photon memory giving any back (memory the desktop gave back, or a budget Windows
+   * raised again): it can be taken back the same way, so it stays free. The cut itself isn't kept
+   * free a second time: it already left the free memory, and keeping it free again shrank the
+   * photon arrays to their reservation where the device still had room for them (M3.8.G1, gate
+   * review B-n4). Growing or shrinking photon memory moves the free memory by as much the other
+   * way, so it leaves this part as it is. */
+  if (hidden_ceiling_ == 0) {
+    return 0;
+  }
+  const size_t seen = free + memory_size();
+  return (seen > hidden_ceiling_) ? seen - hidden_ceiling_ : 0;
 }
 
 void PhotonCausticsGPU::hidden_memory_seen(const size_t free_before,
@@ -347,17 +365,25 @@ void PhotonCausticsGPU::hidden_memory_seen(const size_t free_before,
    * the allocation (the driver's default CUDA sysmem fallback). Every kernel that touches it then
    * reads it over PCIe: the photon trace ran 20-100x slower (M3.5.T0F-B, an RTX 4070 Ti with 12 GB
    * and a 2.3 GB desktop: free memory fell 0.6-1.3 GB beyond the photon arrays' growth, 0.31 GB of
-   * the process paged out). That drop is kept free from then on. */
+   * the process paged out). The free memory after the drop shows the cut, so it isn't kept free
+   * again; what comes back later above the ceiling it sets is (hidden_part()). */
   const size_t drop = (free_before > free_after) ? free_before - free_after : 0;
-  if (drop <= taken + PHOTON_GPU_HIDDEN_MIN || drop - taken <= hidden_bytes_) {
+  if (drop <= taken + PHOTON_GPU_HIDDEN_MIN) {
     return;
   }
-  hidden_bytes_ = drop - taken;
+  const size_t seen = free_after + memory_size();
+  if (hidden_ceiling_ != 0 && seen >= hidden_ceiling_) {
+    return;
+  }
+  hidden_ceiling_ = seen;
+  hidden_bytes_ = max(hidden_bytes_, drop - taken);
   LOG_INFO << "Caustic photons (GPU): the device's free memory fell by "
            << string_human_readable_size(drop) << " at " << what << ", "
-           << string_human_readable_size(hidden_bytes_)
-           << " more than the photon memory took: photon memory keeps that much more free from "
-              "now on (memory held elsewhere that the driver counted as free)";
+           << string_human_readable_size(drop - taken)
+           << " more than the photon memory took (memory held elsewhere that the driver counted as "
+              "free): the free memory shows the cut now, so photon memory keeps free only what "
+              "comes back above the "
+           << string_human_readable_size(seen) << " that free and photon memory add up to now";
 }
 
 size_t PhotonCausticsGPU::device_spare_memory()
@@ -370,14 +396,15 @@ size_t PhotonCausticsGPU::device_spare_memory()
   size_t free = 0;
   queue_->memory_info(total, free);
   const size_t room = (launch_room_released_ && launch_room_needed_) ? launch_room_bytes_ : 0;
-  const size_t reserve = device_reserve(total);
+  const size_t hidden = hidden_part(free);
+  const size_t reserve = device_reserve(total) + hidden;
   const size_t spare = std::min((free > reserve) ? free - reserve : size_t(0), budget_spare);
   LOG_TRACE << "Caustic photons (GPU): " << string_human_readable_size(spare)
             << " more photon memory fits (free " << string_human_readable_size(free)
             << ", kept free " << string_human_readable_size(reserve) << ", of it "
             << string_human_readable_size(room) << " for the OptiX launches, "
             << string_human_readable_size(denoiser_room_) << " for the denoiser and "
-            << string_human_readable_size(hidden_bytes_) << " hidden)";
+            << string_human_readable_size(hidden) << " hidden)";
   return spare;
 }
 
@@ -554,7 +581,7 @@ bool PhotonCausticsGPU::fit_pass_arrays()
     size_t total = 0;
     size_t free = 0;
     queue_->memory_info(total, free);
-    const size_t reserve = device_reserve(total);
+    const size_t reserve = device_reserve(total) + hidden_part(free);
     if (free >= reserve + volume_room(capacity_)) {
       break;
     }
@@ -2902,6 +2929,7 @@ void PhotonCausticsGPU::free_growth()
              << " of hidden memory learned in this render";
     hidden_bytes_ = 0;
   }
+  hidden_ceiling_ = 0;
   const size_t after = memory_size();
   if (after < before) {
     LOG_INFO << "Caustic photons (GPU): photon memory back to its reservation, "
@@ -2934,6 +2962,7 @@ void PhotonCausticsGPU::forget_render_limits(const char *why, const bool all)
              << " of hidden memory (" << why << ")";
     hidden_bytes_ = 0;
   }
+  hidden_ceiling_ = 0;
 }
 
 void PhotonCausticsGPU::cache_begin(const uint64_t generation)
@@ -4010,7 +4039,8 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
                     << string_human_readable_size(volume_growth(num_volume))
                     << " more photon memory, " << string_human_readable_size(device_spare_memory())
                     << " fits: free " << string_human_readable_size(free) << ", kept free "
-                    << string_human_readable_size(device_reserve(total)) << "; volume map memory for "
+                    << string_human_readable_size(device_reserve(total) + hidden_part(free))
+                    << "; volume map memory for "
                     << map_volume_photons_.data_size << " volume photons, beam output "
                     << string_human_readable_size(map_volume_accel_.memory_size()) << ", "
                     << beam_retraces << " retraces with fewer paths; logged once)";
