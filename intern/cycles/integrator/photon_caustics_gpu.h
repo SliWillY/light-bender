@@ -412,6 +412,8 @@ class PhotonCausticsGPU {
   /* The part of a reading of `free` free memory above the ceiling the last cut set: kept free
    * beside device_reserve() (0 without a cut). */
   size_t hidden_part(size_t free);
+  /* The device's memory as the photon memory reads it: the queue's, less a simulated cut. */
+  void memory_info(size_t &total, size_t &free);
   /* What device_spare_memory() keeps free on a device of `total` bytes. */
   size_t device_reserve(size_t total) const;
   /* How much the device's free memory is under that, 0 if it isn't. */
@@ -565,6 +567,10 @@ class PhotonCausticsGPU {
    * scene edit (cache_begin(), M3.5.GF). */
   size_t hidden_bytes_ = 0;
   size_t hidden_ceiling_ = 0;
+  /* Debug (M3.8.G1): the simulated cut now (CYCLES_PHOTON_GPU_SIMULATE_CUT, 0 = none) and whether
+   * a resize lifted it until the next photon trace launch (memory_info()). */
+  size_t sim_cut_bytes_ = 0;
+  bool sim_cut_lifted_ = false;
   /* The pass arrays grew and no trace launch has used them yet: the first launch after the growth
    * traces a few paths and checks the free memory after it (trace_batch()); memory_short_: it found
    * it short, so the arrays shrink and the pass is traced again (trace_pass()). */

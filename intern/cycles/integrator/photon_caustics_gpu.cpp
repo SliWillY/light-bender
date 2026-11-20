@@ -307,6 +307,41 @@ bool PhotonCausticsGPU::device_has_memory(const size_t bytes)
   return device_spare_memory() >= bytes;
 }
 
+/* Debug, M3.8.G1: a cut of the free memory like the one Windows makes at pass 1's growth when other
+ * programs hold the card, without the other programs. CYCLES_PHOTON_GPU_SIMULATE_CUT=<MB>: every
+ * free-memory reading of the photon memory from pass 1's growth to the end of the render is lower
+ * by that much, except between a resize of the pass arrays and the next photon trace launch, where
+ * a real cut comes back with the memory the resize gave back (M3.8.G1 run 4). */
+static size_t photon_gpu_simulated_cut()
+{
+  static const size_t bytes = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_SIMULATE_CUT");
+    const long long mb = value ? atoll(value) : 0;
+    return (mb > 0) ? size_t(mb) << 20 : size_t(0);
+  }();
+  return bytes;
+}
+
+/* Debug, M3.8.G1: the in-build negative controls of the cut's accounting.
+ * CYCLES_PHOTON_GPU_OLD_HIDDEN=1 keeps a cut free a second time beside the free memory that shows
+ * it (09555cf2aaf); =2 takes any fall at a launch for the launches' room (51eb41e9781). */
+static int photon_gpu_old_hidden()
+{
+  static const int mode = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_OLD_HIDDEN");
+    return value ? std::clamp(atoi(value), 0, 2) : 0;
+  }();
+  return mode;
+}
+
+void PhotonCausticsGPU::memory_info(size_t &total, size_t &free)
+{
+  queue_->memory_info(total, free);
+  if (sim_cut_bytes_ != 0 && !sim_cut_lifted_) {
+    free = (free > sim_cut_bytes_) ? free - sim_cut_bytes_ : 0;
+  }
+}
+
 /* The memory photon memory may still take. It grows into the device's free memory where a pass
  * needs it, beyond the photon budget (free / 4 at reservation, which sizes the maps per call and
  * the map cache), and goes back to its reservation at the end of a view layer and in
@@ -325,14 +360,15 @@ size_t PhotonCausticsGPU::device_reserve(const size_t total) const
    * allocates it only then, after the passes grew (M3.GF, gate review B-m2). Memory that came back
    * after a cut of the free memory is kept free beside this, by the reading that shows it
    * (hidden_part()). */
-  return total / 10 + room + denoiser_room_;
+  const size_t old_hidden = (photon_gpu_old_hidden() == 1) ? hidden_bytes_ : 0;
+  return total / 10 + room + denoiser_room_ + old_hidden;
 }
 
 size_t PhotonCausticsGPU::device_memory_short()
 {
   size_t total = 0;
   size_t free = 0;
-  queue_->memory_info(total, free);
+  memory_info(total, free);
   const size_t reserve = device_reserve(total) + hidden_part(free) + volume_room(capacity_);
   return (free < reserve) ? reserve - free : 0;
 }
@@ -347,7 +383,7 @@ size_t PhotonCausticsGPU::hidden_part(const size_t free)
    * photon arrays to their reservation where the device still had room for them (M3.8.G1, gate
    * review B-n4). Growing or shrinking photon memory moves the free memory by as much the other
    * way, so it leaves this part as it is. */
-  if (hidden_ceiling_ == 0) {
+  if (hidden_ceiling_ == 0 || photon_gpu_old_hidden() == 1) {
     return 0;
   }
   const size_t seen = free + memory_size();
@@ -394,7 +430,7 @@ size_t PhotonCausticsGPU::device_spare_memory()
   const size_t budget_spare = (memory_budget_ != 0) ? memory_budget_ - memory_size() : SIZE_MAX;
   size_t total = 0;
   size_t free = 0;
-  queue_->memory_info(total, free);
+  memory_info(total, free);
   const size_t room = (launch_room_released_ && launch_room_needed_) ? launch_room_bytes_ : 0;
   const size_t hidden = hidden_part(free);
   const size_t reserve = device_reserve(total) + hidden;
@@ -552,13 +588,23 @@ bool PhotonCausticsGPU::grow_pass_arrays(const size_t capacity)
   growth_floor_map_cells_ = map_cells_.data_size;
   size_t total = 0;
   size_t free_before = 0;
-  queue_->memory_info(total, free_before);
+  memory_info(total, free_before);
   const size_t size_before = memory_size();
   if (!alloc_pass_arrays(capacity)) {
     return false;
   }
+  if (sim_cut_bytes_ == 0 && photon_gpu_simulated_cut() != 0) {
+    sim_cut_bytes_ = photon_gpu_simulated_cut();
+    sim_cut_lifted_ = false;
+  }
+  if (sim_cut_bytes_ != 0 || photon_gpu_old_hidden() != 0) {
+    LOG_INFO << "Caustic photons (GPU): debug: simulated cut "
+             << string_human_readable_size(sim_cut_bytes_) << " from the photon arrays' growth, "
+             << "old accounting " << photon_gpu_old_hidden()
+             << " (CYCLES_PHOTON_GPU_SIMULATE_CUT, CYCLES_PHOTON_GPU_OLD_HIDDEN)";
+  }
   size_t free_after = 0;
-  queue_->memory_info(total, free_after);
+  memory_info(total, free_after);
   const size_t size_after = memory_size();
   hidden_memory_seen(free_before,
                      free_after,
@@ -580,7 +626,7 @@ bool PhotonCausticsGPU::fit_pass_arrays()
   for (int round = 0; round < 4 && capacity_ > growth_floor_; round++) {
     size_t total = 0;
     size_t free = 0;
-    queue_->memory_info(total, free);
+    memory_info(total, free);
     const size_t reserve = device_reserve(total) + hidden_part(free);
     if (free >= reserve + volume_room(capacity_)) {
       break;
@@ -634,6 +680,7 @@ bool PhotonCausticsGPU::fit_pass_arrays()
 bool PhotonCausticsGPU::resize_pass_arrays(size_t capacity)
 {
   capacity = max(capacity, growth_floor_);
+  sim_cut_lifted_ = (sim_cut_bytes_ != 0);
   pass_photons_.alloc_to_device(capacity, true);
   keys_.alloc_to_device(capacity, true);
   keys_b_.alloc_to_device(capacity, true);
@@ -784,7 +831,7 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
    * without work or a render buffer. */
   size_t total = 0;
   size_t free_before = 0;
-  queue_->memory_info(total, free_before);
+  memory_info(total, free_before);
   device_ptr d_path_index = 0;
   device_ptr d_render_buffer = 0;
   int d_work_size = 0;
@@ -797,7 +844,7 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
     queue_->enqueue(kernel, 1, args);
     queue_->synchronize();
     size_t free = 0;
-    queue_->memory_info(total, free);
+    memory_info(total, free);
     return free;
   };
   /* The CUDA kernels' local memory, which stays. */
@@ -927,8 +974,16 @@ void PhotonCausticsGPU::launch_room_seen(const size_t free_before, const size_t 
     return;
   }
   /* A drop of at least half the room: this driver gives the launches' stack back when CUDA
-   * kernels run and takes it anew at an OptiX launch, so photon memory must leave it free. */
-  if (free_before > free_after && free_before - free_after >= launch_room_bytes_ / 2) {
+   * kernels run and takes it anew at an OptiX launch, so photon memory must leave it free. A drop
+   * beyond the room is something else: on Windows a cut of the free memory comes back with the
+   * memory a resize of the pass arrays gives back and leaves again at the next launch, several GB
+   * at once; keeping the room free for it shrank the arrays a second time (M3.8.G1 runs 4, 5: the
+   * first launch after the growth's shrink, and the first launch of a pass traced again after a
+   * later shrink). A driver that takes the room anew takes it at every pass's first launch. */
+  const size_t drop = (free_before > free_after) ? free_before - free_after : 0;
+  const bool room_sized = photon_gpu_old_hidden() == 2 ||
+                          drop <= launch_room_bytes_ + PHOTON_GPU_HIDDEN_MIN;
+  if (room_sized && drop >= launch_room_bytes_ / 2) {
     launch_room_needed_ = true;
     LOG_INFO << "Caustic photons (GPU): a photon trace launch took "
              << string_human_readable_size(free_before - free_after)
@@ -979,7 +1034,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
    * room; with the debug budget at most what it leaves beside the launch memory. */
   size_t total = 0;
   size_t free = 0;
-  queue_->memory_info(total, free);
+  memory_info(total, free);
   size_t budget = free / 4;
   if (memory_budget_ != 0) {
     budget = std::min(budget,
@@ -1671,7 +1726,7 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     size_t total = 0;
     size_t free_before_launch = 0;
     if (measure) {
-      queue_->memory_info(total, free_before_launch);
+      memory_info(total, free_before_launch);
     }
     if (attempt == 0) {
       /* The sorted megakernel: the batch's paths in the order of their emission keys. A batch
@@ -1704,22 +1759,19 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     if (!queue_->synchronize()) {
       return false;
     }
+    sim_cut_lifted_ = false;
     if (measure) {
       size_t free_after_launch = 0;
-      queue_->memory_info(total, free_after_launch);
+      memory_info(total, free_after_launch);
       /* The first launch on grown pass arrays may commit the memory they took, and on Windows the
        * free memory then falls by a cut of several GB, after rising as much where the arrays
        * shrank (the cut comes back with the memory resize_pass_arrays() gave back and leaves again
        * when a launch touches the new arrays). Such a fall isn't the launches' stack taken anew:
        * keeping that room free from then on shrank the arrays a second time, by 12-15 %, though
-       * every later launch read the same free memory before and after it (M3.8.G1 run 4). A driver
-       * that does take the room anew takes it at every pass's first launch, the next one too. */
-      const size_t fall = (free_before_launch > free_after_launch) ?
-                              free_before_launch - free_after_launch :
-                              0;
-      if (!growth_unsettled_ || fall <= launch_room_bytes_ + PHOTON_GPU_HIDDEN_MIN) {
-        launch_room_seen(free_before_launch, free_after_launch);
-      }
+       * every later launch read the same free memory before and after it (M3.8.G1 run 4). The same
+       * fall follows any shrink, at the first launch of the pass traced again (run 5), so
+       * launch_room_seen() takes only a fall the size of the room. */
+      launch_room_seen(free_before_launch, free_after_launch);
       LOG_TRACE << "Caustic photons (GPU): free memory "
                 << string_human_readable_size(free_before_launch)
                 << " before the photon trace launch of paths " << path_offset << " to "
@@ -2475,7 +2527,7 @@ void PhotonCausticsGPU::flush_group()
    * reading of the launch's memory below (its key launch is a launch of the same pipeline). */
   size_t launch_total = 0;
   size_t launch_free_before = 0;
-  queue_->memory_info(launch_total, launch_free_before);
+  memory_info(launch_total, launch_free_before);
   const device_ptr d_perm = sort_batch_paths(
       0, num_paths, group_emits_.device_pointer, uint(paths_per_pass));
 
@@ -2505,8 +2557,9 @@ void PhotonCausticsGPU::flush_group()
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, num_paths, args);
+    sim_cut_lifted_ = false;
     size_t free_after = 0;
-    queue_->memory_info(launch_total, free_after);
+    memory_info(launch_total, free_after);
     launch_room_seen(launch_free_before, free_after);
   }
   if (group_guide_) {
@@ -2942,6 +2995,8 @@ void PhotonCausticsGPU::free_growth()
     hidden_bytes_ = 0;
   }
   hidden_ceiling_ = 0;
+  sim_cut_bytes_ = 0;
+  sim_cut_lifted_ = false;
   const size_t after = memory_size();
   if (after < before) {
     LOG_INFO << "Caustic photons (GPU): photon memory back to its reservation, "
@@ -2975,6 +3030,8 @@ void PhotonCausticsGPU::forget_render_limits(const char *why, const bool all)
     hidden_bytes_ = 0;
   }
   hidden_ceiling_ = 0;
+  sim_cut_bytes_ = 0;
+  sim_cut_lifted_ = false;
 }
 
 void PhotonCausticsGPU::cache_begin(const uint64_t generation)
@@ -4042,7 +4099,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
          * none for fewer paths' either. */
         size_t total = 0;
         size_t free = 0;
-        queue_->memory_info(total, free);
+        memory_info(total, free);
         LOG_WARNING << "Caustic photons (GPU): no memory for the beam over the " << num_volume
                     << " volume photons of pass " << pending_emit_.pass
                     << (chunk == 0 ? " (not even for its build in the smallest chunks)" : "")
