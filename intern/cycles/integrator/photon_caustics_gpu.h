@@ -391,7 +391,9 @@ class PhotonCausticsGPU {
   /* From here to the end of the render the volume room keeps a margin over its share (M3.8.G1). */
   void keep_volume_margin();
   /* While the device's free memory is under what device_spare_memory() keeps free, the pass arrays
-   * shrink, not below what they held before they grew (growth_floor_). False on a device error. */
+   * shrink, not below what they held before they grew (growth_floor_); the volume room keeps its
+   * margin where they shrink below the pass the growth projected (growth_projected_). False on a
+   * device error. */
   bool fit_pass_arrays();
   /* The pass arrays, their sort histogram and (while it holds no map) the map memory at exactly
    * `capacity` photons and one map, not below what they held before they grew. */
@@ -587,10 +589,14 @@ class PhotonCausticsGPU {
    * (Volume Caustics; trace_pass()): the growth and fit_pass_arrays() leave room for their volume map
    * and beam. 0 without volume photons. */
   double growth_volume_share_ = 0.0;
-  /* M3.8.G1 run 8: the memory limited the pass arrays below the pass (fit_pass_arrays()), which then
-   * fills them: the volume room keeps a margin over growth_volume_share_ (PHOTON_GPU_VOLUME_MARGIN).
-   * Forgotten with the render's other limits. */
+  /* M3.8.G1 run 8: the memory limited the pass arrays below the pass, which then fills them: where a
+   * shrink (fit_pass_arrays()) or the growth's own fit (growth_fitting(), run 10) ends below the
+   * projected pass. From then on the volume room keeps a margin over growth_volume_share_
+   * (PHOTON_GPU_VOLUME_MARGIN). Forgotten with the render's other limits. */
   bool volume_margin_ = false;
+  /* The photons the pass that last grew the pass arrays stores, as projected then
+   * (grow_pass_arrays()): fit_pass_arrays() keeps the volume margin only below it. */
+  size_t growth_projected_ = 0;
   /* M3.5.T0F-C: the most photons the pass arrays may grow to for the rest of the render, 0 for no
    * limit: set where they had to shrink back (fit_pass_arrays()), since the driver's free memory then
    * comes back with the shrink and the next growth would take and lose it again (in M3.5.T0F-C's
