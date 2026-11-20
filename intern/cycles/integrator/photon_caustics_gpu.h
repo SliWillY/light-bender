@@ -340,8 +340,9 @@ class PhotonCausticsGPU {
   /* Grow the map memory for maps of passes of `capacity` photons: as many as its share of the
    * budget holds (reserve()), at most max_maps(), fewer where the device lacks the memory, and one
    * without asking if `first_map_checked` (the caller checked the memory for one). Only while it
-   * holds no map. False if not even one map fits, or on a device error. */
-  bool alloc_map_memory_for(size_t capacity, bool first_map_checked);
+   * holds no map. False if not even one map fits, or on a device error. A map's slot table takes
+   * `num_cells` cells where given (a counted pass's table, M3.8.G1 F1), else its own count's. */
+  bool alloc_map_memory_for(size_t capacity, bool first_map_checked, size_t num_cells = 0);
   /* The most photons whose map the map memory holds (alone). */
   size_t map_photons_fitting() const;
   /* Launch the photon kernels once with no work, so that their stack and local memory are
@@ -381,8 +382,14 @@ class PhotonCausticsGPU {
   bool alloc_pass_arrays(size_t capacity);
   /* The pass arrays (and, while it holds no map, the map memory) grown to `capacity` photons, then
    * checked against the device's free memory and shrunk where it falls short (fit_pass_arrays();
-   * M3.5.T0F-B). False on a device error. */
-  bool grow_pass_arrays(size_t capacity);
+   * M3.5.T0F-B); a growth that takes more than half the spare memory in two steps (M3.8.G1 run
+   * 10). `projected`: the photons the pass stores. False on a device error. */
+  bool grow_pass_arrays(size_t capacity, size_t projected);
+  /* The most photons the pass arrays grow to within nine tenths of the spare memory (D74 B), the
+   * volume room with its margin where that binds below the `projected` pass (keep_volume_margin()). */
+  size_t growth_fitting(size_t projected);
+  /* From here to the end of the render the volume room keeps a margin over its share (M3.8.G1). */
+  void keep_volume_margin();
   /* While the device's free memory is under what device_spare_memory() keeps free, the pass arrays
    * shrink, not below what they held before they grew (growth_floor_). False on a device error. */
   bool fit_pass_arrays();

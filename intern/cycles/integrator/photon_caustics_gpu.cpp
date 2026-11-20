@@ -351,6 +351,17 @@ static bool photon_gpu_volume_margin()
   return on;
 }
 
+/* Debug, M3.8.G1 run 10: CYCLES_PHOTON_GPU_ONE_STEP_GROWTH=1 grows the pass arrays in one step
+ * where the staged growth takes two (c701ce0195f), the staged growth's negative control. */
+static bool photon_gpu_one_step_growth()
+{
+  static const bool on = []() {
+    const char *value = getenv("CYCLES_PHOTON_GPU_ONE_STEP_GROWTH");
+    return value && atoi(value) == 1;
+  }();
+  return on;
+}
+
 void PhotonCausticsGPU::memory_info(size_t &total, size_t &free)
 {
   queue_->memory_info(total, free);
@@ -601,7 +612,40 @@ size_t PhotonCausticsGPU::capacity_for_growth(const size_t bytes)
   return lo;
 }
 
-bool PhotonCausticsGPU::grow_pass_arrays(const size_t capacity)
+size_t PhotonCausticsGPU::growth_fitting(const size_t projected)
+{
+  size_t fits = capacity_for_growth(device_spare_memory() / 10 * 9);
+  if (fits < projected && growth_volume_share_ > 0.0 && !volume_margin_) {
+    /* The fit binds below the pass, which then fills the arrays: as where the arrays shrink
+     * (fit_pass_arrays()), also where no later shrink comes (M3.8.G1 run 10). */
+    keep_volume_margin();
+    if (photon_gpu_volume_margin()) {
+      fits = capacity_for_growth(device_spare_memory() / 10 * 9);
+    }
+  }
+  return fits;
+}
+
+void PhotonCausticsGPU::keep_volume_margin()
+{
+  if (growth_volume_share_ <= 0.0 || volume_margin_) {
+    return;
+  }
+  /* The memory limits the arrays below the pass, which then fills them: its volume photons follow
+   * its own share, not the growth's estimate, so the room keeps a margin over it (M3.8.G1 run 8;
+   * with room to spare the 25% slack of the growth's projection covers it). */
+  volume_margin_ = true;
+  if (photon_gpu_volume_margin()) {
+    LOG_INFO << "Caustic photons (GPU): the memory limits the photon arrays: the volume map and "
+                "beam's room keeps a margin of 1/64 over their share for the rest of this render";
+  }
+  else {
+    LOG_INFO << "Caustic photons (GPU): debug: the volume map and beam's room without a margin, "
+                "the beam's retrace by nine tenths (CYCLES_PHOTON_GPU_VOLUME_MARGIN=0)";
+  }
+}
+
+bool PhotonCausticsGPU::grow_pass_arrays(size_t capacity, const size_t projected)
 {
   growth_floor_ = capacity_;
   growth_floor_map_photons_ = map_photons_.data_size;
@@ -609,14 +653,51 @@ bool PhotonCausticsGPU::grow_pass_arrays(const size_t capacity)
   size_t total = 0;
   size_t free_before = 0;
   memory_info(total, free_before);
-  const size_t size_before = memory_size();
-  if (!alloc_pass_arrays(capacity)) {
+  size_t size_before = memory_size();
+  const auto start_simulated_cut = [this]() {
+    if (sim_cut_bytes_ == 0 && photon_gpu_simulated_cut() != 0) {
+      sim_cut_bytes_ = photon_gpu_simulated_cut();
+      sim_cut_lifted_ = false;
+    }
+  };
+  /* The driver's free memory counts memory that Windows holds for other programs as free until an
+   * allocation reaches it (hidden_memory_seen()): a growth sized from it took all the device had,
+   * and paged until the arrays shrank (M3.8.G1 run 9: every held session, every build). So a growth
+   * that takes more than half the spare memory allocates half first and reads the free memory
+   * again: where it shows a cut, the rest is sized from what is really free; else the arrays grow
+   * on to their target. They are still empty (the pass is traced again): nothing is copied. */
+  const size_t spare = device_spare_memory();
+  if (growth_with_volume(capacity) > spare / 2) {
+    const size_t step = photon_gpu_one_step_growth() ? capacity_ : capacity_for_growth(spare / 2);
+    if (photon_gpu_one_step_growth()) {
+      LOG_INFO << "Caustic photons (GPU): debug: the photon arrays grow in one step "
+                  "(CYCLES_PHOTON_GPU_ONE_STEP_GROWTH=1)";
+    }
+    if (step > capacity_ && step < capacity) {
+      if (!alloc_pass_arrays(step)) {
+        return false;
+      }
+      start_simulated_cut();
+      size_t free_step = 0;
+      memory_info(total, free_step);
+      const size_t taken = memory_size() - size_before;
+      const bool cut = free_before > free_step + taken + PHOTON_GPU_HIDDEN_MIN;
+      hidden_memory_seen(free_before, free_step, taken, "the photon arrays' first growth step");
+      if (cut && !device_has_memory(growth_with_volume(capacity))) {
+        const size_t fits = std::min(growth_fitting(projected), capacity);
+        LOG_INFO << "Caustic photons (GPU): the photon arrays' first growth step to " << step
+                 << " photons showed the cut: they grow on to " << fits << " photons, not "
+                 << capacity;
+        capacity = fits;
+      }
+      free_before = free_step;
+      size_before = memory_size();
+    }
+  }
+  if (capacity > capacity_ && !alloc_pass_arrays(capacity)) {
     return false;
   }
-  if (sim_cut_bytes_ == 0 && photon_gpu_simulated_cut() != 0) {
-    sim_cut_bytes_ = photon_gpu_simulated_cut();
-    sim_cut_lifted_ = false;
-  }
+  start_simulated_cut();
   if (sim_cut_bytes_ != 0 || photon_gpu_old_hidden() != 0) {
     LOG_INFO << "Caustic photons (GPU): debug: simulated cut "
              << string_human_readable_size(sim_cut_bytes_) << " from the photon arrays' growth, "
@@ -651,20 +732,7 @@ bool PhotonCausticsGPU::fit_pass_arrays()
     if (free >= reserve + volume_room(capacity_)) {
       break;
     }
-    if (growth_volume_share_ > 0.0 && !volume_margin_) {
-      /* The memory limits the arrays below the pass, which then fills them: its volume photons
-       * follow its own share, not the growth's estimate, so the room keeps a margin over it
-       * (M3.8.G1 run 8; with room to spare the 25% slack of the growth's projection covers it). */
-      volume_margin_ = true;
-      if (photon_gpu_volume_margin()) {
-        LOG_INFO << "Caustic photons (GPU): the memory limits the photon arrays: the volume map and "
-                    "beam's room keeps a margin of 1/64 over their share for the rest of this render";
-      }
-      else {
-        LOG_INFO << "Caustic photons (GPU): debug: the volume map and beam's room without a margin, "
-                    "the beam's retrace by nine tenths (CYCLES_PHOTON_GPU_VOLUME_MARGIN=0)";
-      }
-    }
+    keep_volume_margin();
     /* The largest capacity whose arrays, with their volume room, take what the arrays take now
      * plus the free memory beyond the reserve, counting the map memory as resize_pass_arrays()
      * keeps it: never below what it held before the growth (a reservation's several maps). */
@@ -746,10 +814,13 @@ bool PhotonCausticsGPU::alloc_map_memory(const size_t num_photons, const size_t 
   return !device_->have_error();
 }
 
-bool PhotonCausticsGPU::alloc_map_memory_for(const size_t capacity, const bool first_map_checked)
+bool PhotonCausticsGPU::alloc_map_memory_for(const size_t capacity,
+                                             const bool first_map_checked,
+                                             const size_t num_cells_each)
 {
   DCHECK(num_maps_ == 0);
-  const size_t cells = photon_grid_table_size(capacity) + 1;
+  const size_t cells = (num_cells_each != 0) ? num_cells_each :
+                                               photon_grid_table_size(capacity) + 1;
   /* With Guiding a map's photons have their words too (guide_gather_words()). */
   const size_t words_each = use_guiding_ ? sizeof(uint) : 0;
   const size_t map_bytes = capacity * (sizeof(KernelPhotonGPU) + words_each) +
@@ -2283,7 +2354,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         }
       }
       if (may_grow && capacity > capacity_ && !device_has_memory(growth_with_volume(capacity))) {
-        const size_t fits = capacity_for_growth(device_spare_memory() / 10 * 9);
+        const size_t fits = growth_fitting(size_t(projected));
         capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
       }
       if (may_grow && capacity > capacity_) {
@@ -2301,7 +2372,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
                    << " free for their volume map and beam";
         }
         num_growths++;
-        if (!grow_pass_arrays(capacity)) {
+        if (!grow_pass_arrays(capacity, size_t(projected))) {
           return false;
         }
         limit = capacity_;
@@ -4076,10 +4147,12 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     }
     /* A pass larger than the map memory, after its photon arrays grew while the map memory held
      * the last call's maps: grow it for the maps of this call, as many as its budget allows, if
-     * the device has the memory. */
+     * the device has the memory: maps of this pass's photons and its table (a counted pass's
+     * follows the rule, counted_table_size()), not photon records for half its table (M3.8.G1 F1:
+     * up to twice the photons, Guiding off too). */
     const bool surface_fits =
         map_fits(num_surface, 0, 0) ||
-        (alloc_map_memory_for(std::max(num_surface, table_for(num_surface, 0) / 2), false) &&
+        (alloc_map_memory_for(num_surface, false, table_for(num_surface, 0) + 1) &&
          map_fits(num_surface, 0, 0));
     if (device_->have_error()) {
       return false;
