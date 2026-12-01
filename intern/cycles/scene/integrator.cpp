@@ -195,6 +195,12 @@ NODE_DEFINE(Integrator)
   SOCKET_FLOAT(photon_caustics_glossy_threshold,
                "Photon Caustics Glossy Threshold",
                PHOTON_ROUGH_T_DEFAULT);
+  /* Caustic bounce limits (M3.10.T1, D112): the photon's own glossy and transmission bounces
+   * after its first scattering vertex. 1024, the Light Paths maximum, adds no limit. */
+  SOCKET_INT(photon_caustics_max_glossy_bounce, "Photon Caustics Max Glossy Bounce", 1024);
+  SOCKET_INT(photon_caustics_max_transmission_bounce,
+             "Photon Caustics Max Transmission Bounce",
+             1024);
 
   SOCKET_BOOLEAN(use_direct_light, "Use Direct Light", true);
   SOCKET_BOOLEAN(use_indirect_light, "Use Indirect Light", true);
@@ -359,6 +365,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
    * Guiding is on (get_photon_caustics_params()). */
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
+  /* The caustic bounce limits (M3.10.T1, D112), plus one as the Light Paths limits above: a
+   * photon's own glossy and transmission bounces after its first scattering vertex. */
+  kintegrator->photon_max_glossy_bounce = use_photons ? photon_caustics_max_glossy_bounce + 1 : 0;
+  kintegrator->photon_max_transmission_bounce = use_photons ?
+                                                    photon_caustics_max_transmission_bounce + 1 :
+                                                    0;
   if (use_photons && photon_params.rough_threshold == 0.0f &&
       photon_rough_threshold(photon_caustics_glossy_threshold) > 0.0f)
   {

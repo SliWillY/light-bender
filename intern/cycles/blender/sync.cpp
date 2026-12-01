@@ -403,6 +403,10 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   integrator->set_photon_caustics_guiding(get_boolean(cscene, "photon_caustics_guiding"));
   integrator->set_photon_caustics_glossy_threshold(
       get_float(cscene, "photon_caustics_glossy_threshold"));
+  integrator->set_photon_caustics_max_glossy_bounce(
+      get_int(cscene, "photon_caustics_max_glossy_bounces"));
+  integrator->set_photon_caustics_max_transmission_bounce(
+      get_int(cscene, "photon_caustics_max_transmission_bounces"));
   integrator->set_filter_glossy(get_float(cscene, "blur_glossy"));
 
   integrator->set_use_pixel_jitter(get_boolean(cscene, "use_pixel_jitter"));

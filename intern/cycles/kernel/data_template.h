@@ -271,6 +271,13 @@ KERNEL_STRUCT_MEMBER(integrator, float, photon_rough_threshold)
  * path-traced light doesn't converge before this many samples (256, at most the render's samples;
  * film_adaptive_sampling_convergence_check()). */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_nt_hold)
+/* Photon caustics (M3.10.T1, D112): the caustic bounce limits plus one, as the Light Paths ones,
+ * on a photon's own glossy and transmission bounces after its first scattering vertex
+ * (photon_caustic_bounces_allow()); set only while photons render. Padded to 16 bytes. */
+KERNEL_STRUCT_MEMBER(integrator, int, photon_max_glossy_bounce)
+KERNEL_STRUCT_MEMBER(integrator, int, photon_max_transmission_bounce)
+KERNEL_STRUCT_MEMBER(integrator, int, photon_pad1)
+KERNEL_STRUCT_MEMBER(integrator, int, photon_pad2)
 #else
 KERNEL_STRUCT_MEMBER(integrator, int, pad1)
 #endif

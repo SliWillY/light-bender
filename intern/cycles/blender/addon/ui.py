@@ -897,6 +897,25 @@ class CYCLES_RENDER_PT_photon_caustics_advanced(CyclesButtonsPanel, Panel):
         col.prop(cscene, "photon_caustics_glossy_threshold", text="Glossy Threshold")
 
 
+class CYCLES_RENDER_PT_photon_caustics_max_bounces(CyclesButtonsPanel, Panel):
+    """Light Bender's bounce limits on the photons alone (M3.10.T1, D112); camera paths keep Light Paths."""
+    bl_label = "Max Bounces"
+    bl_parent_id = "CYCLES_RENDER_PT_photon_caustics"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        cscene = context.scene.cycles
+        layout.active = cscene.use_photon_caustics
+
+        col = layout.column(align=True)
+        col.prop(cscene, "photon_caustics_max_glossy_bounces", text="Glossy")
+        col.prop(cscene, "photon_caustics_max_transmission_bounces", text="Transmission")
+
+
 class CYCLES_RENDER_PT_light_paths_fast_gi(CyclesButtonsPanel, Panel):
     bl_label = "Fast GI Approximation"
     bl_options = {'DEFAULT_CLOSED'}
@@ -2918,6 +2937,7 @@ classes = (
     CYCLES_RENDER_PT_light_paths_fast_gi,
     # Light Bender: photon caustics.
     CYCLES_RENDER_PT_photon_caustics,
+    CYCLES_RENDER_PT_photon_caustics_max_bounces,
     CYCLES_RENDER_PT_photon_caustics_advanced,
     CYCLES_RENDER_PT_volumes,
     CYCLES_RENDER_PT_subdivision,

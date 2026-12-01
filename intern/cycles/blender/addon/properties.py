@@ -851,6 +851,29 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         subtype='FACTOR',
     )
 
+    # M3.10.T1 (D112): bounce limits on the photons' own bounces after their first surface; camera
+    # paths keep Light Paths. 1024, the Light Paths maximum, adds no limit (Integrator's sockets).
+    photon_caustics_max_glossy_bounces: IntProperty(
+        name="Caustic Glossy Bounces",
+        description="Most glossy reflections a caustic photon may make after the first surface it hits. "
+        "Lower values remove faint caustics from light that reflects many times, for example inside a "
+        "prism. Only photon caustics are affected; 1024 keeps the Light Paths limit",
+        min=0, max=1024,
+        update=update_photon_caustics,
+        default=1024,
+    )
+    photon_caustics_max_transmission_bounces: IntProperty(
+        name="Caustic Transmission Bounces",
+        description="Most glass surfaces a caustic photon may pass after the first surface it hits, as "
+        "Light Paths > Transmission does for a caustic seen directly. 1 suits a single solid glass object "
+        "in sunlight and removes speckles from light that bounced off walls before reaching the glass; "
+        "bottles with liquid or glass inside glass need more. Only photon caustics are affected; 1024 "
+        "keeps the Light Paths limit",
+        min=0, max=1024,
+        update=update_photon_caustics,
+        default=1024,
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "
