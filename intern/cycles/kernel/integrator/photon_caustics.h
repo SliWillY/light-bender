@@ -122,6 +122,20 @@ ccl_device_inline bool photon_path_bounces_allow(KernelGlobals kg,
          volume < kernel_data.integrator.max_volume_bounce;
 }
 
+/* The caustic bounce limits (M3.10.T1, D112): a photon's own glossy and transmission bounces after
+ * its first scattering vertex, whatever the camera path that gathers it. For a caustic seen
+ * directly by a diffuse receiver this is the Light Paths test with these limits. The trace stops a
+ * photon once its counts fail it (photon_trace_bounces_allow()), so a stored photon's counts pass
+ * it and a record's saturated count (photon_count_saturate(), PHOTON_RECORD_BOUNCE_MAX) never
+ * decides it. */
+ccl_device_inline bool photon_caustic_bounces_allow(KernelGlobals kg,
+                                                    const int glossy,
+                                                    const int transmission)
+{
+  return glossy < kernel_data.integrator.photon_max_glossy_bounce &&
+         transmission < kernel_data.integrator.photon_max_transmission_bounce;
+}
+
 /* The transparent count of a camera path on arrival at the light: T crossings in all, some of
  * them between x1 and the light if PHOTON_FLAG_TRANSPARENT_FIRST_SEGMENT. */
 ccl_device_inline bool photon_path_transparent_allows(KernelGlobals kg,
@@ -198,6 +212,7 @@ ccl_device_inline bool photon_gather_bounces_allow(KernelGlobals kg,
           camera->transmission + photon.transmission_bounce +
               (receiver == PHOTON_RECEIVER_TRANSMIT),
           camera->volume + photon.volume_bounce + (receiver == PHOTON_RECEIVER_VOLUME)) ||
+      !photon_caustic_bounces_allow(kg, photon.glossy_bounce, photon.transmission_bounce) ||
       !photon_path_transparent_allows(kg, camera->transparent + photon.transparent_bounce, flags))
   {
     return false;

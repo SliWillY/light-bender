@@ -281,6 +281,16 @@
  * camera path's counts (photon_gather_bounces_allow()), and the trace stops where no camera path
  * could use its photons any more (photon_trace_bounces_allow()).
  *
+ * Caustic bounce limits (Caustics > Max Bounces, M3.10.T1, D112): besides the above, a photon is
+ * used only while its own glossy and transmission counts after x1 are within the caustic limits
+ * (photon_caustic_bounces_allow()), whatever the camera path's counts. For a caustic seen directly
+ * by a diffuse receiver that is the Light Paths rule with those values, while camera paths keep
+ * the Light Paths limits for the glass itself and for caustics seen through it. Example: a solid
+ * glass prism in sunlight. Its rainbow (sun -> x1 into the prism -> x2 out -> floor) has one
+ * transmission after x1 and passes Transmission 1; the same light reaching the prism off the floor
+ * (sun -> x1 on the floor -> in -> out -> floor) has two and doesn't. The trace tests the limits
+ * after each bounce, so every stored photon passes them.
+ *
  * Object ray visibility, a light's Cast Shadow, light and shadow linking (decision D30: as stock).
  * Segment k of the photon runs from x(k-1) to xk (x0 on the light). The camera path runs it
  * backwards with the ray of its bounce at xk: a diffuse reflection (D), a glossy reflection,
@@ -4101,6 +4111,7 @@ ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
           photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission + 1, volume) ||
           (volume_receiver &&
            photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission, volume + 1))) &&
+         photon_caustic_bounces_allow(kg, glossy, transmission) &&
          photon_light_bounces_allow(kg, light->id, bounce, flags);
 }
 
@@ -5677,6 +5688,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                         zero_spectrum();
         }
         const float3 caustic_rgb = spectrum_to_rgb(caustic);
+        /* The caustic bounce limits passed at the photon's last bounce (photon_trace_bounces_allow())
+         * and a scatter adds neither a glossy nor a transmission bounce. */
         if ((!emit->casters_selected || via_caster) && !is_zero(caustic) &&
             isfinite_safe(caustic_rgb) && isfinite_safe(P) &&
             photon_volume_stack_receives(kg, volume_state) &&
