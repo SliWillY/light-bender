@@ -855,19 +855,22 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
     # paths keep Light Paths. 1024, the Light Paths maximum, adds no limit (Integrator's sockets).
     photon_caustics_max_glossy_bounces: IntProperty(
         name="Caustic Glossy Bounces",
-        description="Most glossy reflections a caustic photon may make after the first surface it hits. "
-        "Lower values remove faint caustics from light that reflects many times, for example inside a "
-        "prism. Only photon caustics are affected; 1024 keeps the Light Paths limit",
+        description="Most glossy reflections a caustic photon may make after the first surface or volume "
+        "that scatters it (transparent surfaces don't count). Lower values remove faint caustics from "
+        "light that reflects many times, for example inside a prism. Only photon caustics are affected; "
+        "1024 keeps the Light Paths limit",
         min=0, max=1024,
         update=update_photon_caustics,
         default=1024,
     )
     photon_caustics_max_transmission_bounces: IntProperty(
         name="Caustic Transmission Bounces",
-        description="Most glass surfaces a caustic photon may pass after the first surface it hits, as "
-        "Light Paths > Transmission does for a caustic seen directly. 1 suits a single solid glass object "
-        "in sunlight and removes speckles from light that bounced off walls before reaching the glass; "
-        "bottles with liquid or glass inside glass need more. Only photon caustics are affected; 1024 "
+        description="Most glass surfaces a caustic photon may pass after the first surface or volume that "
+        "scatters it (transparent surfaces don't count), as Light Paths > Transmission does for a caustic "
+        "seen directly. 1 suits a single solid glass object lit directly by the sun or a lamp, and removes "
+        "speckles from light that bounced off walls before reaching the glass. Each glass surface the light "
+        "crosses before that object counts, so through a glass window pane use 3; mirrors count as Glossy. "
+        "Bottles with liquid or glass inside glass need more. Only photon caustics are affected; 1024 "
         "keeps the Light Paths limit",
         min=0, max=1024,
         update=update_photon_caustics,
