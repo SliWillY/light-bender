@@ -869,7 +869,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "scatters it (transparent surfaces don't count), as Light Paths > Transmission does for a caustic "
         "seen directly. 1 suits a single solid glass object lit directly by the sun or a lamp, and removes "
         "speckles from light that bounced off walls before reaching the glass. Each glass surface the light "
-        "crosses before that object counts, so through a glass window pane use 3; mirrors count as Glossy. "
+        "crosses before that object counts, so through a glass window pane use 3, and after a mirror use 2. "
         "Bottles with liquid or glass inside glass need more. Only photon caustics are affected; 1024 "
         "keeps the Light Paths limit",
         min=0, max=1024,
