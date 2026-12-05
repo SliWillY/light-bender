@@ -5583,6 +5583,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
    * At a store throughput - throughput_cont is the direct part, gathered by a rough lobe too;
    * throughput_cont - throughput_kept the rest (see the store). */
   Spectrum throughput_cont = one_spectrum();
+  /* M3.11.T1: whether no scattering vertex so far was broad (KernelPhoton::caustic_direct),
+   * copied into each surface record at its store. */
+  bool caustic_direct = true;
   const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
   bool spectral = false;
 
@@ -5726,6 +5729,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           photon.volume_bounce = photon_count_saturate(record_volume);
           photon.no_glossy_receiver = 0;
           photon.direct = 0;
+          /* Volume Caustics' light stays in the denoised part (M3.11.T1). */
+          photon.caustic_direct = 0;
 #  if defined(__PHOTON_GUIDE__) && !defined(__KERNEL_GPU__)
           *r_guide_word = light.guide_word;
 #  endif
@@ -5785,6 +5790,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         throughput_kept *= scatter.weight;
         throughput_cont = throughput;
         scattered = true;
+        /* A volume scatter is a broad vertex (M3.11.T1). */
+        caustic_direct = false;
         /* Every kind carries the next segment, from a point that every ray sees. */
         kinds = PHOTON_KINDS_BOUNCE | kind_volume;
         bounce++;
@@ -5996,6 +6003,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
          * light (M3.5.GF), read with the direct bit. */
         photon.no_glossy_receiver = uint8_t(!(kinds & PHOTON_KIND_GLOSSY));
         photon.direct = part_direct[p];
+        photon.caustic_direct = uint8_t(caustic_direct);
 #if defined(__PHOTON_GUIDE__) && !defined(__KERNEL_GPU__)
         *r_guide_word = light.guide_word;
 #endif
@@ -6157,6 +6165,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
     /* The sharp lobe's closure index, before sd is shaded again (photon_sharp_camera_weight()). */
     const int sharp_index = sharp ? int(sc - sd.closure) : -1;
+    /* M3.11.T1: a broad vertex (KernelPhoton::caustic_direct), by what the photon sampled: a
+     * diffuse closure (a subsurface one is diffuse here, photon_bssrdf_to_diffuse()) or a rough
+     * reflection lobe, by the class frozen at shader evaluation, before sd is shaded again. Sharp
+     * glossy, transmission at any roughness (D67 A) and transparent crossings are not broad. */
+    const bool sampled_broad = (label & LABEL_DIFFUSE) ||
+                               ((label & LABEL_REFLECT) && photon_closure_is_rough(kg, sc));
     if (delta_weight && !(photon_label_kind(label) & kinds) && !(sharp && !scattered)) {
       /* The camera path's ray of this delta or sharp lobe doesn't see the previous vertex. At the
        * first scattering vertex light sampling can still reach the light through a sharp lobe:
@@ -6541,6 +6555,15 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       continue;
     }
     scattered = true;
+    /* M3.11.T1: the stores from here on aren't direct after a broad vertex; under the test rule
+     * (CYCLES_PHOTON_DIRECT_RULE=kept, the design's alternative) after any vertex whose kept
+     * weight isn't 0. */
+    if ((kernel_data.integrator.photon_class_debug & PHOTON_CLASS_DEBUG_KEPT_RULE) ?
+            !is_zero(weight_kept) :
+            sampled_broad)
+    {
+      caustic_direct = false;
+    }
 
     /* The next segment is carried by the camera rays that see this surface. */
     kinds = photon_bounce_kinds_seeing(kg, object);

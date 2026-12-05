@@ -4892,7 +4892,12 @@ void PhotonCausticsGPU::dump_pass(const KernelPhotonEmit &emit, const size_t num
     photon.volume_bounce = uint8_t(meta.volume_bounce);
     photon.no_glossy_receiver = uint8_t(meta.no_glossy_receiver);
     photon.direct = uint8_t(meta.direct);
-    photon.light_flags = meta.light_flags;
+    /* M3.11.T1: the CPU record's own byte, its light_flags without the GPU's bit for it. */
+    photon.caustic_direct = uint8_t(meta.caustic_direct);
+    photon.light_flags = photon_record_is_volume(record) ?
+                             meta.light_flags :
+                             (meta.light_flags &
+                              ~(uint(PHOTON_FLAG_CAUSTIC_DIRECT) << PHOTON_LIGHT_BITS));
     fwrite(&photon, sizeof(KernelPhoton), 1, f);
   }
   fclose(f);

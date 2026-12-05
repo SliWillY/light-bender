@@ -206,7 +206,7 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_photon_adaptive = PASS_UNUSED;
   kfilm->pass_photon_nt = PASS_UNUSED;
   kfilm->pass_photon_nt_combined = PASS_UNUSED;
-  kfilm->photon_pad3 = 0;
+  kfilm->pass_caustics_direct = PASS_UNUSED;
   kfilm->pass_photon_nt_diffuse = PASS_UNUSED;
   kfilm->pass_photon_nt_glossy = PASS_UNUSED;
   kfilm->pass_photon_nt_transmission = PASS_UNUSED;

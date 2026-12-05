@@ -59,6 +59,24 @@ enum PhotonFlag {
    * the photon scattered has a Light Path node, so its coefficient for photons can differ from
    * the camera's, and the beam takes the camera's, as the CPU does (photon_beam_accumulate()). */
   PHOTON_FLAG_VOLUME_CAMERA_SIGMA = (1 << 7),
+  /* M3.11.T1: on a GPU surface record (PHOTON_FLAG_VOLUME clear) the same bit holds
+   * KernelPhoton::caustic_direct; surface records never set PHOTON_FLAG_VOLUME_CAMERA_SIGMA, and
+   * every reader of the flag bits tests single bits, none of them this one on a surface record
+   * (photon_record_meta()). The CPU record keeps it in its own byte, never in light_flags. */
+  PHOTON_FLAG_CAUSTIC_DIRECT = (1 << 7),
+};
+
+/* KernelIntegrator::photon_class_debug (M3.11.T1), tests only, 0 in every render without the
+ * debug variables (set only while photons render): CYCLES_PHOTON_DEBUG_CLASS=direct|indirect
+ * makes every surface gather keep only the light classified direct (KernelPhoton::caustic_direct
+ * and a camera path without PATH_RAY_PHOTON_CAMERA_BROAD) or only the rest, =zero classifies no
+ * light direct; CYCLES_PHOTON_DIRECT_RULE=kept classifies photons by the design's alternative
+ * rule (no earlier vertex with a kept weight). */
+enum PhotonClassDebug {
+  PHOTON_CLASS_DEBUG_KEEP_DIRECT = (1 << 0),
+  PHOTON_CLASS_DEBUG_KEEP_INDIRECT = (1 << 1),
+  PHOTON_CLASS_DEBUG_ZERO = (1 << 2),
+  PHOTON_CLASS_DEBUG_KEPT_RULE = (1 << 3),
 };
 
 /* Microfacet closures narrower than this (alpha_x * alpha_y, roughness below about 0.1414) are
@@ -133,6 +151,15 @@ struct KernelPhoton {
    * (photon_trace.h, throughput_cont). 0 on receivers without a rough lobe, and for volume
    * photons. In what was padding. */
   uint8_t direct;
+  /* 1 if no scattering vertex of the photon before this store was broad (M3.11.T1): it sampled
+   * no diffuse closure (subsurface included) and no rough reflection lobe (at or above the Glossy
+   * Threshold, photon_closure_is_rough()), and didn't scatter in a volume; its first vertex
+   * counts. Such light, gathered by a camera path without a broad bounce, is the direct caustic
+   * that the denoisers leave out (PASS_CAUSTICS_DIRECT). A classification of the look only: it
+   * decides which light skips the denoiser, not what Combined estimates. 0 for volume photons.
+   * Unlike `direct`, which says what the cut removes at the last vertex. In the last padding
+   * byte; on the GPU in light_flags (PHOTON_FLAG_CAUSTIC_DIRECT). */
+  uint8_t caustic_direct;
 };
 
 static_assert(sizeof(KernelPhoton) == 60, "CPU photon records are 60 bytes");
@@ -248,7 +275,12 @@ ccl_device_inline KernelPhotonGPU photon_record_encode(const ccl_private KernelP
   record.power = photon_power_encode(
       float3(photon.power),
       make_float3(float(h0 >> 8) * inv, float(h1 >> 8) * inv, float(h2 >> 8) * inv));
-  record.light_flags = photon.light_flags;
+  /* A surface photon's caustic_direct in its flag bits (PHOTON_FLAG_CAUSTIC_DIRECT); a volume
+   * photon's is always 0, so its PHOTON_FLAG_VOLUME_CAMERA_SIGMA stays as it is. */
+  record.light_flags = photon.light_flags |
+                       (photon.caustic_direct ?
+                            (uint(PHOTON_FLAG_CAUSTIC_DIRECT) << PHOTON_LIGHT_BITS) :
+                            0u);
   const uint bits = PHOTON_RECORD_BOUNCE_BITS;
   record.bounces = uint(min(int(photon.diffuse_bounce), PHOTON_RECORD_BOUNCE_MAX)) |
                    (uint(min(int(photon.glossy_bounce), PHOTON_RECORD_BOUNCE_MAX)) << bits) |
@@ -310,6 +342,8 @@ struct PhotonRecordMeta {
   /* KernelPhoton::no_glossy_receiver (M3.T8), KernelPhoton::direct (M3.IQF). */
   bool no_glossy_receiver;
   bool direct;
+  /* KernelPhoton::caustic_direct (M3.11.T1). */
+  bool caustic_direct;
 };
 
 ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPhoton &photon)
@@ -323,6 +357,7 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.light_flags = photon.light_flags;
   meta.no_glossy_receiver = photon.no_glossy_receiver != 0;
   meta.direct = photon.direct != 0;
+  meta.caustic_direct = photon.caustic_direct != 0;
   return meta;
 }
 
@@ -339,6 +374,9 @@ ccl_device_inline PhotonRecordMeta photon_record_meta(const ccl_global KernelPho
   meta.light_flags = record.light_flags;
   meta.no_glossy_receiver = (record.bounces & PHOTON_RECORD_NO_GLOSSY_RECEIVER) != 0;
   meta.direct = (record.bounces & PHOTON_RECORD_DIRECT) != 0;
+  meta.caustic_direct = ((record.light_flags >> PHOTON_LIGHT_BITS) &
+                         uint(PHOTON_FLAG_VOLUME | PHOTON_FLAG_CAUSTIC_DIRECT)) ==
+                        uint(PHOTON_FLAG_CAUSTIC_DIRECT);
   return meta;
 }
 

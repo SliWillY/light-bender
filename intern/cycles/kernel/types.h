@@ -318,6 +318,13 @@ enum PathRayFlag : uint32_t {
    * sample is a probe, which keeps no photon light (photon_nt_init_sample(), photon_nt_write()).
    * Holds for the whole path; set only under PASS_PHOTON_NT. */
   PATH_RAY_PHOTON_NT_PROBE = (1U << 30U),
+
+  /* Light Bender (D63), M3.11.T1: the camera path has bounced off a lobe at or above the Glossy
+   * Threshold (reflection or transmission) or left a subsurface walk, so the photon light it
+   * gathers from here on carries that bounce's per-sample grain and is never the direct caustic
+   * kept out of the denoiser (PASS_CAUSTICS_DIRECT). Holds for the whole path; set only while
+   * photons render. */
+  PATH_RAY_PHOTON_CAMERA_BROAD = (1U << 31U),
 #endif
 };
 #ifdef __PHOTON_LAYOUT__
@@ -439,6 +446,10 @@ enum PassType {
 #ifdef __PHOTON_LAYOUT__
   /* Light gathered from the caustic photon pass. */
   PASS_CAUSTICS,
+  /* Light Bender (D63), M3.11.T1: the Caustics pass's direct share (photons whose path had no
+   * broad vertex, gathered by a camera path without one): an internal pass that the denoisers
+   * keep out of their input and add back. */
+  PASS_CAUSTICS_DIRECT,
 #endif
   PASS_CATEGORY_LIGHT_END = 31,
 

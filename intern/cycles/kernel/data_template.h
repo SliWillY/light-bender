@@ -163,7 +163,9 @@ KERNEL_STRUCT_MEMBER(film, int, pass_photon_adaptive)
  * or PASS_PHOTON_NT_COMBINED when it is off); PASS_UNUSED otherwise. */
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_combined)
-KERNEL_STRUCT_MEMBER(film, int, photon_pad3)
+/* Light Bender (D63), M3.11.T1 (in the place of a padding member): the Caustics pass's direct
+ * share (PASS_CAUSTICS_DIRECT), PASS_UNUSED unless a denoiser keeps it out. */
+KERNEL_STRUCT_MEMBER(film, int, pass_caustics_direct)
 /* Light Bender (D63), M3.STF item 2: under the probe test the photon light of the Indirect light
  * passes and of the light groups (group g at pass_photon_nt_lightgroup + 3 g), kept apart
  * (PASS_PHOTON_NT_LIGHT); PASS_UNUSED otherwise. Padded to 16 bytes. */
@@ -276,7 +278,8 @@ KERNEL_STRUCT_MEMBER(integrator, int, photon_nt_hold)
  * (photon_caustic_bounces_allow()); set only while photons render. Padded to 16 bytes. */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_max_glossy_bounce)
 KERNEL_STRUCT_MEMBER(integrator, int, photon_max_transmission_bounce)
-KERNEL_STRUCT_MEMBER(integrator, int, photon_pad1)
+/* M3.11.T1: PhotonClassDebug bits, tests only (in the place of a padding member). */
+KERNEL_STRUCT_MEMBER(integrator, int, photon_class_debug)
 KERNEL_STRUCT_MEMBER(integrator, int, photon_pad2)
 #else
 KERNEL_STRUCT_MEMBER(integrator, int, pad1)
