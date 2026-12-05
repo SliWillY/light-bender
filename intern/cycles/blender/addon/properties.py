@@ -866,12 +866,11 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
     photon_caustics_max_transmission_bounces: IntProperty(
         name="Caustic Transmission Bounces",
         description="Most glass surfaces a caustic photon may pass after the first surface or volume that "
-        "scatters it (transparent surfaces don't count), as Light Paths > Transmission does for a caustic "
-        "seen directly. 1 suits a single solid glass object lit directly by the sun or a lamp, and removes "
-        "speckles from light that bounced off walls before reaching the glass. Each glass surface the light "
-        "crosses before that object counts, so through a glass window pane use 3, and after a mirror use 2. "
-        "Bottles with liquid or glass inside glass need more. Only photon caustics are affected; 1024 "
-        "keeps the Light Paths limit",
+        "scatters it (transparent surfaces and smooth thin-walled glass don't count). At 1, speckles from "
+        "light that bounced off walls before reaching a solid glass object lit directly by the sun or a "
+        "lamp are removed, and the object's caustic stays. Behind a solid glass window the object's caustic "
+        "needs 3, after a mirror 2, and those speckles come back with it. Only photon caustics are "
+        "affected; 1024 keeps the Light Paths limit",
         min=0, max=1024,
         update=update_photon_caustics,
         default=1024,
