@@ -366,11 +366,13 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
    * Guiding is on (get_photon_caustics_params()). */
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
   /* The caustic bounce limits (M3.10.T1, D112), plus one as the Light Paths limits above: a
-   * photon's own glossy and transmission bounces after its first scattering vertex. */
-  kintegrator->photon_max_glossy_bounce = use_photons ? photon_caustics_max_glossy_bounce + 1 : 0;
-  kintegrator->photon_max_transmission_bounce = use_photons ?
-                                                    photon_caustics_max_transmission_bounce + 1 :
-                                                    0;
+   * photon's own glossy and transmission bounces after its first scattering vertex. Clamped to
+   * the add-on's range first, for API callers: below 0 would keep photons the gather rejects, and
+   * INT_MAX would overflow the + 1. */
+  kintegrator->photon_max_glossy_bounce =
+      use_photons ? clamp(photon_caustics_max_glossy_bounce, 0, 1024) + 1 : 0;
+  kintegrator->photon_max_transmission_bounce =
+      use_photons ? clamp(photon_caustics_max_transmission_bounce, 0, 1024) + 1 : 0;
   if (use_photons && photon_params.rough_threshold == 0.0f &&
       photon_rough_threshold(photon_caustics_glossy_threshold) > 0.0f)
   {
