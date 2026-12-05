@@ -753,6 +753,7 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
                          path_flag,
                          &probe,
                          throughput * L * map->intensity,
+                         zero_spectrum(),
                          buffer))
     {
       INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
@@ -1642,6 +1643,11 @@ ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
   photon_gather_passes_init(kg, state, map, path_flag, buffer, throughput, &passes);
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
+  /* The direct caustic's share (M3.11.T1), as integrate_surface_photon_gather(). */
+  PhotonGatherDirect direct_sum;
+  PhotonGatherDirect *direct = photon_gather_direct_init(kg, path_flag, &direct_sum) ?
+                                   &direct_sum :
+                                   nullptr;
 #    ifdef __PHOTON_GUIDE__
   /* Guiding: the gather's credit, where its map's pass is being counted, as
    * integrate_surface_photon_gather(). */
@@ -1651,14 +1657,24 @@ ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
     photon_guide_reservoir_init(&guide_reservoir, state);
     guide = &guide_reservoir;
   }
-  const Spectrum L = photon_gather<false>(kg, state, sd, map, &kern, camera, nullptr, guide);
+  const Spectrum L = photon_gather<false>(
+      kg, state, sd, map, &kern, camera, nullptr, direct, guide);
   if (guide) {
     photon_guide_credit(state, map, guide, throughput);
   }
 #    else
-  const Spectrum L = photon_gather<false>(kg, state, sd, map, &kern, camera, nullptr);
+  const Spectrum L = photon_gather<false>(kg, state, sd, map, &kern, camera, nullptr, direct);
 #    endif
-  photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
+  photon_gather_write(kg,
+                      state,
+                      map,
+                      path_flag,
+                      path_flag,
+                      throughput,
+                      L,
+                      photon_gather_direct_get(direct),
+                      &passes,
+                      buffer);
 }
 #  endif /* __KERNEL_CUDA_PHOTON_COOP__ */
 

@@ -281,6 +281,58 @@ ccl_device_inline Spectrum photon_gather_sum_get(const ccl_private PhotonGatherS
 #endif
 }
 
+/* The direct caustic (M3.11.T1): the light of photons classified direct
+ * (KernelPhoton::caustic_direct: no broad scattering vertex before the store) gathered by a camera
+ * path that has no broad bounce before the receiver (no PATH_RAY_PHOTON_CAMERA_BROAD). Summed
+ * beside the gather's L, with the same terms in the same order, when the direct pass exists
+ * (KernelFilm::pass_caustics_direct), so that the denoisers can hold it out of their input; the
+ * test filter (KernelIntegrator::photon_class_debug, PhotonClassDebug) keeps only one class in L,
+ * every pass and the direct sum, never in Guiding's credit (its tables must not change). */
+struct PhotonGatherDirect {
+  PhotonGatherSum L;
+  /* The weight L is scaled by, as the gather's own result (inv_kernel_area x the subset's). */
+  float scale;
+  /* The camera path counts as sharp: photons classified direct are direct here. */
+  bool camera_sharp;
+  /* Sum the direct share into L (the direct pass exists). */
+  bool sum;
+  /* PHOTON_CLASS_DEBUG_KEEP_DIRECT or PHOTON_CLASS_DEBUG_KEEP_INDIRECT, else 0. */
+  int filter;
+};
+
+/* Set up *direct for a surface gather with path flag path_flag; returns false (nothing to do, the
+ * gather runs as without the direct caustic) when there is neither a direct pass nor a test
+ * filter, as in every render with the defaults. */
+ccl_device_inline bool photon_gather_direct_init(KernelGlobals kg,
+                                                 const uint32_t path_flag,
+                                                 ccl_private PhotonGatherDirect *direct)
+{
+  const int debug = kernel_data.integrator.photon_class_debug;
+  direct->sum = kernel_data.film.pass_caustics_direct != PASS_UNUSED;
+  direct->filter = debug &
+                   (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT);
+  if (!direct->sum && !direct->filter) {
+    return false;
+  }
+  direct->camera_sharp = !(path_flag & PATH_RAY_PHOTON_CAMERA_BROAD) &&
+                         !(debug & PHOTON_CLASS_DEBUG_ZERO);
+  direct->scale = 0.0f;
+  photon_gather_sum_init(&direct->L);
+  return true;
+}
+
+/* Whether a gather keeps a photon of class is_direct under the test filter. */
+ccl_device_inline bool photon_gather_direct_keeps(const int filter, const bool is_direct)
+{
+  return (filter == 0) || (is_direct == (filter == PHOTON_CLASS_DEBUG_KEEP_DIRECT));
+}
+
+/* The direct share of the gather's result, in its units. */
+ccl_device_inline Spectrum photon_gather_direct_get(const ccl_private PhotonGatherDirect *direct)
+{
+  return direct ? photon_gather_sum_get(&direct->L) * direct->scale : zero_spectrum();
+}
+
 /* Most light groups a gather sums separately; a photon of any further group is written at once
  * (photon_gather_lightgroup_add()). */
 #define PHOTON_GATHER_MAX_LIGHTGROUPS 8
@@ -650,6 +702,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
                                   const ccl_private PhotonGatherKernel *kern,
                                   const ccl_private PhotonGatherBounces *camera,
                                   ccl_private PhotonGatherPasses *passes,
+                                  ccl_private PhotonGatherDirect *direct,
                                   ccl_private PhotonGuideReservoir *guide = nullptr)
 {
   PhotonGatherSum L;
@@ -825,7 +878,19 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       /* The photon density is flux per unit of geometric area, while Cycles' BSDF evaluation
        * includes the cosine to the shading normal: divide by the geometric cosine. */
       const Spectrum power = rgb_to_spectrum(photon_record_power(photon));
-      photon_gather_sum_add(&L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
+      /* The direct caustic (M3.11.T1): its share summed with the same term; the test filter skips
+       * the other class everywhere but in Guiding's credit. */
+      bool keep = true;
+      if (direct) {
+        const bool is_direct = direct->camera_sharp && meta.caustic_direct;
+        keep = photon_gather_direct_keeps(direct->filter, is_direct);
+        if (keep && is_direct && direct->sum) {
+          photon_gather_sum_add(&direct->L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
+        }
+      }
+      if (keep) {
+        photon_gather_sum_add(&L, eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power);
+      }
 #ifdef __PHOTON_GUIDE__
       if (guide) {
         photon_guide_reservoir_add(
@@ -835,7 +900,7 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
       }
 #endif
 
-      if (use_passes) {
+      if (use_passes && keep) {
         const float weight = pdf_diffuse / (pdf_all * cos_g) * subset_weight;
         if (passes->split) {
           photon_gather_sum_add(&passes->diffuse, split_eval.diffuse * weight * power);
@@ -854,6 +919,9 @@ ccl_device Spectrum photon_gather(KernelGlobals kg,
     guide->scale = kern->inv_kernel_area * subset_weight;
   }
 #endif
+  if (direct) {
+    direct->scale = kern->inv_kernel_area * subset_weight;
+  }
   /* The subset's weight on the sum (exactly the sum without a subset). */
   return photon_gather_sum_get(&L) * (kern->inv_kernel_area * subset_weight);
 }
@@ -1054,6 +1122,7 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
                                            const uint32_t path_flag,
                                            ccl_private float *probe,
                                            const Spectrum light,
+                                           const Spectrum light_direct,
                                            ccl_global float *ccl_restrict buffer)
 {
   const float w = map->nt_weight;
@@ -1084,11 +1153,18 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, weighted);
   }
+  /* The direct caustic's share (M3.11.T1), weighted as the Caustics pass; read out by 1 / W as it
+   * is (PassAccessor). */
+  if (kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
+                             ensure_finite(light_direct * w));
+  }
   return true;
 }
 
 /* Write gathered light L to the combined and Caustics passes, and to the light passes (as
- * pass_flag files it) and light groups set up in passes. */
+ * pass_flag files it) and light groups set up in passes; L_direct, the direct caustic's share of L
+ * (M3.11.T1, zero without the direct pass), to the direct pass by the Caustics pass's weights. */
 ccl_device_inline void photon_gather_write(KernelGlobals kg,
                                            IntegratorState state,
                                            const ccl_global KernelPhotonMap *map,
@@ -1096,10 +1172,11 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
                                            const uint32_t pass_flag,
                                            const Spectrum throughput,
                                            const Spectrum L,
+                                           const Spectrum L_direct,
                                            const ccl_private PhotonGatherPasses *passes,
                                            ccl_global float *ccl_restrict buffer)
 {
-  if (is_zero(L)) {
+  if (is_zero(L) && is_zero(L_direct)) {
     return;
   }
 
@@ -1128,8 +1205,14 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     float probe = (path_flag & PATH_RAY_PHOTON_NT_PROBE) ?
                       INTEGRATOR_STATE(state, path, photon_probe) :
                       0.0f;
-    if (!photon_nt_write(
-            kg, map, path_visibility, path_flag, &probe, throughput * L * intensity, buffer))
+    if (!photon_nt_write(kg,
+                         map,
+                         path_visibility,
+                         path_flag,
+                         &probe,
+                         throughput * L * intensity,
+                         throughput * L_direct * intensity,
+                         buffer))
     {
       INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
       return;
@@ -1152,6 +1235,15 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
     photon_film_write_combined(kg, path_visibility, path_flag, sample, contribution, buffer);
     if (kernel_data.film.pass_caustics != PASS_UNUSED) {
       film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
+    }
+    /* The direct caustic's share (M3.11.T1), by the Caustics pass's expression. */
+    if (kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+      Spectrum contribution_direct = throughput * L_direct;
+      if (intensity != 1.0f) {
+        contribution_direct *= intensity;
+      }
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
+                               ensure_finite(contribution_direct));
     }
   }
 
@@ -1250,6 +1342,11 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);
   passes.inv_kernel_area = kern.inv_kernel_area;
+  /* The direct caustic's share (M3.11.T1), only with the direct pass or the test filter. */
+  PhotonGatherDirect direct_sum;
+  PhotonGatherDirect *direct = photon_gather_direct_init(kg, path_flag, &direct_sum) ?
+                                   &direct_sum :
+                                   nullptr;
 #ifdef __PHOTON_GUIDE__
   /* Guiding: the gather's credit, where its map's pass is being counted. */
   PhotonGuideReservoir guide_reservoir;
@@ -1258,18 +1355,28 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     photon_guide_reservoir_init(&guide_reservoir, state);
     guide = &guide_reservoir;
   }
-  const Spectrum L = use_passes ?
-                         photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes, guide) :
-                         photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr, guide);
+  const Spectrum L = use_passes ? photon_gather<true>(
+                                      kg, state, sd, map, &kern, &camera, &passes, direct, guide) :
+                                  photon_gather<false>(
+                                      kg, state, sd, map, &kern, &camera, nullptr, direct, guide);
   if (guide) {
     photon_guide_credit(state, map, guide, throughput);
   }
 #else
   const Spectrum L = use_passes ?
-                         photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes) :
-                         photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr);
+                         photon_gather<true>(kg, state, sd, map, &kern, &camera, &passes, direct) :
+                         photon_gather<false>(kg, state, sd, map, &kern, &camera, nullptr, direct);
 #endif
-  photon_gather_write(kg, state, map, path_flag, path_flag, throughput, L, &passes, buffer);
+  photon_gather_write(kg,
+                      state,
+                      map,
+                      path_flag,
+                      path_flag,
+                      throughput,
+                      L,
+                      photon_gather_direct_get(direct),
+                      &passes,
+                      buffer);
 }
 
 /* The beam estimate on the GPU (Volume Caustics on OptiX). The volume photons near a camera
@@ -1734,7 +1841,10 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
                                                             render_buffer)
 {
   const ccl_global KernelPhotonMap *map = photon_kernel_map(kg, state);
-  if (map == nullptr || map->num_volume_photons == 0) {
+  /* The test filter keeping only the direct caustic (M3.11.T1): volume light is never direct. */
+  if (map == nullptr || map->num_volume_photons == 0 ||
+      (kernel_data.integrator.photon_class_debug & PHOTON_CLASS_DEBUG_KEEP_DIRECT))
+  {
     return;
   }
   /* On the GPU a segment whose shader evaluation missed the image cache is shaded again
@@ -1769,7 +1879,9 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
                                       kg, ray, sd, sigma_s, sigma_t, map, &camera, nullptr);
   const uint32_t pass_flag = (path_flag & PATH_RAY_ANY_PASS) ? path_flag :
                                                                (path_flag | PATH_RAY_VOLUME_PASS);
-  photon_gather_write(kg, state, map, path_flag, pass_flag, throughput, L, &passes, buffer);
+  /* Volume photons are never direct (M3.11.T1: beam light stays in the denoised part). */
+  photon_gather_write(
+      kg, state, map, path_flag, pass_flag, throughput, L, zero_spectrum(), &passes, buffer);
 }
 
 /* The beam estimate on a camera segment through a stack with a heterogeneous volume (from
