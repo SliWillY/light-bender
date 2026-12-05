@@ -26,6 +26,7 @@
 
 /* Light Bender: photon caustics. */
 #include <atomic>
+#include <cstring>
 
 CCL_NAMESPACE_BEGIN
 
@@ -70,6 +71,42 @@ static float photon_rough_threshold(const float setting)
   /* Never below the sharp-lobe bound (photon_caustics_types.h). */
   assert(threshold >= PHOTON_SHARP_ALPHA_SQUARED);
   return threshold;
+}
+
+/* KernelIntegrator::photon_class_debug (M3.11.T1, PhotonClassDebug), tests only, from the test
+ * variables CYCLES_PHOTON_DEBUG_CLASS (direct, indirect or zero) and CYCLES_PHOTON_DIRECT_RULE
+ * (kept), read once per process. 0 without them. */
+static int photon_class_debug_flags()
+{
+  static const int flags = []() {
+    int result = 0;
+    const char *value = getenv("CYCLES_PHOTON_DEBUG_CLASS");
+    if (value && *value) {
+      if (strcmp(value, "direct") == 0) {
+        result |= PHOTON_CLASS_DEBUG_KEEP_DIRECT;
+      }
+      else if (strcmp(value, "indirect") == 0) {
+        result |= PHOTON_CLASS_DEBUG_KEEP_INDIRECT;
+      }
+      else if (strcmp(value, "zero") == 0) {
+        result |= PHOTON_CLASS_DEBUG_ZERO;
+      }
+      else {
+        LOG_WARNING << "Caustic photons: CYCLES_PHOTON_DEBUG_CLASS=" << value
+                    << " not known (direct, indirect or zero), ignored";
+      }
+    }
+    const char *rule = getenv("CYCLES_PHOTON_DIRECT_RULE");
+    if (rule && strcmp(rule, "kept") == 0) {
+      result |= PHOTON_CLASS_DEBUG_KEPT_RULE;
+    }
+    if (result) {
+      LOG_INFO << "Caustic photons: direct classification test flags " << result
+               << " (CYCLES_PHOTON_DEBUG_CLASS, CYCLES_PHOTON_DIRECT_RULE)";
+    }
+    return result;
+  }();
+  return flags;
 }
 
 /* Halton sequence generator using only integer numbers.
@@ -365,6 +402,8 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
    * Guiding is on (get_photon_caustics_params()). */
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
+  /* The direct caustic's test classification (M3.11.T1), only while photons render. */
+  kintegrator->photon_class_debug = use_photons ? photon_class_debug_flags() : 0;
   /* The caustic bounce limits (M3.10.T1, D112), plus one as the Light Paths limits above: a
    * photon's own glossy and transmission bounces after its first scattering vertex. Clamped to
    * the add-on's range first, for API callers: below 0 would keep photons the gather rejects, and
