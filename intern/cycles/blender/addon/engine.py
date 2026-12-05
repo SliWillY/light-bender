@@ -180,6 +180,11 @@ def system_info():
     return _cycles.system_info()
 
 
+def _photon_direct_pass_output():
+    import os
+    return os.environ.get("CYCLES_PHOTON_DIRECT_PASS", "") == "1"
+
+
 def list_render_passes(scene, srl):
     import _cycles
     from bpy.app.translations import pgettext_n as n_
@@ -218,6 +223,9 @@ def list_render_passes(scene, srl):
     if crl.use_pass_volume_transmit:       yield (n_("Volume Transmit"),       "RGB",  'COLOR')
     # Light Bender: photon caustics.
     if crl.use_pass_caustics:              yield (n_("Caustics"),              "RGB",  'COLOR')
+    # The direct caustic (M3.11.T1), the share the denoisers can hold out: a test output only, never
+    # in the interface (environment variable CYCLES_PHOTON_DIRECT_PASS=1).
+    if _photon_direct_pass_output():       yield ("Caustics Direct",         "RGB",  'COLOR')
     if crl.use_pass_volume_majorant:       yield (n_("Volume Majorant"),       "Z",    'VALUE')
     if srl.use_pass_emit:                  yield (n_("Emission"),              "RGB",  'COLOR')
     if srl.use_pass_environment:           yield (n_("Environment"),           "RGB",  'COLOR')

@@ -326,6 +326,13 @@ void PassAccessor::init_kernel_film_convert(KernelFilmConvert *kfilm_convert,
       kfilm_convert->pass_photon_nt_part = pass_caustics;
       kfilm_convert->photon_nt_only = 1;
     }
+    /* Light Bender (D63), M3.11.T1: the direct caustic, weighted as the Caustics pass. */
+    else if (type == PASS_CAUSTICS_DIRECT &&
+             pass_access_info_.offset == buffer_params.get_pass_offset(PASS_CAUSTICS_DIRECT))
+    {
+      kfilm_convert->pass_photon_nt_part = pass_access_info_.offset;
+      kfilm_convert->photon_nt_only = 1;
+    }
     else if (pass_access_info_.is_lightgroup) {
       /* Item 2: a light group's photon light, by the group's name. Where the groups have none
        * (Film::device_update() logs why), the kernel wrote their photon light with equal weights. */

@@ -69,6 +69,8 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("volume_transmit", PASS_VOLUME_TRANSMIT);
     /* Light Bender: photon caustics. */
     pass_type_enum.insert("caustics", PASS_CAUSTICS);
+    /* Light Bender (D63), M3.11.T1: the Caustics pass's direct share. */
+    pass_type_enum.insert("caustics_direct", PASS_CAUSTICS_DIRECT);
 
     /* Data passes. */
     pass_type_enum.insert("depth", PASS_DEPTH);
@@ -223,6 +225,8 @@ PassInfo Pass::get_info(const PassType type,
     case PASS_BACKGROUND:
     /* Light Bender: photon caustics. */
     case PASS_CAUSTICS:
+    /* Light Bender (D63), M3.11.T1: the Caustics pass's direct share, in its units. */
+    case PASS_CAUSTICS_DIRECT:
       pass_info.num_components = 3;
       pass_info.use_exposure = true;
       break;
