@@ -284,12 +284,13 @@
  * Caustic bounce limits (Caustics > Max Bounces, M3.10.T1, D112): besides the above, a photon is
  * used only while its own glossy and transmission counts after x1 are within the caustic limits
  * (photon_caustic_bounces_allow()), whatever the camera path's counts. For a caustic seen directly
- * by a diffuse receiver that is the Light Paths rule with those values, while camera paths keep
- * the Light Paths limits for the glass itself and for caustics seen through it. Example: a solid
- * glass prism in sunlight. Its rainbow (sun -> x1 into the prism -> x2 out -> floor) has one
- * transmission after x1 and passes Transmission 1; the same light reaching the prism off the floor
- * (sun -> x1 on the floor -> in -> out -> floor) has two and doesn't. The trace tests the limits
- * after each bounce, so every stored photon passes them.
+ * on an opaque diffuse surface or in a volume that is the Light Paths rule with those values (a
+ * translucent or rough glossy receiver adds its own bounce in Light Paths only), while camera
+ * paths keep the Light Paths limits for the glass itself and for caustics seen through it.
+ * Example: a solid glass prism in sunlight. Its rainbow (sun -> x1 into the prism -> x2 out ->
+ * floor) has one transmission after x1 and passes Transmission 1; the same light reaching the
+ * prism off the floor (sun -> x1 on the floor -> in -> out -> floor) has two and doesn't. The
+ * trace tests the limits after each bounce, so every stored photon passes them.
  *
  * Object ray visibility, a light's Cast Shadow, light and shadow linking (decision D30: as stock).
  * Segment k of the photon runs from x(k-1) to xk (x0 on the light). The camera path runs it

@@ -124,10 +124,12 @@ ccl_device_inline bool photon_path_bounces_allow(KernelGlobals kg,
 
 /* The caustic bounce limits (M3.10.T1, D112): a photon's own glossy and transmission bounces after
  * its first scattering vertex, whatever the camera path that gathers it. For a caustic seen
- * directly by a diffuse receiver this is the Light Paths test with these limits. The trace stops a
- * photon once its counts fail it (photon_trace_bounces_allow()), so a stored photon's counts pass
- * it and a record's saturated count (photon_count_saturate(), PHOTON_RECORD_BOUNCE_MAX) never
- * decides it. */
+ * directly on an opaque diffuse surface or in a volume this is the Light Paths test with these
+ * limits. A translucent or rough glossy receiver adds its own bounce to the Light Paths test
+ * (photon_path_bounces_allow()) but not to this one, by design: the limits count the photon's
+ * bounces, not the receiver's (D112). The trace stops a photon once its counts fail it
+ * (photon_trace_bounces_allow()), so a stored photon's counts pass it and a record's saturated
+ * count (photon_count_saturate(), PHOTON_RECORD_BOUNCE_MAX) never decides it. */
 ccl_device_inline bool photon_caustic_bounces_allow(KernelGlobals kg,
                                                     const int glossy,
                                                     const int transmission)
