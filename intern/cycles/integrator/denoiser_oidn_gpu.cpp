@@ -374,7 +374,63 @@ bool OIDNDenoiserGPU::denoise_run(const DenoiseContext &context, const DenoisePa
   }
 
   oidnSetFilterInt(base_.oidn_filter_, "cleanAux", params_.prefilter != DENOISER_PREFILTER_FAST);
+
+  /* Light Bender (D63), M3.11.T1: CYCLES_PHOTON_DENOISE_IDENTITY=1 leaves the input in place as
+   * the output; the exposure lock (denoise_photon_exposure(), for this pass only) as inputScale,
+   * back to NaN after, as the filter is reused. */
+  const float photon_input_scale = photon_input_scale_;
+  photon_input_scale_ = NAN;
+  if (denoise_photon_identity()) {
+    return true;
+  }
+  if (!std::isnan(photon_input_scale)) {
+    oidnSetFilterFloat(base_.oidn_filter_, "inputScale", photon_input_scale);
+    const bool ok = commit_and_execute_filter(base_.oidn_filter_);
+    oidnSetFilterFloat(base_.oidn_filter_, "inputScale", NAN);
+    return ok;
+  }
   return commit_and_execute_filter(base_.oidn_filter_);
+}
+
+/* Light Bender (D63), M3.11.T1: the input copied to the host through an OIDN buffer over the
+ * device memory (as set_filter_pass() shares the passes), then OIDN's autoexposure rule as the CPU
+ * denoiser's lock computes it. The queue's copy kernel is done first. */
+bool OIDNDenoiserGPU::denoise_photon_exposure(const DenoiseContext &context, const device_ptr d_rgb)
+{
+  if (!base_.oidn_device_ || !d_rgb) {
+    return false;
+  }
+  const int width = context.buffer_params.width;
+  const int height = context.buffer_params.height;
+  const size_t num_bytes = size_t(width) * size_t(height) * 3 * sizeof(float);
+  if (!denoiser_queue_->synchronize()) {
+    return false;
+  }
+  OIDNBuffer oidn_buffer = nullptr;
+#  if defined(OIDN_DEVICE_METAL) && defined(WITH_METAL)
+  if (denoiser_device_->info.type == DEVICE_METAL) {
+    oidn_buffer = oidnNewSharedBufferFromMetal(base_.oidn_device_,
+                                               denoiser_device_->get_native_buffer(d_rgb));
+  }
+  else
+#  endif
+  {
+    oidn_buffer = oidnNewSharedBuffer(base_.oidn_device_, (void *)d_rgb, num_bytes);
+  }
+  if (!oidn_buffer) {
+    return false;
+  }
+  vector<float> rgb(size_t(width) * size_t(height) * 3);
+  oidnReadBuffer(oidn_buffer, 0, num_bytes, rgb.data());
+  oidnReleaseBuffer(oidn_buffer);
+  const char *error_message = nullptr;
+  if (oidnGetDeviceError(base_.oidn_device_, &error_message) != OIDN_ERROR_NONE) {
+    LOG_WARNING << "Caustic photons: OIDN error reading the input for the exposure lock: "
+                << (error_message ? error_message : "unspecified");
+    return false;
+  }
+  photon_input_scale_ = photon_oidn_autoexposure(rgb.data(), 3, int64_t(width) * 3, width, height);
+  return true;
 }
 
 void OIDNDenoiserGPU::set_filter_pass(OIDNFilter filter,

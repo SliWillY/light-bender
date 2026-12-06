@@ -55,6 +55,12 @@ class OptiXDenoiser : public DenoiserGPU {
   /* Run configured denoiser. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) override;
 
+  /* Light Bender (D63), M3.11.T1: the exposure lock: optixDenoiserComputeIntensity() and
+   * optixDenoiserComputeAverageColor() of the given input into photon_exposure_, which the next
+   * denoise_run() hands to OptiX as hdrIntensity and hdrAverageColor (OptiX computes both from
+   * its input when they are null, as in stock). */
+  bool denoise_photon_exposure(const DenoiseContext &context, device_ptr d_rgb) override;
+
   OptixDenoiser optix_denoiser_ = nullptr;
 
   /* Configuration size, as provided to `optixDenoiserSetup`.
@@ -72,6 +78,12 @@ class OptiXDenoiser : public DenoiserGPU {
   bool use_pass_normal_ = false;
   bool use_pass_motion_ = false;
   bool use_upscale_model_ = false;
+
+  /* Light Bender (D63), M3.11.T1: denoise_photon_exposure()'s result: [0] the intensity, [1..3]
+   * the average log color, then scratch when the state's is too small. */
+  device_only_memory<float> photon_exposure_;
+  /* Whether photon_exposure_ holds the lock for the next denoise_run() (reset there). */
+  bool photon_exposure_set_ = false;
 };
 
 CCL_NAMESPACE_END

@@ -15,7 +15,10 @@
 CCL_NAMESPACE_BEGIN
 
 OptiXDenoiser::OptiXDenoiser(Device *denoiser_device, const DenoiseParams &params)
-    : DenoiserGPU(denoiser_device, params), state_(denoiser_device, "__denoiser_state", true)
+    : DenoiserGPU(denoiser_device, params),
+      state_(denoiser_device, "__denoiser_state", true),
+      /* Light Bender (D63), M3.11.T1: denoise_photon_exposure(). */
+      photon_exposure_(denoiser_device, "__denoiser_photon_exposure", true)
 {
 }
 
@@ -212,6 +215,75 @@ bool OptiXDenoiser::denoise_configure_if_needed(DenoiseContext &context)
   return true;
 }
 
+/* Light Bender (D63), M3.11.T1: which of OptiX's exposure inputs the lock sets, read once from
+ * CYCLES_PHOTON_DENOISE_LOCK_PARTS: 1 hdrIntensity, 2 hdrAverageColor, 3 both (unset: 3). Read only
+ * where the lock acts, so only while photons render. */
+static int photon_lock_parts()
+{
+  static const int parts = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_LOCK_PARTS");
+    const int parts = (value != nullptr && value[0] != '\0') ? (atoi(value) & 3) : 3;
+    if (parts != 3) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK_PARTS=" << parts
+               << ", the OptiX exposure lock sets "
+               << (parts == 1 ? "hdrIntensity only" :
+                   parts == 2 ? "hdrAverageColor only" :
+                                "neither input");
+    }
+    return parts;
+  }();
+  return parts;
+}
+
+/* Light Bender (D63), M3.11.T1: OptiX's own exposure of the input at d_rgb, computed on the
+ * denoiser's stream before the holdout changes the input. The same functions OptiX runs when
+ * hdrIntensity and hdrAverageColor are null; with tiles (images over 4096 pixels wide or high)
+ * the lock is the full image's, where OptiX alone computes it per tile (a known limit). */
+bool OptiXDenoiser::denoise_photon_exposure(const DenoiseContext &context, const device_ptr d_rgb)
+{
+  if (optix_denoiser_ == nullptr || !d_rgb) {
+    return false;
+  }
+  OptixImage2D image = {};
+  image.data = d_rgb;
+  image.width = context.buffer_params.width;
+  image.height = context.buffer_params.height;
+  image.pixelStrideInBytes = 3 * sizeof(float);
+  image.rowStrideInBytes = image.pixelStrideInBytes * context.buffer_params.width;
+  image.format = OPTIX_PIXEL_FORMAT_FLOAT3;
+
+  /* The scratch: the state's when it is large enough (OptiX's own use of it comes later on the
+   * same stream), else room after the four floats, 256 bytes in. */
+  const size_t scratch_size = max(sizes_.computeIntensitySizeInBytes,
+                                  sizes_.computeAverageColorSizeInBytes);
+  const bool use_state_scratch = scratch_size <= sizes_.withOverlapScratchSizeInBytes;
+  photon_exposure_.alloc_to_device(64 + (use_state_scratch ? 0 : divide_up(scratch_size, 4)),
+                                   false);
+  const CUdeviceptr scratch = use_state_scratch ?
+                                  state_.device_pointer + sizes_.stateSizeInBytes :
+                                  photon_exposure_.device_pointer + 64 * sizeof(float);
+  const size_t scratch_bytes = use_state_scratch ? sizes_.withOverlapScratchSizeInBytes :
+                                                   scratch_size;
+  CUstream stream = static_cast<OptiXDeviceQueue *>(denoiser_queue_.get())->stream();
+  optix_device_assert(denoiser_device_,
+                      optixDenoiserComputeIntensity(optix_denoiser_,
+                                                    stream,
+                                                    &image,
+                                                    photon_exposure_.device_pointer,
+                                                    scratch,
+                                                    scratch_bytes));
+  optix_device_assert(denoiser_device_,
+                      optixDenoiserComputeAverageColor(optix_denoiser_,
+                                                       stream,
+                                                       &image,
+                                                       photon_exposure_.device_pointer +
+                                                           sizeof(float),
+                                                       scratch,
+                                                       scratch_bytes));
+  photon_exposure_set_ = true;
+  return true;
+}
+
 bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass &pass)
 {
   /* Set up input and output layer information. */
@@ -307,6 +379,23 @@ bool OptiXDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass
 
   /* Finally run denoising. */
   OptixDenoiserParams params = {}; /* All parameters are disabled/zero. */
+
+  /* Light Bender (D63), M3.11.T1: the exposure lock (denoise_photon_exposure(), for this pass
+   * only), and CYCLES_PHOTON_DENOISE_IDENTITY=1, which leaves the input in place as the output
+   * (no upscaling then: the holdout and the lock need equal sizes). */
+  if (photon_exposure_set_) {
+    photon_exposure_set_ = false;
+    const int parts = photon_lock_parts();
+    if (parts & 1) {
+      params.hdrIntensity = photon_exposure_.device_pointer;
+    }
+    if (parts & 2) {
+      params.hdrAverageColor = photon_exposure_.device_pointer + sizeof(float);
+    }
+  }
+  if (denoise_photon_identity() && !use_upscale_model_) {
+    return true;
+  }
 
   optix_device_assert(denoiser_device_,
                       optixUtilDenoiserInvokeTiled(

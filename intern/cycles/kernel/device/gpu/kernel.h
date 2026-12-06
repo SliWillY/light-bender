@@ -1027,7 +1027,14 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              const int pass_stride,
                              const int pass_denoised,
                              /* Light Bender (D63), M3.5.QSP: the color above the clamp. */
-                             ccl_global float *clamp_excess)
+                             ccl_global float *clamp_excess,
+                             /* Light Bender (D63), M3.11.T1: the direct caustic held out and
+                              * its row order, the exposure lock's copy of the input, and
+                              * whether the input is clamped (OptiX; stock clamps always). */
+                             const ccl_global float *photon_direct,
+                             const int photon_direct_flip_y,
+                             ccl_global float *photon_input_copy,
+                             const int photon_clamp)
 {
   const int work_index = ccl_gpu_global_id_x();
   const int y = work_index / width;
@@ -1044,6 +1051,28 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
   /* Light Bender (D63), M3.5.QSPF: the clamp's upper bound, written once for the clamp below and
    * the excess kept above it (the same value as stock's literal). */
   const float color_clamp_max = 10000.0f;
+  /* Light Bender (D63), M3.11.T1: the exposure lock's copy of the denoiser's input as today's
+   * denoise sees it (clamped when the input is), in the input's row order; the color itself is
+   * left as it is for the pass below. Null otherwise. */
+  if (photon_input_copy) {
+    ccl_global float *copy = photon_input_copy +
+                             (uint64_t(x) + uint64_t(y) * uint64_t(width)) * 3;
+    for (int c = 0; c < 3; c++) {
+      copy[c] = photon_clamp ? clamp(color_out[c], 0.0f, color_clamp_max) : color_out[c];
+    }
+    return;
+  }
+  /* Light Bender (D63), M3.11.T1: the direct caustic (Denoise Direct Caustics off) held out of the
+   * denoiser's input, before the clamp and its excess; read in its own row order (the input's
+   * flipped back when it was flipped). Null otherwise. */
+  if (photon_direct) {
+    const int src_y = photon_direct_flip_y ? height - 1 - y : y;
+    const ccl_global float *direct = photon_direct +
+                                     (uint64_t(x) + uint64_t(src_y) * uint64_t(width)) * 3;
+    for (int c = 0; c < 3; c++) {
+      color_out[c] -= direct[c];
+    }
+  }
   /* Light Bender (D63), M3.5.QSP: with the caustic photon pass, keep each channel's color above
    * the clamp (finite only) per pixel, for filter_color_postprocess() to add back to the denoised
    * pixel: the OptiX denoiser's input stays clamped, the light above the clamp is kept. Negative
@@ -1055,9 +1084,13 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                                                  0.0f;
     }
   }
-  color_out[0] = clamp(color_out[0], 0.0f, color_clamp_max);
-  color_out[1] = clamp(color_out[1], 0.0f, color_clamp_max);
-  color_out[2] = clamp(color_out[2], 0.0f, color_clamp_max);
+  /* Light Bender (D63), M3.11.T1: OpenImageDenoise on the GPU runs this kernel only to hold the
+   * direct caustic out, its input unclamped as in stock. */
+  if (photon_clamp) {
+    color_out[0] = clamp(color_out[0], 0.0f, color_clamp_max);
+    color_out[1] = clamp(color_out[1], 0.0f, color_clamp_max);
+    color_out[2] = clamp(color_out[2], 0.0f, color_clamp_max);
+  }
 }
 ccl_gpu_kernel_postfix
 
@@ -1352,7 +1385,9 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              /* Light Bender (D63), M3.5.QSP: the color above the clamp and the
                               * row order it was kept in. */
                              const ccl_global float *clamp_excess,
-                             const int clamp_excess_flip_y)
+                             const int clamp_excess_flip_y,
+                             /* Light Bender (D63), M3.11.T1: the direct caustic held out. */
+                             const ccl_global float *photon_direct)
 {
   const int work_index = ccl_gpu_global_id_x();
   const int y = work_index / width;
@@ -1396,6 +1431,17 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                                      (uint64_t(x) + uint64_t(src_y) * uint64_t(width)) * 3;
     for (int c = 0; c < 3; c++) {
       denoised_pixel[c] += excess[c] * pixel_scale;
+    }
+  }
+
+  /* Light Bender (D63), M3.11.T1: the direct caustic filter_color_preprocess() held out of the
+   * denoiser's input, added back in the same units (its rows in their own order, as the
+   * denoised pixel's are here). Only without upscaling. Null otherwise. */
+  if (photon_direct && upscale_factor == 1.0f) {
+    const ccl_global float *direct = photon_direct +
+                                     (uint64_t(x) + uint64_t(y) * uint64_t(width)) * 3;
+    for (int c = 0; c < 3; c++) {
+      denoised_pixel[c] += direct[c] * pixel_scale;
     }
   }
 }

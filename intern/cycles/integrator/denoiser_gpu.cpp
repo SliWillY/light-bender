@@ -44,9 +44,20 @@ size_t DenoiserGPU::photon_device_memory(const BufferParams &params, const bool 
                                      params_.upscale_factor == 1.0f) ?
                                         num_pixels * 3 * sizeof(float) :
                                         0;
+  /* Light Bender (D63), M3.11.T1: the direct caustic held out (DenoiseContext::photon_direct),
+   * 12 B/px wherever the buffer has the direct pass and the denoiser can hold it out (counted
+   * also when the pass is there for another reason). */
+  const size_t photon_direct_bytes = ((params_.type == DENOISER_OPTIX ||
+                                       params_.type == DENOISER_OPENIMAGEDENOISE) &&
+                                      params_.upscale_factor == 1.0f &&
+                                      params.get_pass_offset(PASS_CAUSTICS_DIRECT) !=
+                                          PASS_UNUSED) ?
+                                         num_pixels * 3 * sizeof(float) :
+                                         0;
   if (on_host) {
     /* The buffer's copy on the denoiser's device, which the denoise then modifies in place. */
-    return num_pixels * size_t(max(params.pass_stride, 0)) * sizeof(float) + clamp_excess_bytes;
+    return num_pixels * size_t(max(params.pass_stride, 0)) * sizeof(float) + clamp_excess_bytes +
+           photon_direct_bytes;
   }
   /* The guiding passes as DenoiseContext gathers them: albedo, normal and the motion flow. */
   size_t floats = 0;
@@ -59,7 +70,7 @@ size_t DenoiserGPU::photon_device_memory(const BufferParams &params, const bool 
   if (params.get_pass_offset(PASS_MOTION) != PASS_UNUSED) {
     floats += 2;
   }
-  return num_pixels * floats * sizeof(float) + clamp_excess_bytes;
+  return num_pixels * floats * sizeof(float) + clamp_excess_bytes + photon_direct_bytes;
 }
 
 bool DenoiserGPU::denoise_buffer(const BufferParams &buffer_params,
@@ -221,7 +232,9 @@ DenoiserGPU::DenoiseContext::DenoiseContext(Device *device,
       num_samples(num_samples),
       pixel_jitter(pixel_jitter),
       /* Light Bender (D63), M3.5.QSP: denoise_keeps_clamped_color(). */
-      clamp_excess(device, "denoiser clamp excess", true)
+      clamp_excess(device, "denoiser clamp excess", true),
+      /* Light Bender (D63), M3.11.T1: denoise_holds_direct(). */
+      photon_direct(device, "denoiser photon direct", true)
 {
   pass_motion = buffer_params.get_pass_offset(PASS_MOTION);
   pass_sample_count = buffer_params.get_pass_offset(PASS_SAMPLE_COUNT);
@@ -290,6 +303,12 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
                                         context.clamp_excess.device_pointer :
                                         device_ptr(0);
   const int clamp_excess_flip_y = denoise_flips_rows(context) ? 1 : 0;
+  /* Light Bender (D63), M3.11.T1: the direct caustic held out, added back (null: stock, or
+   * CYCLES_PHOTON_DENOISE_DIRECT_ADDBACK=0). */
+  const device_ptr d_photon_direct = (denoise_holds_direct(context, pass) &&
+                                      photon_denoise_direct_addback()) ?
+                                         context.photon_direct.device_pointer :
+                                         device_ptr(0);
 
   const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
                                    &buffer_params.full_x,
@@ -307,7 +326,9 @@ bool DenoiserGPU::denoise_filter_color_postprocess(const DenoiseContext &context
                                    &params_.upscale_factor,
                                    /* Light Bender (D63), M3.5.QSP: the add-back's arguments. */
                                    &d_clamp_excess,
-                                   &clamp_excess_flip_y);
+                                   &clamp_excess_flip_y,
+                                   /* Light Bender (D63), M3.11.T1: the direct add-back. */
+                                   &d_photon_direct);
 
   return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_POSTPROCESS, work_size, args);
 }
@@ -461,10 +482,57 @@ bool DenoiserGPU::denoise_flips_rows(const DenoiseContext &context)
          !context.denoise_params.temporally_stable;
 }
 
+/* Light Bender (D63), M3.11.T1: the holdout's conditions, SC6's (denoise_keeps_clamped_color())
+ * with OpenImageDenoise too: photon_hold_direct_ (Denoise Direct Caustics off, set beside
+ * photon_caustics_active_ and from the same sources), the photon pass rendered the buffer, OptiX
+ * or OpenImageDenoise, no upscaling, Combined or the matte (with a shadow catcher the kernels
+ * write the direct pass only on matte paths, so it is part of both), equal sizes, and the buffer
+ * has the direct pass. */
+bool DenoiserGPU::denoise_holds_direct(const DenoiseContext &context,
+                                       const DenoisePass &pass) const
+{
+  return photon_caustics_active_ && photon_hold_direct_ &&
+         (context.denoise_params.type == DENOISER_OPTIX ||
+          context.denoise_params.type == DENOISER_OPENIMAGEDENOISE) &&
+         context.denoise_params.upscale_factor == 1.0f &&
+         (pass.type == PASS_COMBINED || pass.type == PASS_SHADOW_CATCHER_MATTE) &&
+         context.buffer_params.width == context.denoised_buffer_params.width &&
+         context.buffer_params.height == context.denoised_buffer_params.height &&
+         context.buffer_params.get_pass_offset(PASS_CAUSTICS_DIRECT) != PASS_UNUSED;
+}
+
+/* Light Bender (D63), M3.11.T1: the exposure lock acts with the holdout (unless
+ * CYCLES_PHOTON_DENOISE_LOCK=0), and with CYCLES_PHOTON_DENOISE_LOCK=2 on every Combined and matte
+ * denoise the holdout could act on while photons render (the lock's proof: the full input with
+ * the explicit exposure against the denoiser's own). */
+bool DenoiserGPU::denoise_locks_exposure(const DenoiseContext &context,
+                                         const DenoisePass &pass,
+                                         const bool hold) const
+{
+  if (!photon_caustics_active_) {
+    return false;
+  }
+  const int lock = photon_denoise_lock();
+  if (lock == 2) {
+    return (context.denoise_params.type == DENOISER_OPTIX ||
+            context.denoise_params.type == DENOISER_OPENIMAGEDENOISE) &&
+           context.denoise_params.upscale_factor == 1.0f &&
+           (pass.type == PASS_COMBINED || pass.type == PASS_SHADOW_CATCHER_MATTE) &&
+           context.buffer_params.width == context.denoised_buffer_params.width &&
+           context.buffer_params.height == context.denoised_buffer_params.height;
+  }
+  return hold && lock != 0;
+}
+
 bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
                                                   const DenoisePass &pass)
 {
-  if (context.denoise_params.type != DENOISER_OPTIX) {
+  /* Light Bender (D63), M3.11.T1: the holdout and the exposure lock (neither: stock). */
+  const bool photon_hold = denoise_holds_direct(context, pass);
+  const bool photon_lock = denoise_locks_exposure(context, pass, photon_hold);
+  const bool use_clamp = context.denoise_params.type == DENOISER_OPTIX;
+
+  if (!use_clamp && !photon_hold && !photon_lock) {
     /* Pass preprocessing is used to clamp values for the OptiX denoiser.
      * Clamping is not necessary for other denoisers, so just skip this preprocess step. */
     return true;
@@ -478,11 +546,55 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
 
   const int work_size = buffer_params.width * buffer_params.height;
 
+  /* Light Bender (D63), M3.11.T1: the kernel's photon arguments (null and 0 where they don't act;
+   * the clamp as stock's for OptiX, none for OpenImageDenoise). */
+  const int photon_clamp = use_clamp ? 1 : 0;
+  const int photon_direct_flip_y = denoise_flips_rows(context) ? 1 : 0;
+  const device_ptr d_photon_null = 0;
+
+  /* Light Bender (D63), M3.11.T1: the exposure lock, from the input as today's denoise sees it
+   * (before the holdout), copied into photon_direct and handed to the denoiser's own exposure
+   * rule, before the direct pass replaces the copy. */
+  if (photon_lock) {
+    const device_ptr d_photon_copy = context.photon_direct.device_pointer;
+    const DeviceKernelArguments copy_args(&context.render_buffers->buffer.device_pointer,
+                                          &buffer_params.full_x,
+                                          &buffer_params.full_y,
+                                          &buffer_params.width,
+                                          &buffer_params.height,
+                                          &buffer_params.offset,
+                                          &buffer_params.stride,
+                                          &buffer_params.pass_stride,
+                                          &pass.denoised_offset,
+                                          &d_photon_null,
+                                          &d_photon_null,
+                                          &photon_direct_flip_y,
+                                          &d_photon_copy,
+                                          &photon_clamp);
+    if (!denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, copy_args)) {
+      return false;
+    }
+    if (!denoise_photon_exposure(context, d_photon_copy)) {
+      LOG_WARNING << "Caustic photons: the denoiser's exposure lock is unavailable, the "
+                     "denoiser sets its own exposure";
+    }
+  }
+  if (photon_hold) {
+    denoise_direct_read(context);
+  }
+  else if (!use_clamp) {
+    /* CYCLES_PHOTON_DENOISE_LOCK=2 on OpenImageDenoise without the holdout: its input as it is. */
+    return true;
+  }
+
   /* Light Bender (D63), M3.5.QSP: where to keep the color above the clamp (null: stock).
    * denoise_pass() allocated it. */
   const device_ptr d_clamp_excess = denoise_keeps_clamped_color(context, pass) ?
                                         context.clamp_excess.device_pointer :
                                         device_ptr(0);
+  /* Light Bender (D63), M3.11.T1: the direct caustic to hold out (null: stock). */
+  const device_ptr d_photon_direct = photon_hold ? context.photon_direct.device_pointer :
+                                                   device_ptr(0);
 
   const DeviceKernelArguments args(&context.render_buffers->buffer.device_pointer,
                                    &buffer_params.full_x,
@@ -494,9 +606,50 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
                                    &buffer_params.pass_stride,
                                    &pass.denoised_offset,
                                    /* Light Bender (D63), M3.5.QSP: where to keep the excess. */
-                                   &d_clamp_excess);
+                                   &d_clamp_excess,
+                                   /* Light Bender (D63), M3.11.T1: the holdout's arguments. */
+                                   &d_photon_direct,
+                                   &photon_direct_flip_y,
+                                   &d_photon_null,
+                                   &photon_clamp);
 
-  return denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args);
+  if (!denoiser_queue_->enqueue(DEVICE_KERNEL_FILTER_COLOR_PREPROCESS, work_size, args)) {
+    return false;
+  }
+  /* Light Bender (D63), M3.11.T1: OpenImageDenoise reads the buffer on its own stream once the
+   * queue's work is done (stock's input is ready when PassAccessorGPU synchronizes). */
+  return use_clamp || denoiser_queue_->synchronize();
+}
+
+/* Light Bender (D63), M3.11.T1: the direct caustic's pass read exactly as denoise_color_read()
+ * reads the color (noisy, exposure 1, per sample, Noise Threshold's photon part by PassAccessor),
+ * into the compact photon_direct, rows in the buffer's order. */
+void DenoiserGPU::denoise_direct_read(const DenoiseContext &context)
+{
+  PassAccessor::PassAccessInfo pass_access_info;
+  pass_access_info.type = PASS_CAUSTICS_DIRECT;
+  pass_access_info.mode = PassMode::NOISY;
+  pass_access_info.offset = context.buffer_params.get_pass_offset(PASS_CAUSTICS_DIRECT);
+  pass_access_info.use_approximate_shadow_catcher = false;
+  pass_access_info.use_approximate_shadow_catcher_background = false;
+  pass_access_info.show_active_pixels = false;
+
+  const PassAccessorGPU pass_accessor(
+      denoiser_queue_.get(), pass_access_info, 1.0f, context.num_samples);
+
+  PassAccessor::Destination destination(pass_access_info.type, pass_access_info.mode);
+  destination.d_pixels = context.photon_direct.device_pointer;
+  destination.num_components = 3;
+  destination.pixel_offset = 0;
+  destination.pixel_stride = 3;
+
+  BufferParams buffer_params = context.buffer_params;
+  buffer_params.window_x = 0;
+  buffer_params.window_y = 0;
+  buffer_params.window_width = buffer_params.width;
+  buffer_params.window_height = buffer_params.height;
+
+  pass_accessor.get_render_tile_pixels(context.render_buffers, buffer_params, destination);
 }
 
 bool DenoiserGPU::denoise_filter_color_flip_y(const DenoiseContext &context,
@@ -655,6 +808,15 @@ bool DenoiserGPU::denoise_pass(DenoiseContext &context, PassType pass_type)
   if (denoise_keeps_clamped_color(context, pass) && !context.clamp_excess.device_pointer) {
     context.clamp_excess.alloc_to_device(size_t(buffer_params.width) *
                                          size_t(buffer_params.height) * 3);
+  }
+  /* Light Bender (D63), M3.11.T1: room for the direct caustic held out and the exposure lock's
+   * copy of the input (once per context: the matte reuses Combined's). */
+  if (!context.photon_direct.device_pointer) {
+    const bool photon_hold = denoise_holds_direct(context, pass);
+    if (photon_hold || denoise_locks_exposure(context, pass, photon_hold)) {
+      context.photon_direct.alloc_to_device(size_t(buffer_params.width) *
+                                            size_t(buffer_params.height) * 3);
+    }
   }
 
   /* Read and preprocess noisy color input pass. */

@@ -50,6 +50,9 @@ class DenoiserGPU : public Denoiser {
    * input within the given context. Pixels are scaled to the number of samples, but are not
    * preprocessed yet. */
   void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass);
+  /* Light Bender (D63), M3.11.T1: read the direct caustic's pass into the context's photon_direct
+   * as denoise_color_read() reads the color (denoise_holds_direct()). */
+  void denoise_direct_read(const DenoiseContext &context);
 
   /* Run corresponding filter kernels, preparing data for the denoiser or copying data from the
    * denoiser result to the render buffer. */
@@ -82,6 +85,32 @@ class DenoiserGPU : public Denoiser {
   /* Light Bender (D63), M3.5.QSPF: whether the color and guiding passes are denoised with their
    * rows flipped (the OptiX denoiser without temporal stability), for the flips and the add-back. */
   static bool denoise_flips_rows(const DenoiseContext &context);
+
+  /* Light Bender (D63), M3.11.T1: whether this pass's denoise holds the direct caustic out of the
+   * denoiser's input and adds it back after (Denoise Direct Caustics off, set_photon_hold_direct()):
+   * Combined or the shadow catcher's matte, OptiX or OpenImageDenoise without upscaling, equal
+   * noisy and denoised sizes, the buffer holding the direct pass, while the caustic photon pass
+   * renders (SC6's conditions). */
+  bool denoise_holds_direct(const DenoiseContext &context, const DenoisePass &pass) const;
+  /* Light Bender (D63), M3.11.T1: whether the denoiser's exposure is set from the full input
+   * before the holdout (the exposure lock; CYCLES_PHOTON_DENOISE_LOCK, Denoiser::
+   * photon_denoise_lock()). */
+  bool denoise_locks_exposure(const DenoiseContext &context,
+                              const DenoisePass &pass,
+                              bool hold) const;
+  /* Light Bender (D63), M3.11.T1: CYCLES_PHOTON_DENOISE_IDENTITY=1 while photons render: the
+   * denoisers' denoise_run() skips the denoiser itself. */
+  bool denoise_photon_identity() const
+  {
+    return photon_caustics_active_ && photon_denoise_identity();
+  }
+  /* Light Bender (D63), M3.11.T1: the exposure lock: the denoiser's own exposure of the RGB image
+   * at d_rgb (compact, 3 floats a pixel, the input's size and row order), computed on the
+   * denoiser queue and kept for the next denoise_run(). False when the denoiser has no lock. */
+  virtual bool denoise_photon_exposure(const DenoiseContext & /*context*/, device_ptr /*d_rgb*/)
+  {
+    return false;
+  }
 
   /* Returns true if task is fully handled. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;
@@ -173,6 +202,10 @@ class DenoiserGPU : public Denoiser {
     /* Light Bender (D63), M3.5.QSP: per pixel the RGB color above the OptiX input clamp
      * (denoise_keeps_clamped_color()), allocated on first use. */
     device_only_memory<float> clamp_excess;
+    /* Light Bender (D63), M3.11.T1: per pixel the RGB of the direct caustic held out of the
+     * denoiser's input (denoise_holds_direct()), read as the color is, in its own row order; the
+     * exposure lock first copies the input into it. Allocated on first use. */
+    device_only_memory<float> photon_direct;
   };
 };
 

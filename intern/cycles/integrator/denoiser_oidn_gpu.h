@@ -46,6 +46,12 @@ class OIDNDenoiserGPU : public DenoiserGPU {
   /* Run configured denoiser. */
   bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) override;
 
+  /* Light Bender (D63), M3.11.T1: the exposure lock: OpenImageDenoise's autoexposure of the input
+   * at d_rgb (Denoiser::photon_oidn_autoexposure() on a host copy) into photon_input_scale_,
+   * which the next denoise_run() sets as the filter's inputScale (NaN in stock: OIDN's own). */
+  bool denoise_photon_exposure(const DenoiseContext &context, device_ptr d_rgb) override;
+  float photon_input_scale_ = NAN;
+
   bool commit_and_execute_filter(OIDNFilter filter, ExecMode mode = ExecMode::SYNC);
 
   void set_filter_pass(OIDNFilter filter,
