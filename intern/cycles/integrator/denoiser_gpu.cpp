@@ -6,7 +6,9 @@
 
 #include <algorithm> /* Light Bender (D63), M3.11.T1: photon_oidn_autoexposure(). */
 #include <cfloat>
+#include <climits>
 #include <cmath>
+#include <cstdio>
 
 #include "device/denoise.h"
 #include "device/device.h"
@@ -439,7 +441,25 @@ float Denoiser::photon_oidn_autoexposure(const float *rgb,
       }
     }
   }
-  return (num_bins > 0) ? 0.18f / std::exp2(float(log_sum / num_bins)) : 1.0f;
+  float scale = (num_bins > 0) ? 0.18f / std::exp2(float(log_sum / num_bins)) : 1.0f;
+
+  /* CYCLES_PHOTON_DENOISE_LOCK_ULPS=k (test only, read once): the value moved by k float steps
+   * and logged, to find how far OIDN's own value on a device (its own reduction order) lies
+   * from this one: the k whose denoise equals OIDN's own bit for bit. */
+  static const int lock_ulps = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_LOCK_ULPS");
+    return (value != nullptr && value[0] != '\0') ? atoi(value) : INT_MIN;
+  }();
+  if (lock_ulps != INT_MIN) {
+    const float computed = scale;
+    for (int i = 0; i < std::abs(lock_ulps); i++) {
+      scale = std::nextafter(scale, lock_ulps > 0 ? FLT_MAX : 0.0f);
+    }
+    char text[96];
+    snprintf(text, sizeof(text), "%.9g, moved by %d steps to %.9g", computed, lock_ulps, scale);
+    LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK_ULPS, OIDN's exposure lock " << text;
+  }
+  return scale;
 }
 
 /* Light Bender (D63), M3.5.QSP, M3.5.QSPF, M3.5.QSPF-B, M3.6.VF: true only when all of these hold:
