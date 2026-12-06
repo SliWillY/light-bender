@@ -1046,11 +1046,17 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
     /* Light Bender: the direct caustic's classes (M3.11.T1): a render with the direct pass or its
      * test filter shades its camera paths with the classed copies of the photon binaries, as the
      * kernels' photon_gather_classes_on() reads the same data. Before the copy below, which also
-     * reaches a copy loaded here. */
+     * reaches a copy loaded here.
+     * Only from data the photon pass's own update wrote (use_photon_caustics, set by
+     * Integrator::device_update()): DeviceScene zeroes the struct and the scene's update copies
+     * it before the integrator and film run (displacement, the background's and the volumes'
+     * shader evaluation), where pass_caustics_direct reads 0, not PASS_UNUSED. Those copies
+     * loaded and selected the classed copies in renders without the pass (run 6). */
     const KernelData *photon_data = static_cast<const KernelData *>(host);
-    use_photon_classes(photon_data->film.pass_caustics_direct != PASS_UNUSED ||
-                       (photon_data->integrator.photon_class_debug &
-                        (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0);
+    use_photon_classes(photon_data->integrator.use_photon_caustics != 0 &&
+                       (photon_data->film.pass_caustics_direct != PASS_UNUSED ||
+                        (photon_data->integrator.photon_class_debug &
+                         (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0));
 #  endif
   }
 
