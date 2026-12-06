@@ -2339,8 +2339,16 @@ ccl_device_forceinline bool photon_gather_cuda_impl(KernelGlobals kg,
   return true;
 }
 
+/* Whether the query of a camera path with the flags path_flag is classed (M3.11.T1). */
+ccl_device_forceinline bool photon_gather_cuda_classed(const uint32_t path_flag)
+{
+  return photon_gather_classes_on() && photon_gather_select(path_flag) != 0u;
+}
+
 /* A classed query's gather (M3.11.T1), out of line: only pointers and scalars cross the call, so
- * the default gather keeps its code, registers and stack. */
+ * the default gather keeps its code, registers and stack. Called by the camera's gather itself
+ * (integrate_surface_photon_gather()), beside photon_gather_cuda(), so that the default gather's
+ * function and its callees stay as before (ptxas places a callee by its call graph). */
 ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
                                                     ConstIntegratorState state,
                                                     ccl_private ShaderData *sd,
@@ -2365,10 +2373,6 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const uint32_t path_flag,
                                    const bool use_passes)
 {
-  if (photon_gather_classes_on() && photon_gather_select(path_flag) != 0u) {
-    return photon_gather_cuda_classes(
-        kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
-  }
   return photon_gather_cuda_impl<false>(
       kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
 }

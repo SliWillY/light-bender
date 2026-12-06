@@ -1295,6 +1295,17 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const Spectrum throughput,
                                    const uint32_t path_flag,
                                    const bool use_passes);
+/* The same for a query classed by the direct caustic (M3.11.T1), out of line. */
+ccl_device_forceinline bool photon_gather_cuda_classed(const uint32_t path_flag);
+ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
+                                                    ConstIntegratorState state,
+                                                    ccl_private ShaderData *sd,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const ccl_private PhotonGatherBounces *camera,
+                                                    ccl_global float *buffer,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag,
+                                                    const bool use_passes);
 #endif
 
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
@@ -1333,8 +1344,11 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   const bool use_passes = photon_gather_passes_init(
       kg, state, map, path_flag, buffer, throughput, &passes);
 #if defined(__KERNEL_CUDA_PHOTON__)
-  if (photon_gather_cuda(
-          kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes))
+  if (photon_gather_cuda_classed(path_flag) ?
+          photon_gather_cuda_classes(
+              kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes) :
+          photon_gather_cuda(
+              kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes))
   {
     return;
   }
