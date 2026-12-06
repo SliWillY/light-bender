@@ -313,6 +313,29 @@ ccl_device_forceinline bool photon_direct_pass_on(KernelGlobals kg)
 #endif
 }
 
+/* Whether a gather on a camera path with path flag path_flag writes its direct share to the direct
+ * pass: photon_direct_pass_on(), and in a scene with a shadow catcher only on matte paths. The
+ * denoisers hold the direct pass out of Combined and of the catcher's matte (M3.11.T1), so it
+ * must be part of both: light gathered on a path that hit the catcher reaches Combined but not
+ * the matte (film_write_shadow_catcher()). A direct caustic on the catcher surface itself so stays
+ * in the denoised light, a documented limit. */
+ccl_device_forceinline bool photon_direct_pass_write(KernelGlobals kg, const uint32_t path_flag)
+{
+  if (!photon_direct_pass_on(kg)) {
+    return false;
+  }
+#ifdef __SHADOW_CATCHER__
+  if (kernel_data.integrator.has_shadow_catcher &&
+      !kernel_shadow_catcher_is_matte_path(path_flag))
+  {
+    return false;
+  }
+#else
+  (void)path_flag;
+#endif
+  return true;
+}
+
 /* Set up *direct for a surface gather with path flag path_flag; returns false (nothing to do, the
  * gather runs as without the direct caustic) when there is neither a direct pass nor a test
  * filter, as in every render with the defaults. */
@@ -1191,8 +1214,8 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
   }
 #ifdef __PHOTON_CLASS_RULE__
   /* The direct caustic's share (M3.11.T1), weighted as the Caustics pass; read out by 1 / W as it
-   * is (PassAccessor). */
-  if (photon_direct_pass_on(kg)) {
+   * is (PassAccessor). Matte paths only in a scene with a shadow catcher. */
+  if (photon_direct_pass_write(kg, path_flag)) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
                              ensure_finite(light_direct * w));
   }
@@ -1286,8 +1309,9 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
       film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
     }
 #ifdef __PHOTON_CLASS_RULE__
-    /* The direct caustic's share (M3.11.T1), by the Caustics pass's expression. */
-    if (photon_direct_pass_on(kg)) {
+    /* The direct caustic's share (M3.11.T1), by the Caustics pass's expression. Matte paths only
+     * in a scene with a shadow catcher. */
+    if (photon_direct_pass_write(kg, path_flag)) {
       Spectrum contribution_direct = throughput * L_direct;
       if (intensity != 1.0f) {
         contribution_direct *= intensity;

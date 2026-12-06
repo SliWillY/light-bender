@@ -920,7 +920,8 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
-  if (direct && kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+  /* Matte paths only in a scene with a shadow catcher (photon_direct_pass_write()). */
+  if (direct && photon_direct_pass_write(nullptr, path_flag)) {
     Spectrum contribution_direct = throughput * L_direct;
     if (map->intensity != 1.0f) {
       contribution_direct *= map->intensity;
