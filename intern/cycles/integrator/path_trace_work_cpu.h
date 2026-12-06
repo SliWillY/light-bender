@@ -103,6 +103,8 @@ class PathTraceWorkCPU : public PathTraceWork {
    * `kernels_`. */
   const CPUKernels &kernels_photon_;
   const CPUKernels &kernels_photon_free_;
+  /* M3.11.T1: the copy with the direct caustic's classes. */
+  const CPUKernels &kernels_photon_classes_;
   const CPUKernels &kernels() const;
 
   /* Pointer to device-owned kernel globals which is suitable for concurrent access from multiple

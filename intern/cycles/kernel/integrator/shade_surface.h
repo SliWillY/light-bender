@@ -655,6 +655,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   {
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CUT;
   }
+#  ifdef __PHOTON_CLASS_RULE__
   /* Light Bender (D63), M3.11.T1: a bounce off a lobe at or above the Glossy Threshold, a rough
    * reflection (the frozen class, as above) or a rough transmission (its sampled alphas: frosted
    * glass), makes every later gather of the path broad: the photon light it finds carries this
@@ -666,6 +667,7 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   {
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CAMERA_BROAD;
   }
+#  endif
 #endif
 
   guiding_record_surface_bounce(kg,
@@ -866,11 +868,13 @@ ccl_device int integrate_surface(KernelGlobals kg,
        * the ray sampled from it is a diffuse ray, so the cut applies from here on. */
       photon_gather = kernel_data.integrator.use_photon_caustics &&
                       !(path_flag & PATH_RAY_DIFFUSE_ANCESTOR);
+#    ifdef __PHOTON_CLASS_RULE__
       /* Light Bender (D63), M3.11.T1: the walk's random exit makes this and every later gather
        * broad (PATH_RAY_PHOTON_CAMERA_BROAD). */
       if (kernel_data.integrator.use_photon_caustics) {
         INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CAMERA_BROAD;
       }
+#    endif
 #  endif
     }
     else

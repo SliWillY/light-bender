@@ -28,7 +28,14 @@
 /* Light Bender: the photon-free copy of this file (kernel_avx2_photon_free.cpp) has entry points
  * of its own, kernel_cpu_avx2_photon_free_*. */
 #ifdef __PHOTON_HUNKS__
-#  define KERNEL_ARCH cpu_avx2
+/* Light Bender (D63), M3.11.T1: and the copy with the direct caustic's classes
+ * (kernel_avx2_photon_classes.cpp), kernel_cpu_avx2_photon_classes_*. */
+#  ifdef __KERNEL_CPU_PHOTON_CLASSES__
+#    include "kernel/device/cpu/kernel_photon_classes.h"
+#    define KERNEL_ARCH cpu_avx2_photon_classes
+#  else
+#    define KERNEL_ARCH cpu_avx2
+#  endif
 #else
 #  include "kernel/device/cpu/kernel_photon_free.h"
 #  define KERNEL_ARCH cpu_avx2_photon_free

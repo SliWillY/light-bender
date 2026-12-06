@@ -97,10 +97,29 @@
  * without the direct pass or the filter runs binaries with none of that code. The classed code in
  * the camera's surface shading moved the registers, spills and stack of the gathers beside it,
  * never run, by up to 416 bytes of stack and 2% of the kernel's time on the perfume (M3.11.T1 runs
- * 3-4): ptxas places a function by the whole call graph of its kernel. */
-#  if defined(__PHOTON_CAUSTICS__) && \
+ * 3-4): ptxas places a function by the whole call graph of its kernel.
+ *
+ * On the CPU the classes have a copy of the kernel of their own (kernel_photon_classes.cpp,
+ * kernel_avx2_photon_classes.cpp, which define __KERNEL_CPU_PHOTON_CLASSES__;
+ * PathTraceWorkCPU::kernels()), by the same rule as CUDA's: MSVC's /fp:fast contracts and
+ * reassociates each function after inlining, so the classes' code compiled into the default copy
+ * moved the rounding of six functions on the default path (the photon trace, the camera's surface
+ * shading and the gathers), never run, and 6 of 82 regress renders by up to 6e-8 (M3.11.T1 run 7).
+ * __PHOTON_CLASS_RULE__ holds the rest of the classes' code: the trace's classification, the
+ * camera's PATH_RAY_PHOTON_CAMERA_BROAD, the gathers' and writes' direct share and the volume
+ * gathers' filter. On the GPU it is wherever the photon pass is compiled (the photon trace, and
+ * the default CUDA photon binaries' write signatures), on the CPU only in the classed copy: the
+ * default copy compiles the photon pass's text of before the classes. */
+#  if defined(__PHOTON_CAUSTICS__) && defined(__KERNEL_GPU__) && \
       (!defined(__KERNEL_CUDA_PHOTON__) || defined(__KERNEL_CUDA_PHOTON_CLASSES__))
 #    define __PHOTON_CLASSES__
+#  elif defined(__PHOTON_CAUSTICS__) && !defined(__KERNEL_GPU__) && \
+      defined(__KERNEL_CPU_PHOTON_CLASSES__)
+#    define __PHOTON_CLASSES__
+#  endif
+#  if defined(__PHOTON_CAUSTICS__) && \
+      (defined(__KERNEL_GPU__) || defined(__KERNEL_CPU_PHOTON_CLASSES__))
+#    define __PHOTON_CLASS_RULE__
 #  endif
 
 /* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera

@@ -49,7 +49,14 @@
 /* Light Bender: the photon-free copy of this file (kernel_photon_free.cpp) has entry points of its
  * own, kernel_cpu_photon_free_*. */
 #ifdef __PHOTON_HUNKS__
-#  define KERNEL_ARCH cpu
+/* Light Bender (D63), M3.11.T1: and the copy with the direct caustic's classes
+ * (kernel_photon_classes.cpp), kernel_cpu_photon_classes_*. */
+#  ifdef __KERNEL_CPU_PHOTON_CLASSES__
+#    include "kernel/device/cpu/kernel_photon_classes.h"
+#    define KERNEL_ARCH cpu_photon_classes
+#  else
+#    define KERNEL_ARCH cpu
+#  endif
 #else
 #  include "kernel/device/cpu/kernel_photon_free.h"
 #  define KERNEL_ARCH cpu_photon_free
@@ -58,6 +65,8 @@
 
 /* Light Bender: defined once, by the copy with the photon pass. */
 #ifndef __KERNEL_PHOTON_FREE__
+/* Light Bender (D63), M3.11.T1: not by the copy with the direct caustic's classes. */
+#  ifndef __KERNEL_CPU_PHOTON_CLASSES__
 
 CCL_NAMESPACE_BEGIN
 
@@ -96,4 +105,5 @@ void kernel_global_memory_copy(KernelGlobalsCPU *kg,
 
 CCL_NAMESPACE_END
 
+#  endif /* !__KERNEL_CPU_PHOTON_CLASSES__ */
 #endif /* !__KERNEL_PHOTON_FREE__ */

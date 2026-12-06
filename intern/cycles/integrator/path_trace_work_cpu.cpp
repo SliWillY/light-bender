@@ -53,7 +53,8 @@ PathTraceWorkCPU::PathTraceWorkCPU(Device *device,
                                    const bool *cancel_requested_flag)
     : PathTraceWork(device, film, device_scene, cancel_requested_flag),
       kernels_photon_(Device::get_cpu_kernels(true)),
-      kernels_photon_free_(Device::get_cpu_kernels(false))
+      kernels_photon_free_(Device::get_cpu_kernels(false)),
+      kernels_photon_classes_(Device::get_cpu_kernels(true, true))
 {
   DCHECK_EQ(device->info.type, DEVICE_CPU);
 }
@@ -62,8 +63,19 @@ PathTraceWorkCPU::PathTraceWorkCPU(Device *device,
  * renders, else the copy without it. */
 const CPUKernels &PathTraceWorkCPU::kernels() const
 {
-  return device_scene_->data.integrator.use_photon_caustics ? kernels_photon_ :
-                                                              kernels_photon_free_;
+  const KernelData &data = device_scene_->data;
+  if (!data.integrator.use_photon_caustics) {
+    return kernels_photon_free_;
+  }
+  /* M3.11.T1: a render with the direct caustic's pass or its test filter traces and gathers with
+   * the copy that has the classes, by CUDADevice::use_photon_classes()'s rule; every other photon
+   * render with the copy without their code, rounded as before them (photon_caustics_features.h).
+   * The trace and the gathers of a render read the same data, so they run the same copy. */
+  const bool photon_classes = data.film.pass_caustics_direct != PASS_UNUSED ||
+                              (data.integrator.photon_class_debug &
+                               (PHOTON_CLASS_DEBUG_KEEP_DIRECT |
+                                PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0;
+  return photon_classes ? kernels_photon_classes_ : kernels_photon_;
 }
 
 void PathTraceWorkCPU::init_execution()
