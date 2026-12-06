@@ -43,13 +43,19 @@ class CUDADevice : public GPUDevice {
    * Per binary: its module, or null; its copy of kernel_params, which const_copy_to() keeps equal
    * to the main binary's; its pointer to the photon maps of the render call (photon_set_maps());
    * and for a coop binary the general gather's per-warp slots (kernel_photon.cu,
-   * PhotonGeneralPool). */
+   * PhotonGeneralPool).
+   *
+   * Each of the four has a classed copy of its camera surface shading alone (M3.11.T1,
+   * kernel_photon_classes*.cu), loaded beside it the first time a render has the direct pass or
+   * the test classification's filter (use_photon_classes()). */
   enum {
     PHOTON_BINARY_MAIN = 0,
     PHOTON_BINARY_COOP = 1,
     /* Added to the two above: their guided copies. */
     PHOTON_BINARY_GUIDE = 2,
-    PHOTON_BINARY_NUM = 4,
+    /* Added to the four above: their classed copies. */
+    PHOTON_BINARY_CLASSES = 4,
+    PHOTON_BINARY_NUM = 8,
   };
   struct PhotonBinary {
     CUmodule module = nullptr;
@@ -58,8 +64,16 @@ class CUDADevice : public GPUDevice {
     CUdeviceptr general_pool = 0;
     size_t general_pool_bytes = 0;
     bool general_pool_tried = false;
+    /* The file it was loaded from (main and guided binaries: their classed copies' names follow
+     * from it); for a classed copy, whether loading was tried. */
+    string cubin;
+    bool tried = false;
   };
   PhotonBinary photon_binaries_[PHOTON_BINARY_NUM];
+  /* The pair in use (PHOTON_BINARY_MAIN or PHOTON_BINARY_GUIDE), and whether the render's camera
+   * paths shade with the classed copies (use_photon_classes()). */
+  int photon_pair_ = PHOTON_BINARY_MAIN;
+  bool photon_classes_ = false;
 #  endif
   bool integrated_gpu = false;
   int pitch_alignment;
@@ -105,7 +119,17 @@ class CUDADevice : public GPUDevice {
   /* The photon maps (KernelPhotonMapsGPU) the photon kernels' surface shading gathers from. */
   void photon_set_maps(const void *host, size_t size);
   bool load_photon_binary(PhotonBinary &binary, const string &cubin, CUdeviceptr main_kernel_params);
-  void photon_alloc_general_pool(PhotonBinary &coop);
+  void photon_alloc_general_pool(PhotonBinary &coop, const CUDADeviceKernel &kernel);
+  /* The direct caustic's classes (M3.11.T1): whether the camera paths shade with the classed
+   * copies of the pair in use, from the render's kernel data (const_copy_to(), "data"): with the
+   * direct pass (KernelFilm::pass_caustics_direct) or the test filter
+   * (KernelIntegrator::photon_class_debug), as the kernels' photon_gather_classes_on(). Loads the
+   * copies of the loaded pairs the first time. */
+  void use_photon_classes(bool use);
+  /* Load the classed copies of PAIR's two binaries, once; and make the pair in use's the kernels
+   * get() returns while classes are on. */
+  void load_photon_classes(int pair);
+  void use_photon_classes_kernels();
 #  endif
   void reserve_local_memory(uint64_t kernel_features);
 

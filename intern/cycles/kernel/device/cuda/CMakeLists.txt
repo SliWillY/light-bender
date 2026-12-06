@@ -20,6 +20,10 @@ if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
     kernel_photon_coop.cu
     kernel_photon_coop_guide.cu
     kernel_photon_guide.cu
+    kernel_photon_classes.cu
+    kernel_photon_classes_coop.cu
+    kernel_photon_classes_coop_guide.cu
+    kernel_photon_classes_guide.cu
   )
 endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
 
@@ -257,6 +261,13 @@ if(WITH_CYCLES_CUDA_BINARIES)
   # kernel_photon.cu): a scene with Guiding off loads the binaries without the guiding code.
   set(cuda_photon_guide_sources kernel_photon_guide.cu ${cuda_photon_sources})
   set(cuda_photon_coop_guide_sources kernel_photon_coop_guide.cu ${cuda_photon_sources})
+  # The camera's surface shading of each of the four with the direct caustic's classes, alone
+  # (kernel_photon_classes*.cu, M3.11.T1): a render without the direct pass loads none of them.
+  set(cuda_photon_classes_sources kernel_photon_classes.cu ${cuda_photon_sources})
+  set(cuda_photon_classes_guide_sources kernel_photon_classes_guide.cu ${cuda_photon_sources})
+  set(cuda_photon_classes_coop_sources kernel_photon_classes_coop.cu ${cuda_photon_sources})
+  set(cuda_photon_classes_coop_guide_sources
+    kernel_photon_classes_coop_guide.cu ${cuda_photon_sources})
   endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
   set(cuda_cubins "")
 
@@ -354,6 +365,10 @@ if(WITH_CYCLES_CUDA_BINARIES)
         set(_photon_coop_sources ${cuda_photon_coop_sources})
         set(_photon_guide_sources ${cuda_photon_guide_sources})
         set(_photon_coop_guide_sources ${cuda_photon_coop_guide_sources})
+        set(_photon_classes_sources ${cuda_photon_classes_sources})
+        set(_photon_classes_guide_sources ${cuda_photon_classes_guide_sources})
+        set(_photon_classes_coop_sources ${cuda_photon_classes_coop_sources})
+        set(_photon_classes_coop_guide_sources ${cuda_photon_classes_coop_guide_sources})
         list(LENGTH CYCLES_CUDA_BINARIES_ARCH _photon_num_binaries)
         if(${arch} MATCHES "compute_.*")
           set(_photon_format "ptx")
@@ -366,6 +381,12 @@ if(WITH_CYCLES_CUDA_BINARIES)
           list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
           list(APPEND _photon_guide_sources kernel_photon_coop_${arch}.${_photon_format})
           list(APPEND _photon_coop_guide_sources kernel_photon_guide_${arch}.${_photon_format})
+          list(APPEND _photon_classes_sources kernel_photon_coop_guide_${arch}.${_photon_format})
+          list(APPEND _photon_classes_guide_sources kernel_photon_classes_${arch}.${_photon_format})
+          list(APPEND _photon_classes_coop_sources
+            kernel_photon_classes_guide_${arch}.${_photon_format})
+          list(APPEND _photon_classes_coop_guide_sources
+            kernel_photon_classes_coop_${arch}.${_photon_format})
         elseif(WITH_CYCLES_CUDA_BUILD_SERIAL)
           # Serial builds compile one binary at a time: the coop binary follows its architecture's
           # photon binary, which follows the previous architecture's (prev_photon_arch; M3.5.GF,
@@ -373,6 +394,13 @@ if(WITH_CYCLES_CUDA_BINARIES)
           list(APPEND _photon_coop_sources kernel_photon_${arch}.${_photon_format})
           list(APPEND _photon_guide_sources kernel_photon_coop_${arch}.${_photon_format})
           list(APPEND _photon_coop_guide_sources kernel_photon_guide_${arch}.${_photon_format})
+          # The four classed copies follow, one after the other (M3.11.T1).
+          list(APPEND _photon_classes_sources kernel_photon_coop_guide_${arch}.${_photon_format})
+          list(APPEND _photon_classes_guide_sources kernel_photon_classes_${arch}.${_photon_format})
+          list(APPEND _photon_classes_coop_sources
+            kernel_photon_classes_guide_${arch}.${_photon_format})
+          list(APPEND _photon_classes_coop_guide_sources
+            kernel_photon_classes_coop_${arch}.${_photon_format})
         endif()
         unset(_photon_format)
         cycles_cuda_kernel_add(
@@ -383,10 +411,26 @@ if(WITH_CYCLES_CUDA_BINARIES)
           ${arch} none kernel_photon_guide "" "${_photon_guide_sources}" FALSE)
         cycles_cuda_kernel_add(
           ${arch} none kernel_photon_coop_guide "" "${_photon_coop_guide_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_classes "" "${_photon_classes_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_classes_guide "" "${_photon_classes_guide_sources}" FALSE)
+        cycles_cuda_kernel_add(
+          ${arch} none kernel_photon_classes_coop "" "${_photon_classes_coop_sources}" FALSE)
+        cycles_cuda_kernel_add(${arch}
+                               none
+                               kernel_photon_classes_coop_guide
+                               ""
+                               "${_photon_classes_coop_guide_sources}"
+                               FALSE)
         unset(_photon_sources)
         unset(_photon_coop_sources)
         unset(_photon_guide_sources)
         unset(_photon_coop_guide_sources)
+        unset(_photon_classes_sources)
+        unset(_photon_classes_guide_sources)
+        unset(_photon_classes_coop_sources)
+        unset(_photon_classes_coop_guide_sources)
         unset(_photon_num_binaries)
         if(WITH_CYCLES_CUDA_BUILD_SERIAL)
           set(prev_photon_arch ${arch})

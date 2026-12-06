@@ -31,7 +31,21 @@
  * kernel_photon_guide.cu and kernel_photon_coop_guide.cu, __KERNEL_CUDA_PHOTON_GUIDE__, which
  * turns on __PHOTON_GUIDE__ in kernel/photon_caustics_features.h): the gather's pick, the credit
  * written to the path state and Guiding's own kernels ("Guiding", below) are in the copies only,
- * which a render with Guiding on loads instead (CUDADevice::load_photon_kernels()). */
+ * which a render with Guiding on loads instead (CUDADevice::load_photon_kernels()).
+ *
+ * And each of the four has a classed copy of its camera surface shading alone (M3.11.T1;
+ * kernel_photon_classes.cu, kernel_photon_classes_guide.cu, kernel_photon_classes_coop.cu,
+ * kernel_photon_classes_coop_guide.cu; __KERNEL_CUDA_PHOTON_CLASSES__, which turns on
+ * __PHOTON_CLASSES__ in kernel/photon_caustics_features.h): the gathers that sum the direct
+ * caustic apart for its pass, and the test classification's filter. A render with the direct pass
+ * or the filter shades with the copy of the binary in use (CUDADevice::use_photon_classes()); the
+ * photon kernels stay the binary's. */
+
+/* The binaries that hold the camera's surface shading alone: the coop binaries and the classed
+ * copies. */
+#  if defined(__KERNEL_CUDA_PHOTON_COOP__) || defined(__KERNEL_CUDA_PHOTON_CLASSES__)
+#    define __KERNEL_CUDA_PHOTON_SHADE_ONLY__
+#  endif
 
 #  include "kernel/device/cuda/compat.h"
 #  include "kernel/device/cuda/config.h"
@@ -56,7 +70,7 @@ __constant__ const KernelPhotonMapsGPU *kernel_photon_maps;
 #  include "kernel/integrator/shade_surface.h"
 
 /* The camera kernel of frames with time slabs (integrator_init_from_camera_photon, below). */
-#  ifndef __KERNEL_CUDA_PHOTON_COOP__
+#  ifndef __KERNEL_CUDA_PHOTON_SHADE_ONLY__
 #    include "kernel/device/gpu/work_stealing.h"
 
 #    include "kernel/integrator/init_from_camera.h"
@@ -404,14 +418,22 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
 /* Whether any query of the render can be classed (uniform over the launch). */
 ccl_device_forceinline bool photon_gather_classes_on()
 {
+#  ifdef __PHOTON_CLASSES__
   return kernel_data.film.pass_caustics_direct != PASS_UNUSED ||
          (kernel_data.integrator.photon_class_debug &
           (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0;
+#  else
+  /* The binaries without the classes (a render without the direct pass and the filter). */
+  return false;
+#  endif
 }
 
 /* The PHOTON_SELECT_* bits of a query whose camera path has the flags path_flag (0: not classed). */
 ccl_device_forceinline uint photon_gather_select(const uint32_t path_flag)
 {
+  if (!photon_gather_classes_on()) {
+    return 0u;
+  }
   const int debug = kernel_data.integrator.photon_class_debug;
   const int filter = debug & (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT);
   const bool sum = kernel_data.film.pass_caustics_direct != PASS_UNUSED;
@@ -2339,6 +2361,7 @@ ccl_device_forceinline bool photon_gather_cuda_impl(KernelGlobals kg,
   return true;
 }
 
+#  ifdef __PHOTON_CLASSES__
 /* Whether the query of a camera path with the flags path_flag is classed (M3.11.T1). */
 ccl_device_forceinline bool photon_gather_cuda_classed(const uint32_t path_flag)
 {
@@ -2362,6 +2385,7 @@ ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
   return photon_gather_cuda_impl<true>(
       kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
 }
+#  endif /* __PHOTON_CLASSES__ */
 
 ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    ConstIntegratorState state,
@@ -2562,19 +2586,23 @@ ccl_device_forceinline void photon_gather_deferred_finish_impl(
   photon_gather_deferred_write(d, S * float(q.stride));
 }
 
+#  ifdef __PHOTON_CLASSES__
 /* The deferred gathers of a render whose queries may be classed (M3.11.T1), out of line. */
 ccl_device_noinline void photon_gather_deferred_finish_classes(
     const ccl_private PhotonGatherDeferred *d)
 {
   photon_gather_deferred_finish_impl<true>(d);
 }
+#  endif
 
 ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private PhotonGatherDeferred *d)
 {
+#  ifdef __PHOTON_CLASSES__
   if (photon_gather_classes_on()) {
     photon_gather_deferred_finish_classes(d);
     return;
   }
+#  endif
   photon_gather_deferred_finish_impl<false>(d);
 }
 
@@ -2605,8 +2633,9 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
 }
 ccl_gpu_kernel_postfix
 
-/* The other photon kernels, in the main photon binary only. */
-#  ifndef __KERNEL_CUDA_PHOTON_COOP__
+/* The other photon kernels, in the photon binaries only (not in those of the surface shading
+ * alone). */
+#  ifndef __KERNEL_CUDA_PHOTON_SHADE_ONLY__
 
 /* --------------------------------------------------------------------------------------------
  * The start of camera paths in frames with time slabs (M3.6.T3 item 7, decision D94 D;
@@ -3427,6 +3456,6 @@ PHOTON_GPU_KERNEL(photon_beam_check_brute)(const KernelPhotonBeamCheck *check,
   }
 }
 
-#  endif /* !__KERNEL_CUDA_PHOTON_COOP__ */
+#  endif /* !__KERNEL_CUDA_PHOTON_SHADE_ONLY__ */
 
 #endif /* __CUDA_ARCH__ */

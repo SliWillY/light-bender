@@ -108,7 +108,21 @@ void CUDADeviceKernels::load_photon(CUDADevice *device,
 
 void CUDADeviceKernels::load_photon_coop(CUDADevice *device, CUmodule module)
 {
-  CUDADeviceKernel &kernel = photon_coop_shade_;
+  load_photon_shade(device, module, photon_coop_shade_);
+}
+
+void CUDADeviceKernels::load_photon_classes(CUDADevice *device,
+                                            CUmodule module,
+                                            CUmodule coop_module)
+{
+  load_photon_shade(device, module, photon_classes_shade_);
+  load_photon_shade(device, coop_module, photon_coop_classes_shade_);
+}
+
+void CUDADeviceKernels::load_photon_shade(CUDADevice *device,
+                                          CUmodule module,
+                                          CUDADeviceKernel &kernel)
+{
   const std::string function_name = std::string("kernel_gpu_") +
                                     device_kernel_as_string(
                                         DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON);
@@ -130,10 +144,21 @@ void CUDADeviceKernels::load_photon_coop(CUDADevice *device, CUmodule module)
 const CUDADeviceKernel &CUDADeviceKernels::get(DeviceKernel kernel) const
 {
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
-  if (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON && use_photon_coop_ &&
-      photon_coop_shade_.function)
-  {
-    return photon_coop_shade_;
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON) {
+    /* The direct caustic's classes (M3.11.T1): the classed copy of the kernel in use. Without the
+     * coop binary's copy, interactive sessions gather general receivers in place, as without the
+     * coop binary. */
+    if (use_photon_classes_) {
+      if (use_photon_coop_ && photon_coop_classes_shade_.function) {
+        return photon_coop_classes_shade_;
+      }
+      if (photon_classes_shade_.function) {
+        return photon_classes_shade_;
+      }
+    }
+    if (use_photon_coop_ && photon_coop_shade_.function) {
+      return photon_coop_shade_;
+    }
   }
 #  endif
   return kernels_[(int)kernel];

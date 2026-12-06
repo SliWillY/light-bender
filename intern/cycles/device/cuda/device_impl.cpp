@@ -31,6 +31,9 @@
 #  endif
 
 #  include "kernel/device/cuda/globals.h"
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+#    include "kernel/integrator/photon_caustics_types.h"
+#  endif
 
 #  include "session/display_driver.h"
 
@@ -529,6 +532,7 @@ bool CUDADevice::load_photon_kernels(const uint64_t kernel_features, const bool 
       set_error(string_printf("Failed to load CUDA photon kernels from '%s'", cubin.c_str()));
       return false;
     }
+    binary.cubin = cubin;
     /* The camera's surface shading with the general gather, for interactive sessions
      * (kernel_photon_coop.cu, M3.IQF): the binary next to the photon binary, built with it
      * (kernel_photon_coop_sm_XX beside kernel_photon_sm_XX, kernel_photon_coop_guide_sm_XX beside
@@ -553,8 +557,15 @@ bool CUDADevice::load_photon_kernels(const uint64_t kernel_features, const bool 
   kernels.load_photon_coop(this, coop.module);
   if (coop.module && !coop.general_pool_tried) {
     coop.general_pool_tried = true;
-    photon_alloc_general_pool(coop);
+    photon_alloc_general_pool(coop, kernels.photon_coop_shade());
   }
+  photon_pair_ = pair;
+  /* The direct caustic's classes (M3.11.T1), if the render's kernel data asked for them before
+   * these kernels loaded. */
+  if (photon_classes_) {
+    load_photon_classes(pair);
+  }
+  use_photon_classes_kernels();
   LOG_INFO << "Caustic photons: CUDA photon kernels in use: the binaries "
            << (guide ? "with Guiding's code" : "without Guiding's code");
   return !have_error();
@@ -572,8 +583,90 @@ void CUDADevice::use_photon_kernels(const bool guide)
   kernels.load_photon(
       this, binary.module, guide, photon_binaries_[PHOTON_BINARY_GUIDE].module != nullptr);
   kernels.load_photon_coop(this, photon_binaries_[pair + PHOTON_BINARY_COOP].module);
+  photon_pair_ = pair;
+  if (photon_classes_) {
+    load_photon_classes(pair);
+  }
+  use_photon_classes_kernels();
   LOG_DEBUG << "Caustic photons: CUDA photon kernels in use: the binaries "
             << (guide ? "with Guiding's code" : "without Guiding's code");
+}
+
+void CUDADevice::use_photon_classes(const bool use)
+{
+  if (use == photon_classes_) {
+    return;
+  }
+  photon_classes_ = use;
+  if (use) {
+    /* Both pairs if both are loaded: a render with Guiding on switches between them by pass. */
+    for (const int pair : {PHOTON_BINARY_MAIN, PHOTON_BINARY_GUIDE}) {
+      if (photon_binaries_[pair].module) {
+        load_photon_classes(pair);
+      }
+    }
+  }
+  use_photon_classes_kernels();
+  LOG_INFO << "Caustic photons: camera paths shade with the "
+           << (use ? "classed copies of the photon binaries (the direct caustic's pass or its test "
+                     "filter)" :
+                     "photon binaries without the direct caustic's classes");
+}
+
+void CUDADevice::load_photon_classes(const int pair)
+{
+  const PhotonBinary &binary = photon_binaries_[pair];
+  PhotonBinary &classes = photon_binaries_[pair + PHOTON_BINARY_CLASSES];
+  PhotonBinary &coop_classes = photon_binaries_[pair + PHOTON_BINARY_COOP + PHOTON_BINARY_CLASSES];
+  if (binary.module == nullptr || classes.tried) {
+    return;
+  }
+  classes.tried = true;
+  coop_classes.tried = true;
+  CUDAContextScope scope(this);
+  CUdeviceptr main_kernel_params = 0;
+  size_t bytes = 0;
+  cuda_assert(cuModuleGetGlobal(&main_kernel_params, &bytes, cuModule, "kernel_params"));
+  /* Beside the pair's binary, named after it: kernel_photon_classes_sm_XX beside
+   * kernel_photon_sm_XX, kernel_photon_classes_coop_guide_sm_XX beside kernel_photon_guide_sm_XX.
+   * Without them (a runtime-compiled photon binary, an install that missed them) the device
+   * reports so (OptiXDevice::has_photon_classes_kernels()) and no render gets the direct pass. */
+  for (const bool coop : {false, true}) {
+    string cubin = binary.cubin;
+    const size_t at = cubin.rfind("kernel_photon_");
+    if (at == string::npos) {
+      continue;
+    }
+    cubin.replace(at,
+                  strlen("kernel_photon_"),
+                  coop ? "kernel_photon_classes_coop_" : "kernel_photon_classes_");
+    PhotonBinary &target = coop ? coop_classes : classes;
+    if (!path_exists(cubin) || !load_photon_binary(target, cubin, main_kernel_params)) {
+      LOG_WARNING << "Caustic photons: no binary " << cubin
+                  << (coop ? ", interactive sessions with the direct caustic's pass gather "
+                             "general receivers in place" :
+                             ", the direct caustic's pass gets no light from the CUDA gathers");
+      continue;
+    }
+    target.cubin = cubin;
+    LOG_INFO << "Caustic photons: CUDA classed surface shading loaded from "
+             << path_filename(cubin);
+  }
+  /* The coop copy's general gather slots are allocated with its kernel loaded
+   * (use_photon_classes_kernels()). */
+}
+
+void CUDADevice::use_photon_classes_kernels()
+{
+  const PhotonBinary &classes = photon_binaries_[photon_pair_ + PHOTON_BINARY_CLASSES];
+  PhotonBinary &coop_classes =
+      photon_binaries_[photon_pair_ + PHOTON_BINARY_COOP + PHOTON_BINARY_CLASSES];
+  kernels.load_photon_classes(this, classes.module, coop_classes.module);
+  if (coop_classes.module && !coop_classes.general_pool_tried) {
+    coop_classes.general_pool_tried = true;
+    photon_alloc_general_pool(coop_classes, kernels.photon_coop_classes_shade());
+  }
+  kernels.set_photon_classes(photon_classes_);
 }
 
 bool CUDADevice::load_photon_binary(PhotonBinary &binary,
@@ -603,13 +696,13 @@ bool CUDADevice::load_photon_binary(PhotonBinary &binary,
   return true;
 }
 
-void CUDADevice::photon_alloc_general_pool(PhotonBinary &coop)
+void CUDADevice::photon_alloc_general_pool(PhotonBinary &coop, const CUDADeviceKernel &kernel)
 {
   /* The general gather's per-warp slots in device memory (kernel_photon.cu, PhotonGeneralPool;
    * M3.IQF): one per warp that can be resident running the coop binary's surface shading. Without
    * them (no memory) that binary gathers general receivers by thread. Each coop binary has its
-   * own (under 1 MB), sized by its kernel: called with that binary's kernel in
-   * kernels.photon_coop_shade(). */
+   * own (under 1 MB), sized by its kernel: `kernel`, that binary's surface shading
+   * (kernels.photon_coop_shade(), kernels.photon_coop_classes_shade()). */
   struct {
     CUdeviceptr slots;
     CUdeviceptr used;
@@ -630,7 +723,6 @@ void CUDADevice::photon_alloc_general_pool(PhotonBinary &coop)
   }
   uint slot_bytes = 0;
   cuda_assert(cuMemcpyDtoH(&slot_bytes, slot_bytes_global, sizeof(uint)));
-  const CUDADeviceKernel &kernel = kernels.photon_coop_shade();
   int blocks_per_sm = 0;
   if (slot_bytes == 0 || kernel.function == nullptr ||
       cuOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -950,6 +1042,16 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
     /* We need this value for shared memory size when launching integrator_sort_bucket_pass
      * and integrator_sort_write_pass kernels. */
     scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+    /* Light Bender: the direct caustic's classes (M3.11.T1): a render with the direct pass or its
+     * test filter shades its camera paths with the classed copies of the photon binaries, as the
+     * kernels' photon_gather_classes_on() reads the same data. Before the copy below, which also
+     * reaches a copy loaded here. */
+    const KernelData *photon_data = static_cast<const KernelData *>(host);
+    use_photon_classes(photon_data->film.pass_caustics_direct != PASS_UNUSED ||
+                       (photon_data->integrator.photon_class_debug &
+                        (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0);
+#  endif
   }
 
   /* Update data storage pointers in launch parameters. */

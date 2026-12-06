@@ -404,6 +404,15 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
   /* The direct caustic's test classification (M3.11.T1), only while photons render. */
   kintegrator->photon_class_debug = use_photons ? photon_class_debug_flags() : 0;
+  /* Its filter needs the classed gathers, on OptiX the classed copies of the photon binaries
+   * (Device::has_photon_classes_kernels(), which logs why if not). */
+  if ((kintegrator->photon_class_debug &
+       (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) &&
+      device->info.type == DEVICE_OPTIX && !device->has_photon_classes_kernels())
+  {
+    kintegrator->photon_class_debug &= ~(PHOTON_CLASS_DEBUG_KEEP_DIRECT |
+                                         PHOTON_CLASS_DEBUG_KEEP_INDIRECT);
+  }
   /* The caustic bounce limits (M3.10.T1, D112), plus one as the Light Paths limits above: a
    * photon's own glossy and transmission bounces after its first scattering vertex. Clamped to
    * the add-on's range first, for API callers: below 0 would keep photons the gather rejects, and

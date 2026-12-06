@@ -232,6 +232,16 @@ class Device {
     return false;
   }
 
+  /* The direct caustic's classes of the caustic photon pass on this GPU (M3.11.T1): whether the
+   * build also has the classed copies of the photon binaries' surface shading (OptiXDevice:
+   * kernel_photon_classes*.cu). Without them no render gets the direct caustic's pass there (it
+   * stays empty, so the denoisers hold nothing out) nor its test filter. Logs the reason once if
+   * not. */
+  virtual bool has_photon_classes_kernels() const
+  {
+    return false;
+  }
+
   /* Time slabs of the caustic photon pass (M3.6.T3 item 7): whether the device can start camera
    * paths in the slab of their photon map. The CPU kernel always can; OptiXDevice needs the photon
    * binary's camera kernel. Without it the frame renders without slabs, photons and camera alike

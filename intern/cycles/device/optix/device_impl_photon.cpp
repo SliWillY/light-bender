@@ -522,6 +522,52 @@ string OptiXDevice::photon_guide_kernels_missing_reason(const int cuda_device)
   return "";
 }
 
+string OptiXDevice::photon_classes_kernels_missing_reason(const int cuda_device)
+{
+  /* A render with the direct caustic's pass or its test filter shades its camera paths with the
+   * classed copies of the photon binaries' surface shading (CUDADevice::use_photon_classes()),
+   * those of the plain binary and of the guided one, either of which a render may run. A build or
+   * an install without them would leave the CUDA gathers' share out of the pass, so no render gets
+   * it there instead: the pass stays empty and the denoisers hold nothing out. The coop copies stay
+   * optional, as the coop binaries are: without them interactive sessions gather general
+   * receivers in place. */
+  if (DebugFlags().cuda.adaptive_compile || !have_precompiled_kernels()) {
+    return "the photon kernels compile at run time, without the classed copies";
+  }
+  int major = 0;
+  int minor = 0;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuda_device);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuda_device);
+  /* CYCLES_PHOTON_NO_CLASSES_KERNELS, a test setting: as a build without them. */
+  if (getenv("CYCLES_PHOTON_NO_CLASSES_KERNELS") != nullptr) {
+    return "CYCLES_PHOTON_NO_CLASSES_KERNELS is set";
+  }
+  for (const char *name : {"kernel_photon_classes", "kernel_photon_classes_guide"}) {
+    if (!photon_cuda_binary_found(name, major, minor)) {
+      return string_printf(
+          "the build has no %s binary for compute capability %d.%d", name, major, minor);
+    }
+  }
+  return "";
+}
+
+bool OptiXDevice::has_photon_classes_kernels() const
+{
+  if (!has_photon_caustics_kernels()) {
+    return false;
+  }
+  /* Once per device, at the first scene that asks for the direct caustic's pass. */
+  std::call_once(photon_classes_kernels_once_, [this]() {
+    const string reason = photon_classes_kernels_missing_reason(cuDevId);
+    photon_classes_kernels_available_ = reason.empty();
+    if (!photon_classes_kernels_available_) {
+      LOG_WARNING << "Caustic photons: no direct caustic pass on " << info.description << " ("
+                  << reason << "); the denoisers denoise the direct caustic with the scene there";
+    }
+  });
+  return photon_classes_kernels_available_;
+}
+
 bool OptiXDevice::has_photon_caustics_kernels() const
 {
   /* Once per device: the card and the build don't change. Called while the scene updates, after

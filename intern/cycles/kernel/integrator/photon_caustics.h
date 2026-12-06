@@ -300,6 +300,18 @@ struct PhotonGatherDirect {
   int filter;
 };
 
+/* Whether this kernel writes the direct caustic's pass: while the pass exists, in kernels that
+ * have the classes (__PHOTON_CLASSES__; the CUDA photon binaries without them write nothing). */
+ccl_device_forceinline bool photon_direct_pass_on(KernelGlobals kg)
+{
+#ifdef __PHOTON_CLASSES__
+  return kernel_data.film.pass_caustics_direct != PASS_UNUSED;
+#else
+  (void)kg;
+  return false;
+#endif
+}
+
 /* Set up *direct for a surface gather with path flag path_flag; returns false (nothing to do, the
  * gather runs as without the direct caustic) when there is neither a direct pass nor a test
  * filter, as in every render with the defaults. */
@@ -307,8 +319,9 @@ ccl_device_inline bool photon_gather_direct_init(KernelGlobals kg,
                                                  const uint32_t path_flag,
                                                  ccl_private PhotonGatherDirect *direct)
 {
+#ifdef __PHOTON_CLASSES__
   const int debug = kernel_data.integrator.photon_class_debug;
-  direct->sum = kernel_data.film.pass_caustics_direct != PASS_UNUSED;
+  direct->sum = photon_direct_pass_on(kg);
   direct->filter = debug &
                    (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT);
   if (!direct->sum && !direct->filter) {
@@ -319,6 +332,13 @@ ccl_device_inline bool photon_gather_direct_init(KernelGlobals kg,
   direct->scale = 0.0f;
   photon_gather_sum_init(&direct->L);
   return true;
+#else
+  /* Without the classes (a CUDA photon binary of renders without the direct pass): never. */
+  (void)kg;
+  (void)path_flag;
+  (void)direct;
+  return false;
+#endif
 }
 
 /* Whether a gather keeps a photon of class is_direct under the test filter. */
@@ -1155,7 +1175,7 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
   }
   /* The direct caustic's share (M3.11.T1), weighted as the Caustics pass; read out by 1 / W as it
    * is (PassAccessor). */
-  if (kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+  if (photon_direct_pass_on(kg)) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
                              ensure_finite(light_direct * w));
   }
@@ -1237,7 +1257,7 @@ ccl_device_inline void photon_gather_write(KernelGlobals kg,
       film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
     }
     /* The direct caustic's share (M3.11.T1), by the Caustics pass's expression. */
-    if (kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+    if (photon_direct_pass_on(kg)) {
       Spectrum contribution_direct = throughput * L_direct;
       if (intensity != 1.0f) {
         contribution_direct *= intensity;
@@ -1295,7 +1315,9 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
                                    const Spectrum throughput,
                                    const uint32_t path_flag,
                                    const bool use_passes);
-/* The same for a query classed by the direct caustic (M3.11.T1), out of line. */
+#  ifdef __PHOTON_CLASSES__
+/* The same for a query classed by the direct caustic (M3.11.T1), out of line: in the classed
+ * binaries only (kernel_photon_classes*.cu). */
 ccl_device_forceinline bool photon_gather_cuda_classed(const uint32_t path_flag);
 ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
                                                     ConstIntegratorState state,
@@ -1306,6 +1328,7 @@ ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
                                                     const Spectrum throughput,
                                                     const uint32_t path_flag,
                                                     const bool use_passes);
+#  endif
 #endif
 
 /* Gather at a camera vertex that has no diffuse bounce before it, and write the result to the
@@ -1344,6 +1367,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   const bool use_passes = photon_gather_passes_init(
       kg, state, map, path_flag, buffer, throughput, &passes);
 #if defined(__KERNEL_CUDA_PHOTON__)
+#  ifdef __PHOTON_CLASSES__
   if (photon_gather_cuda_classed(path_flag) ?
           photon_gather_cuda_classes(
               kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes) :
@@ -1352,6 +1376,12 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
   {
     return;
   }
+#  else
+  if (photon_gather_cuda(kg, state, sd, map, &camera, buffer, throughput, path_flag, use_passes))
+  {
+    return;
+  }
+#  endif
 #endif
   /* The gather's radius: the map's, or its own with Radius per Pixel (M3.T8-B). */
   const PhotonGatherKernel kern = photon_gather_kernel(map, sd);

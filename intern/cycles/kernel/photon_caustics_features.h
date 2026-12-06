@@ -89,6 +89,20 @@
 #    define __PHOTON_GUIDE__
 #  endif
 
+/* The direct caustic's classes (M3.11.T1): the gathers that sum the direct share apart for its
+ * pass (KernelFilm::pass_caustics_direct) and the test classification's filter
+ * (KernelIntegrator::photon_class_debug). Wherever the photon pass is compiled, except in the CUDA
+ * photon binaries, which have it only in their classed copies of the camera's surface shading
+ * (kernel/device/cuda/kernel_photon_classes*.cu; CUDADevice::use_photon_classes()): a render
+ * without the direct pass or the filter runs binaries with none of that code. The classed code in
+ * the camera's surface shading moved the registers, spills and stack of the gathers beside it,
+ * never run, by up to 416 bytes of stack and 2% of the kernel's time on the perfume (M3.11.T1 runs
+ * 3-4): ptxas places a function by the whole call graph of its kernel. */
+#  if defined(__PHOTON_CAUSTICS__) && \
+      (!defined(__KERNEL_CUDA_PHOTON__) || defined(__KERNEL_CUDA_PHOTON_CLASSES__))
+#    define __PHOTON_CLASSES__
+#  endif
+
 /* Light Bender (D63), M3.STF-B: Noise Threshold's probe test in the code that starts a camera
  * sample and tests convergence. On the GPU that code runs in the main CUDA binary, for photon
  * renders on OptiX too, so this isn't __PHOTON_CAUSTICS__: the CPU and CUDA have it, and backends

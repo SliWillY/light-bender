@@ -49,6 +49,18 @@ class CUDADeviceKernels {
   {
     return photon_coop_shade_;
   }
+  /* The same two kernels with the direct caustic's classes (M3.11.T1), from the classed copies
+   * of the same pair (kernel_photon_classes*.cu), or none (null modules): get() returns them for
+   * DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_PHOTON while set_photon_classes(true). */
+  void load_photon_classes(CUDADevice *device, CUmodule module, CUmodule coop_module);
+  void set_photon_classes(const bool use)
+  {
+    use_photon_classes_ = use;
+  }
+  const CUDADeviceKernel &photon_coop_classes_shade() const
+  {
+    return photon_coop_classes_shade_;
+  }
 #  endif
   const CUDADeviceKernel &get(DeviceKernel kernel) const;
   bool available(DeviceKernel kernel) const;
@@ -58,6 +70,11 @@ class CUDADeviceKernels {
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
   CUDADeviceKernel photon_coop_shade_;
   bool use_photon_coop_ = false;
+  CUDADeviceKernel photon_classes_shade_;
+  CUDADeviceKernel photon_coop_classes_shade_;
+  bool use_photon_classes_ = false;
+  /* The photon surface shading kernel of MODULE into KERNEL, null without it. */
+  static void load_photon_shade(CUDADevice *device, CUmodule module, CUDADeviceKernel &kernel);
 #  endif
   bool loaded = false;
 };

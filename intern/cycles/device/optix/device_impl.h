@@ -208,6 +208,9 @@ class OptiXDevice : public CUDADevice {
   /* The same for Guiding's binary and modules (has_photon_guide_kernels()). */
   mutable std::once_flag photon_guide_kernels_once_;
   mutable bool photon_guide_kernels_available_ = false;
+  /* The same for the classed copies of the photon binaries (has_photon_classes_kernels()). */
+  mutable std::once_flag photon_classes_kernels_once_;
+  mutable bool photon_classes_kernels_available_ = false;
 #  endif
 
  public:
@@ -293,9 +296,12 @@ class OptiXDevice : public CUDADevice {
   static string photon_kernels_missing_reason(int cuda_device);
   /* The same for Guiding's CUDA binary and OptiX modules (has_photon_guide_kernels()). */
   static string photon_guide_kernels_missing_reason(int cuda_device);
+  /* The same for the classed copies of the photon binaries (has_photon_classes_kernels()). */
+  static string photon_classes_kernels_missing_reason(int cuda_device);
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;
   bool has_photon_guide_kernels() const override;
+  bool has_photon_classes_kernels() const override;
   bool has_photon_camera_kernel() const override;
 
   bool photon_accel_sizes(
