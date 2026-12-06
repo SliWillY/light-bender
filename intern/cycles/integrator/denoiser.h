@@ -134,6 +134,17 @@ class Denoiser {
     photon_caustics_active_ = active;
   }
 
+  /* Light Bender (D63), M3.11.T1: whether the next denoise_buffer() calls hold the direct caustic
+   * (PASS_CAUSTICS_DIRECT) out of Combined's input and add it back after: Denoise Direct Caustics
+   * off while the photon pass rendered the buffers (PhotonCausticsParams::denoise_hold_direct), set
+   * beside set_photon_caustics_active() and from the same sources (a tiled render's file records
+   * it). Apart from the pass itself: the test switch CYCLES_PHOTON_DIRECT_PASS=1 allocates the
+   * pass with the setting on, and nothing is held out then. */
+  void set_photon_hold_direct(const bool hold)
+  {
+    photon_hold_direct_ = hold;
+  }
+
   std::function<bool(void)> is_cancelled_cb;
 
   bool is_cancelled() const
@@ -157,6 +168,30 @@ class Denoiser {
   DenoiseParams params_;
   /* Light Bender (D63), M3.5.QSP: set_photon_caustics_active(). */
   bool photon_caustics_active_ = false;
+  /* Light Bender (D63), M3.11.T1: set_photon_hold_direct(). */
+  bool photon_hold_direct_ = false;
+
+ public:
+  /* Light Bender (D63), M3.11.T1: debug switches for exact checks of the holdout, read once
+   * (denoiser_gpu.cpp), acting only where it runs:
+   * - CYCLES_PHOTON_DENOISE_IDENTITY=1: every denoiser skips its own call, the steps before and
+   *   after it kept (photon_denoise_identity());
+   * - CYCLES_PHOTON_DENOISE_DIRECT_ADDBACK=0: the held-out direct caustic is not added back
+   *   (photon_denoise_direct_addback());
+   * - CYCLES_PHOTON_DENOISE_LOCK: 1 (default) the exposure lock with the holdout, 0 off, 2 also
+   *   with the setting on, the lock's proof (photon_denoise_lock()). */
+  static bool photon_denoise_identity();
+  static bool photon_denoise_direct_addback();
+  static int photon_denoise_lock();
+
+  /* Light Bender (D63), M3.11.T1: OpenImageDenoise's autoexposure of an RGB image (the inputScale
+   * it computes when given NaN, with hdr on), for the exposure lock: rgb points at the first
+   * pixel's red, pixels pixel_stride floats apart, rows row_stride. */
+  static float photon_oidn_autoexposure(const float *rgb,
+                                        int64_t pixel_stride,
+                                        int64_t row_stride,
+                                        int width,
+                                        int height);
 };
 
 CCL_NAMESPACE_END

@@ -747,6 +747,9 @@ void PathTrace::denoise(const RenderWork &render_work)
   /* Light Bender (D63), M3.5.QSP: the OptiX denoiser keeps the color above its input clamp
    * while the caustic photon pass renders. */
   denoiser_->set_photon_caustics_active(photon_caustics_active());
+  /* Light Bender (D63), M3.11.T1: Denoise Direct Caustics off holds the direct caustic out. */
+  denoiser_->set_photon_hold_direct(photon_caustics_active() &&
+                                    photon_caustics_params_.denoise_hold_direct);
 
   if (denoiser_->denoise_buffer(render_state_.effective_big_tile_params,
                                 render_state_.effective_denoised_big_tile_params,
@@ -1104,6 +1107,9 @@ void PathTrace::tile_buffer_write_to_disk()
   /* Light Bender (D63), M3.5.QSPF-B: the layer's photon state goes into the file with its tiles,
    * for the full-frame denoise (process_full_buffer_from_disk()). */
   tile_manager_.set_photon_caustics_active(photon_caustics_active());
+  /* Light Bender (D63), M3.11.T1: and whether its denoise holds the direct caustic out. */
+  tile_manager_.set_photon_hold_direct(photon_caustics_active() &&
+                                       photon_caustics_params_.denoise_hold_direct);
 
   if (!tile_manager_.write_tile(*buffers)) {
     device_->set_error("Error writing tile to file");
@@ -1204,8 +1210,13 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
   DenoiseParams denoise_params;
   /* Light Bender (D63), M3.5.QSPF-B: whether the photon pass rendered this file's layer. */
   bool file_photon_caustics_active = false;
-  if (!tile_manager_.read_full_buffer_from_disk(
-          filename, &full_frame_buffers, &denoise_params, &file_photon_caustics_active))
+  /* Light Bender (D63), M3.11.T1: whether its denoise holds the direct caustic out. */
+  bool file_photon_hold_direct = false;
+  if (!tile_manager_.read_full_buffer_from_disk(filename,
+                                                &full_frame_buffers,
+                                                &denoise_params,
+                                                &file_photon_caustics_active,
+                                                &file_photon_hold_direct))
   {
     const string error_message = "Error reading tiles from file";
     if (progress_) {
@@ -1241,6 +1252,8 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
      * rendered (BlenderSession::render_frame_finish()), when photon_caustics_active() is the last
      * layer's. */
     denoiser_->set_photon_caustics_active(file_photon_caustics_active);
+    /* Light Bender (D63), M3.11.T1: the same for the holdout. */
+    denoiser_->set_photon_hold_direct(file_photon_caustics_active && file_photon_hold_direct);
 
     /* Number of samples doesn't matter too much, since the samples count pass will be used. */
     denoiser_->denoise_buffer(

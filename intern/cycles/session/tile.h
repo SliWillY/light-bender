@@ -98,6 +98,12 @@ class TileManager {
   {
     write_state_.photon_caustics_active = active;
   }
+  /* Light Bender (D63), M3.11.T1: and whether its denoise holds the direct caustic out
+   * (Denoiser::set_photon_hold_direct()), recorded and given back the same way. */
+  void set_photon_hold_direct(const bool hold)
+  {
+    write_state_.photon_hold_direct = hold;
+  }
 
   /* Inform the tile manager that no more tiles will be written to disk.
    * The file will be considered final, all handles to it will be closed. */
@@ -115,10 +121,13 @@ class TileManager {
   /* Light Bender (D63), M3.5.QSPF-B: photon_caustics_active, when given, gets the file's record of
    * set_photon_caustics_active() (false when it has none, as every file written with photons
    * off). */
+  /* Light Bender (D63), M3.11.T1: photon_hold_direct, when given, gets set_photon_hold_direct()'s
+   * record the same way. */
   bool read_full_buffer_from_disk(string_view filename,
                                   RenderBuffers *buffers,
                                   DenoiseParams *denoise_params,
-                                  bool *photon_caustics_active = nullptr);
+                                  bool *photon_caustics_active = nullptr,
+                                  bool *photon_hold_direct = nullptr);
 
   /* Compute valid tile size compatible with image saving. */
   int compute_render_tile_size(const int suggested_tile_size) const;
@@ -191,6 +200,8 @@ class TileManager {
 
     /* Light Bender (D63), M3.5.QSPF-B: set_photon_caustics_active(). */
     bool photon_caustics_active = false;
+    /* Light Bender (D63), M3.11.T1: set_photon_hold_direct(). */
+    bool photon_hold_direct = false;
   } write_state_;
 };
 

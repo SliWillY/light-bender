@@ -4,6 +4,10 @@
 
 #include "integrator/denoiser_gpu.h"
 
+#include <algorithm> /* Light Bender (D63), M3.11.T1: photon_oidn_autoexposure(). */
+#include <cfloat>
+#include <cmath>
+
 #include "device/denoise.h"
 #include "device/device.h"
 #include "device/memory.h"
@@ -325,6 +329,96 @@ static bool photon_denoise_addback_enabled()
     return !off;
   }();
   return enabled;
+}
+
+/* Light Bender (D63), M3.11.T1: Denoiser's debug switches for the holdout (denoiser.h). */
+bool Denoiser::photon_denoise_identity()
+{
+  static const bool on = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_IDENTITY");
+    const bool on = value != nullptr && value[0] == '1' && value[1] == '\0';
+    if (on) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_IDENTITY=1, the denoisers skip their own "
+                  "call while photons render (the steps around it kept)";
+    }
+    return on;
+  }();
+  return on;
+}
+
+bool Denoiser::photon_denoise_direct_addback()
+{
+  static const bool enabled = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_DIRECT_ADDBACK");
+    const bool off = value != nullptr && value[0] == '0' && value[1] == '\0';
+    if (off) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_DIRECT_ADDBACK=0, the held-out direct "
+                  "caustic is not added back";
+    }
+    return !off;
+  }();
+  return enabled;
+}
+
+int Denoiser::photon_denoise_lock()
+{
+  static const int lock = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_LOCK");
+    const int lock = (value != nullptr && value[0] != '\0') ? atoi(value) : 1;
+    if (lock != 1) {
+      LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK=" << lock
+               << (lock == 0 ? ", the holdout's exposure lock off" :
+                               ", the exposure lock also with Denoise Direct Caustics on");
+    }
+    return lock;
+  }();
+  return lock;
+}
+
+/* Light Bender (D63), M3.11.T1: OpenImageDenoise 2.5's autoexposure (core/autoexposure.h,
+ * cpu_autoexposure.cpp): the image in bins of at most 16 x 16 pixels, each bin's mean luminance
+ * (0.212671, 0.715160, 0.072169) of the color with NaN as 0 and negatives as 0, then
+ * 0.18 / 2^(mean log2) over the bins above 1e-8 (1 when none). OIDN sums the bins' logs in a
+ * parallel reduction whose order is not fixed; this sums them in double, so the value matches
+ * OIDN's to rounding, not always bit for bit. */
+float Denoiser::photon_oidn_autoexposure(const float *rgb,
+                                         const int64_t pixel_stride,
+                                         const int64_t row_stride,
+                                         const int width,
+                                         const int height)
+{
+  constexpr int max_bin_size = 16;
+  const int num_bins_h = (height + max_bin_size - 1) / max_bin_size;
+  const int num_bins_w = (width + max_bin_size - 1) / max_bin_size;
+  double log_sum = 0.0;
+  int num_bins = 0;
+  for (int i = 0; i < num_bins_h; i++) {
+    const int begin_h = int(int64_t(i) * height / num_bins_h);
+    const int end_h = int(int64_t(i + 1) * height / num_bins_h);
+    for (int j = 0; j < num_bins_w; j++) {
+      const int begin_w = int(int64_t(j) * width / num_bins_w);
+      const int end_w = int(int64_t(j + 1) * width / num_bins_w);
+      float L = 0.0f;
+      for (int h = begin_h; h < end_h; h++) {
+        const float *row = rgb + h * row_stride;
+        for (int w = begin_w; w < end_w; w++) {
+          const float *pixel = row + w * pixel_stride;
+          float c[3];
+          for (int k = 0; k < 3; k++) {
+            const float v = std::isnan(pixel[k]) ? 0.0f : pixel[k];
+            c[k] = std::min(std::max(v, 0.0f), FLT_MAX);
+          }
+          L += 0.212671f * c[0] + 0.715160f * c[1] + 0.072169f * c[2];
+        }
+      }
+      L /= float((end_h - begin_h) * (end_w - begin_w));
+      if (L > 1e-8f) {
+        log_sum += std::log2(double(L));
+        num_bins++;
+      }
+    }
+  }
+  return (num_bins > 0) ? 0.18f / std::exp2(float(log_sum / num_bins)) : 1.0f;
 }
 
 /* Light Bender (D63), M3.5.QSP, M3.5.QSPF, M3.5.QSPF-B, M3.6.VF: true only when all of these hold:

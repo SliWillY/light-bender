@@ -97,6 +97,8 @@ class Integrator : public Node {
   NODE_SOCKET_API(float, photon_caustics_glossy_threshold)
   NODE_SOCKET_API(int, photon_caustics_max_glossy_bounce)
   NODE_SOCKET_API(int, photon_caustics_max_transmission_bounce)
+  /* Light Bender, M3.11.T1: Denoise Direct Caustics. */
+  NODE_SOCKET_API(bool, photon_caustics_denoise_direct)
 
   NODE_SOCKET_API(bool, use_direct_light);
   NODE_SOCKET_API(bool, use_indirect_light);

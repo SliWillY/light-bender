@@ -34,6 +34,8 @@ static const char *ATTR_DENOISE_SOCKET_PREFIX = "cycles.denoise.";
 /* Light Bender (D63), M3.5.QSPF-B: TileManager::set_photon_caustics_active(), written only while
  * the photon pass renders, so a file written with photons off is stock's. */
 static const char *ATTR_PHOTON_CAUSTICS_ACTIVE = "cycles.photon_caustics.active";
+/* Light Bender (D63), M3.11.T1: TileManager::set_photon_hold_direct(), the same way. */
+static const char *ATTR_PHOTON_HOLD_DIRECT = "cycles.photon_caustics.hold_direct";
 
 /* Global counter of ToleManager object instances. */
 static std::atomic<uint64_t> g_instance_index = 0;
@@ -470,6 +472,13 @@ bool TileManager::open_tile_output()
   else {
     write_state_.image_spec.erase_attribute(ATTR_PHOTON_CAUSTICS_ACTIVE);
   }
+  /* Light Bender (D63), M3.11.T1: and whether its denoise holds the direct caustic out. */
+  if (write_state_.photon_caustics_active && write_state_.photon_hold_direct) {
+    write_state_.image_spec.attribute(ATTR_PHOTON_HOLD_DIRECT, 1);
+  }
+  else {
+    write_state_.image_spec.erase_attribute(ATTR_PHOTON_HOLD_DIRECT);
+  }
 
   if (!write_state_.tile_out->open(write_state_.filename, write_state_.image_spec)) {
     LOG_ERROR << "Error opening tile file: " << write_state_.tile_out->geterror();
@@ -641,7 +650,9 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
                                              RenderBuffers *buffers,
                                              /* Light Bender: photon caustics. */
                                              DenoiseParams *denoise_params,
-                                             bool *photon_caustics_active)
+                                             bool *photon_caustics_active,
+                                             /* Light Bender (D63), M3.11.T1. */
+                                             bool *photon_hold_direct)
 {
   unique_ptr<ImageInput> in(ImageInput::open(filename));
   if (!in) {
@@ -664,6 +675,10 @@ bool TileManager::read_full_buffer_from_disk(const string_view filename,
   /* Light Bender (D63), M3.5.QSPF-B: what set_photon_caustics_active() recorded. */
   if (photon_caustics_active) {
     *photon_caustics_active = image_spec.get_int_attribute(ATTR_PHOTON_CAUSTICS_ACTIVE, 0) != 0;
+  }
+  /* Light Bender (D63), M3.11.T1: what set_photon_hold_direct() recorded. */
+  if (photon_hold_direct) {
+    *photon_hold_direct = image_spec.get_int_attribute(ATTR_PHOTON_HOLD_DIRECT, 0) != 0;
   }
 
   const int num_channels = in->spec().nchannels;

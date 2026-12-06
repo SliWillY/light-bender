@@ -135,6 +135,11 @@ struct PhotonCausticsParams {
    * the rule without it, as while surface Path Guiding is on (Integrator::
    * get_photon_caustics_params()). */
   float rough_threshold = 0.0f;
+  /* Denoise Direct Caustics off (M3.11.T1): the denoiser holds the direct caustic out of its input
+   * and adds it back after (DenoiserGPU, OIDNDenoiser). Set only where that runs
+   * (Integrator::get_photon_caustics_params()); the film then has the direct pass and the device
+   * runs the classed kernels that write it. A different value drops the map cache (Session). */
+  bool denoise_hold_direct = false;
   /* Time slabs (decision D94 D): in this frame pass k's photons and the camera samples that
    * gather them draw their times in one slab of the shutter (photon_time_slab_of_index()). Set by
    * the session from the scene and the camera (photon_caustics_time_slabs()). */

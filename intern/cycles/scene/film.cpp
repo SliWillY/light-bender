@@ -720,6 +720,14 @@ void Film::update_passes(Scene *scene)
     if (denoiser_passes & DENOISER_PASS_SPECULAR_MOTION) {
       add_auto_pass(scene, PASS_DENOISING_SPECULAR_MOTION);
     }
+    /* Light Bender (D63), M3.11.T1: with Denoise Direct Caustics off, the direct caustic the
+     * denoiser holds out of its input (an internal pass, not an output; its kernel offset follows
+     * the device's classed kernels, below). */
+    if (!Pass::contains(scene->passes, PASS_CAUSTICS_DIRECT) &&
+        integrator->get_photon_caustics_params(scene->device).denoise_hold_direct)
+    {
+      add_auto_pass(scene, PASS_CAUSTICS_DIRECT);
+    }
   }
 
   /* Create passes for shadow catcher. */

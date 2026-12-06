@@ -876,6 +876,18 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=1024,
     )
 
+    # Light Bender, M3.11.T1: off holds the direct caustic out of the denoiser and adds it back after
+    # (Integrator's socket photon_caustics_denoise_direct, default on: renders as before).
+    photon_caustics_denoise_direct: BoolProperty(
+        name="Denoise Direct Caustics",
+        description="Denoise the caustic light that reaches a surface straight from glass or mirrors. "
+        "Off keeps it out of the denoiser: sharper caustics and truer rainbow colors, with their own grain "
+        "at low sample counts. Caustic light that bounced off other surfaces is always denoised with the "
+        "scene. OpenImageDenoise and OptiX, in renders and the viewport",
+        update=update_photon_caustics,
+        default=True,
+    )
+
     blur_glossy: FloatProperty(
         name="Filter Glossy",
         description="Adaptively blur glossy shaders and image textures after blurry bounces, "
