@@ -386,6 +386,72 @@ ccl_device_forceinline float3 photon_fast_term(const ccl_private PhotonFastQuery
       __fmul_rn(power.x, ratio), __fmul_rn(power.y, ratio), __fmul_rn(power.z, ratio));
 }
 
+/* The direct caustic (M3.11.T1) in this binary's own gathers: which classes of light a query's sum
+ * keeps, as photon_gather_direct_init() and photon_gather_direct_keeps() decide for photon_gather().
+ * A record's light is direct where the camera path is sharp (no PATH_RAY_PHOTON_CAMERA_BROAD) and
+ * the record is (PHOTON_FLAG_CAUSTIC_DIRECT); the camera's part is folded into the bits, so a sum
+ * tests only the record's. With PHOTON_SELECT_DIRECT_SUM the query sums the direct share apart,
+ * by a second walk over its records that keeps the direct class only, formed as the sum it is a
+ * share of (the same partials, a dropped record adding zero): so under the test filter that keeps
+ * the direct class the two sums are equal bit for bit. Guiding's picks weigh every record, as the
+ * CPU's credit does. With neither the direct pass nor the test filter (every render with the
+ * defaults) no query is classed, and the gathers run their code of before, out of line from the
+ * classed ones (M3.IQF: code beside the camera's hot path costs every path). */
+#  define PHOTON_SELECT_DROP_INDIRECT 1u
+#  define PHOTON_SELECT_DROP_DIRECT 2u
+#  define PHOTON_SELECT_DIRECT_SUM 4u
+
+/* Whether any query of the render can be classed (uniform over the launch). */
+ccl_device_forceinline bool photon_gather_classes_on()
+{
+  return kernel_data.film.pass_caustics_direct != PASS_UNUSED ||
+         (kernel_data.integrator.photon_class_debug &
+          (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT)) != 0;
+}
+
+/* The PHOTON_SELECT_* bits of a query whose camera path has the flags path_flag (0: not classed). */
+ccl_device_forceinline uint photon_gather_select(const uint32_t path_flag)
+{
+  const int debug = kernel_data.integrator.photon_class_debug;
+  const int filter = debug & (PHOTON_CLASS_DEBUG_KEEP_DIRECT | PHOTON_CLASS_DEBUG_KEEP_INDIRECT);
+  const bool sum = kernel_data.film.pass_caustics_direct != PASS_UNUSED;
+  if (!sum && filter == 0) {
+    return 0u;
+  }
+  const bool camera_sharp = !(path_flag & PATH_RAY_PHOTON_CAMERA_BROAD) &&
+                            !(debug & PHOTON_CLASS_DEBUG_ZERO);
+  uint select = 0u;
+  if (filter == PHOTON_CLASS_DEBUG_KEEP_DIRECT) {
+    select = camera_sharp ? PHOTON_SELECT_DROP_INDIRECT :
+                            (PHOTON_SELECT_DROP_INDIRECT | PHOTON_SELECT_DROP_DIRECT);
+  }
+  else if (filter != 0) {
+    select = camera_sharp ? PHOTON_SELECT_DROP_DIRECT : 0u;
+  }
+  /* No direct share where the filter drops the direct class (photon_gather(): a record it doesn't
+   * keep adds to no sum). */
+  if (sum && camera_sharp && !(select & PHOTON_SELECT_DROP_DIRECT)) {
+    select |= PHOTON_SELECT_DIRECT_SUM;
+  }
+  return select;
+}
+
+/* Whether a sum with the bits `select` keeps the record's light. */
+ccl_device_forceinline bool photon_select_keeps(const uint select,
+                                                const ccl_private KernelPhotonGPU &photon)
+{
+  return !(select & (photon_record_meta(photon).caustic_direct ? PHOTON_SELECT_DROP_DIRECT :
+                                                                 PHOTON_SELECT_DROP_INDIRECT));
+}
+
+/* photon_fast_term() of a record that a sum with the bits `select` keeps, else zero. */
+ccl_device_forceinline float3 photon_fast_term_kept(const ccl_private PhotonFastQuery *q,
+                                                    const ccl_private KernelPhotonGPU &photon,
+                                                    const uint select)
+{
+  return photon_select_keeps(select, photon) ? photon_fast_term(q, photon) : zero_float3();
+}
+
 /* Partial j of the query's sum: the compensated sum, in record order, of its visited records i
  * (counted among the visited ones: record r = offset + stride i of its cells' records in slot
  * order) with i mod 32 = j. Without a subset (stride 1) every record r with r mod 32 = j. */
@@ -465,10 +531,13 @@ ccl_device_forceinline void photon_fast_pick_write(const ccl_private PhotonFastQ
 struct PhotonFastPick;
 #  endif
 
-template<bool guide>
+/* classed: the sum keeps the classes of `select` (photon_gather_select()), the pick weighs every
+ * record. */
+template<bool guide, bool classed = false>
 ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonFastQuery *q,
                                                        const uint j,
-                                                       ccl_private PhotonFastPick *pick = nullptr)
+                                                       ccl_private PhotonFastPick *pick = nullptr,
+                                                       const uint select = 0u)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
@@ -486,11 +555,21 @@ ccl_device_forceinline float3 photon_fast_lane_partial(const ccl_private PhotonF
 #  ifdef __PHOTON_GUIDE__
       if (guide) {
         const float3 term = photon_fast_term(q, photon);
-        photon_gather_sum_add(&sum, term);
+        if (classed) {
+          photon_gather_sum_add(&sum,
+                                photon_select_keeps(select, photon) ? term : zero_float3());
+        }
+        else {
+          photon_gather_sum_add(&sum, term);
+        }
         photon_fast_pick_add(pick, reduce_add(fabs(term)), k);
         continue;
       }
 #  endif
+      if (classed) {
+        photon_gather_sum_add(&sum, photon_fast_term_kept(q, photon, select));
+        continue;
+      }
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
     }
     base += len;
@@ -570,12 +649,14 @@ ccl_device_forceinline float3 photon_warp_pairwise_sum(float3 v)
 #  ifdef __PHOTON_GUIDE__
 /* The query's sum formed by its own thread, with the pick: *r_pick_sum is S (zero: no pick) and
  * *r_pick_index the picked record. The partials and their merge are the warp's
- * (photon_gather_deferred_finish()), value for value. */
-ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonFastQuery *q,
-                                                       const uint num_records,
-                                                       const uint seed,
-                                                       ccl_private float *r_pick_sum,
-                                                       ccl_private uint *r_pick_index)
+ * (photon_gather_deferred_finish()), value for value. classed: as photon_fast_lane_partial(). */
+template<bool classed>
+ccl_device_forceinline float3 photon_fast_sum_thread_pick_body(const ccl_private PhotonFastQuery *q,
+                                                               const uint num_records,
+                                                               const uint seed,
+                                                               ccl_private float *r_pick_sum,
+                                                               ccl_private uint *r_pick_index,
+                                                               const uint select)
 {
   PhotonPairwiseSum tree;
   PhotonFastPick merged;
@@ -590,7 +671,13 @@ ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonF
       for (uint k = q->begin[s]; k < q->end[s]; k++, p++) {
         const KernelPhotonGPU photon = q->map->gpu_photons[k];
         const float3 term = photon_fast_term(q, photon);
-        photon_pairwise_push(&tree, p, zero_float3() + term);
+        if (classed) {
+          photon_pairwise_push(
+              &tree, p, zero_float3() + (photon_select_keeps(select, photon) ? term : zero_float3()));
+        }
+        else {
+          photon_pairwise_push(&tree, p, zero_float3() + term);
+        }
         const uint before = merged.index;
         merged.index = 0xffffffffu;
         photon_fast_pick_add(&merged, reduce_add(fabs(term)), p);
@@ -612,7 +699,7 @@ ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonF
   for (uint j = 0; j < 32u; j++) {
     PhotonFastPick pick;
     photon_fast_pick_init(&pick, seed, j);
-    photon_pairwise_push(&tree, j, photon_fast_lane_partial<true>(q, j, &pick));
+    photon_pairwise_push(&tree, j, photon_fast_lane_partial<true, classed>(q, j, &pick, select));
     const uint before = merged.index;
     merged.index = 0xffffffffu;
     photon_fast_pick_add(&merged, pick.sum, j);
@@ -627,11 +714,35 @@ ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonF
   *r_pick_index = index;
   return tree.root;
 }
+
+/* Out of line, each: the default one keeps its signature and code of before (M3.11.T1). */
+ccl_device_noinline float3 photon_fast_sum_thread_pick(const ccl_private PhotonFastQuery *q,
+                                                       const uint num_records,
+                                                       const uint seed,
+                                                       ccl_private float *r_pick_sum,
+                                                       ccl_private uint *r_pick_index)
+{
+  return photon_fast_sum_thread_pick_body<false>(
+      q, num_records, seed, r_pick_sum, r_pick_index, 0u);
+}
+
+ccl_device_noinline float3 photon_fast_sum_thread_pick_classed(const ccl_private PhotonFastQuery *q,
+                                                               const uint num_records,
+                                                               const uint seed,
+                                                               ccl_private float *r_pick_sum,
+                                                               ccl_private uint *r_pick_index,
+                                                               const uint select)
+{
+  return photon_fast_sum_thread_pick_body<true>(
+      q, num_records, seed, r_pick_sum, r_pick_index, select);
+}
 #  endif
 
-/* The query's sum formed by its own thread. */
+/* The query's sum formed by its own thread. classed: as photon_fast_lane_partial(). */
+template<bool classed = false>
 ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFastQuery *q,
-                                                     const uint num_records)
+                                                     const uint num_records,
+                                                     const uint select = 0u)
 {
   PhotonPairwiseSum tree;
   if (num_records <= 32u && q->stride == 1u) {
@@ -641,19 +752,26 @@ ccl_device_forceinline float3 photon_fast_sum_thread(const ccl_private PhotonFas
     for (int s = 0; s < 8; s++) {
       for (uint k = q->begin[s]; k < q->end[s]; k++, p++) {
         const KernelPhotonGPU photon = q->map->gpu_photons[k];
+        if (classed) {
+          photon_pairwise_push(&tree, p, zero_float3() + photon_fast_term_kept(q, photon, select));
+          continue;
+        }
         photon_pairwise_push(&tree, p, zero_float3() + photon_fast_term(q, photon));
       }
     }
     return photon_pairwise_finish(&tree, num_records);
   }
   for (uint j = 0; j < 32u; j++) {
-    photon_pairwise_push(&tree, j, photon_fast_lane_partial<false>(q, j));
+    photon_pairwise_push(&tree, j, photon_fast_lane_partial<false, classed>(q, j, nullptr, select));
   }
   return tree.root;
 }
 
-/* PHOTON_GATHER_MODE_FAST: a plain compensated sum in record order. */
-ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private PhotonFastQuery *q)
+/* PHOTON_GATHER_MODE_FAST: a plain compensated sum in record order. classed: as
+ * photon_fast_lane_partial(). */
+template<bool classed = false>
+ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private PhotonFastQuery *q,
+                                                         const uint select = 0u)
 {
   PhotonGatherSum sum;
   photon_gather_sum_init(&sum);
@@ -666,6 +784,10 @@ ccl_device_forceinline float3 photon_fast_sum_sequential(const ccl_private Photo
          k += q->stride)
     {
       const KernelPhotonGPU photon = q->map->gpu_photons[k];
+      if (classed) {
+        photon_gather_sum_add(&sum, photon_fast_term_kept(q, photon, select));
+        continue;
+      }
       photon_gather_sum_add(&sum, photon_fast_term(q, photon));
     }
     base += len;
@@ -721,7 +843,10 @@ ccl_device_forceinline void photon_fast_query_broadcast(const ccl_private Photon
 }
 
 /* Write a deferred gather's sum S, as photon_gather_write() writes photon_gather()'s result
- * without light passes and light groups. */
+ * without light passes and light groups. direct (a classed query, M3.11.T1): S_direct, the direct
+ * caustic's share of S, goes to the direct pass by the Caustics pass's weights, as
+ * photon_gather_write() writes L_direct. */
+template<bool direct = false>
 ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *map,
                                               const float inv_kernel_area,
                                               const float3 S,
@@ -732,10 +857,13 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
                                               const int sample,
                                               const int pixel_index,
                                               const int state,
-                                              ccl_global float *buffer)
+                                              ccl_global float *buffer,
+                                              const float3 S_direct = zero_float3())
 {
   const Spectrum L = rgb_to_spectrum(S) * weight * inv_kernel_area;
-  if (is_zero(L)) {
+  const Spectrum L_direct = direct ? rgb_to_spectrum(S_direct) * weight * inv_kernel_area :
+                                     zero_spectrum();
+  if (is_zero(L) && (!direct || is_zero(L_direct))) {
     return;
   }
   /* The photon budget's caustic pixels, as photon_gather_write(). */
@@ -753,7 +881,7 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
                          path_flag,
                          &probe,
                          throughput * L * map->intensity,
-                         zero_spectrum(),
+                         direct ? throughput * L_direct * map->intensity : zero_spectrum(),
                          buffer))
     {
       INTEGRATOR_STATE_WRITE(state, path, photon_probe) = probe;
@@ -770,22 +898,158 @@ ccl_device_forceinline void photon_fast_write(const ccl_global KernelPhotonMap *
   if (kernel_data.film.pass_caustics != PASS_UNUSED) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics, contribution);
   }
+  if (direct && kernel_data.film.pass_caustics_direct != PASS_UNUSED) {
+    Spectrum contribution_direct = throughput * L_direct;
+    if (map->intensity != 1.0f) {
+      contribution_direct *= map->intensity;
+    }
+    film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
+                             ensure_finite(contribution_direct));
+  }
 }
 
+template<bool direct = false>
 ccl_device_forceinline void photon_gather_deferred_write(const ccl_private PhotonGatherDeferred *d,
-                                                         const float3 S)
+                                                         const float3 S,
+                                                         const float3 S_direct = zero_float3())
 {
-  photon_fast_write(d->map,
-                    d->inv_kernel_area,
-                    S,
-                    d->weight,
-                    d->throughput,
-                    d->visibility,
-                    d->path_flag,
-                    d->sample,
-                    d->pixel_index,
-                    d->state,
-                    d->buffer);
+  photon_fast_write<direct>(d->map,
+                            d->inv_kernel_area,
+                            S,
+                            d->weight,
+                            d->throughput,
+                            d->visibility,
+                            d->path_flag,
+                            d->sample,
+                            d->pixel_index,
+                            d->state,
+                            d->buffer,
+                            S_direct);
+}
+
+/* A classed Lambertian query's sums by its own thread (M3.11.T1): S of the classes it keeps, with
+ * Guiding's pick where `pick` (the map is counted, not PHOTON_GATHER_MODE_FAST), and the direct
+ * share S_direct where its bits ask for it. */
+struct PhotonFastClassSums {
+  float3 S;
+  float3 S_direct;
+  float pick_sum;
+  uint pick_index;
+};
+
+/* Inlined only into the classed variants of the gathers, which are out of line
+ * (photon_gather_cuda_classes(), photon_gather_deferred_finish_classes()): the default gathers keep
+ * their code, registers and stack. */
+ccl_device_forceinline PhotonFastClassSums photon_fast_sum_classes(const ccl_private PhotonFastQuery *q,
+                                                                const uint num_records,
+                                                                const int mode,
+                                                                const uint select,
+                                                                const bool pick,
+                                                                const uint seed)
+{
+  PhotonFastClassSums r;
+  r.pick_sum = 0.0f;
+  r.pick_index = 0u;
+  r.S_direct = zero_float3();
+#  ifdef __PHOTON_GUIDE__
+  if (pick && mode != PHOTON_GATHER_MODE_FAST) {
+    r.S = photon_fast_sum_thread_pick_classed(
+        q, num_records, seed, &r.pick_sum, &r.pick_index, select);
+  }
+  else
+#  endif
+  {
+    r.S = (mode == PHOTON_GATHER_MODE_FAST) ? photon_fast_sum_sequential<true>(q, select) :
+                                              photon_fast_sum_thread<true>(q, num_records, select);
+  }
+  if (select & PHOTON_SELECT_DIRECT_SUM) {
+    r.S_direct = (mode == PHOTON_GATHER_MODE_FAST) ?
+                     photon_fast_sum_sequential<true>(q, PHOTON_SELECT_DROP_INDIRECT) :
+                     photon_fast_sum_thread<true>(q, num_records, PHOTON_SELECT_DROP_INDIRECT);
+  }
+  return r;
+}
+
+/* The same for the warp's query b, broadcast to every lane (the whole warp calls it, converged):
+ * as photon_gather_deferred_finish()'s warp sums, in every lane. */
+ccl_device_forceinline PhotonFastClassSums photon_fast_warp_classes(const ccl_private PhotonFastQuery *b,
+                                                                 const uint lane,
+                                                                 const uint select,
+                                                                 const uint seed)
+{
+  PhotonFastClassSums r;
+  r.pick_sum = 0.0f;
+  r.pick_index = 0u;
+  r.S_direct = zero_float3();
+#  ifdef __PHOTON_GUIDE__
+  if (b->map->guide_share != nullptr) {
+    PhotonFastPick pick;
+    photon_fast_pick_init(&pick, seed, lane);
+    r.S = photon_warp_pairwise_sum(photon_fast_lane_partial<true, true>(b, lane, &pick, select));
+    PhotonFastPick merged;
+    photon_fast_pick_init(&merged, seed, 32u);
+    uint winner = 0u;
+#    pragma unroll
+    for (int j = 0; j < 32; j++) {
+      const uint before = merged.index;
+      merged.index = 0xffffffffu;
+      photon_fast_pick_add(&merged, __shfl_sync(0xffffffffu, pick.sum, j), uint(j));
+      if (merged.index == uint(j)) {
+        winner = uint(j);
+      }
+      else {
+        merged.index = before;
+      }
+    }
+    r.pick_sum = merged.sum;
+    r.pick_index = __shfl_sync(0xffffffffu, pick.index, int(winner));
+  }
+  else
+#  endif
+  {
+    r.S = photon_warp_pairwise_sum(photon_fast_lane_partial<false, true>(b, lane, nullptr, select));
+  }
+  if (select & PHOTON_SELECT_DIRECT_SUM) {
+    r.S_direct = photon_warp_pairwise_sum(
+        photon_fast_lane_partial<false, true>(b, lane, nullptr, PHOTON_SELECT_DROP_INDIRECT));
+  }
+  return r;
+}
+
+/* A classed Lambertian query gathered by its own thread, with its writes (photon_gather_cuda()). */
+ccl_device_forceinline void photon_fast_gather_classes(const ccl_private PhotonFastQuery *q,
+                                                    const uint num_records,
+                                                    const int mode,
+                                                    const uint select,
+                                                    const float inv_kernel_area,
+                                                    const Spectrum weight,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag,
+                                                    const int state,
+                                                    ccl_global float *buffer)
+{
+#  ifdef __PHOTON_GUIDE__
+  const bool pick = q->map->guide_share != nullptr;
+  const PhotonFastClassSums r = photon_fast_sum_classes(
+      q, num_records, mode, select, pick, pick ? photon_fast_pick_seed(state) : 0u);
+  photon_fast_pick_write(
+      q, r.pick_sum, r.pick_index, weight, throughput, inv_kernel_area * float(q->stride), state);
+#  else
+  const PhotonFastClassSums r = photon_fast_sum_classes(q, num_records, mode, select, false, 0u);
+#  endif
+  /* The subset's weight (exactly the sum without a subset). */
+  photon_fast_write<true>(q->map,
+                          inv_kernel_area,
+                          r.S * float(q->stride),
+                          weight,
+                          throughput,
+                          uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                          path_flag,
+                          INTEGRATOR_STATE(state, path, sample),
+                          INTEGRATOR_STATE(state, path, render_pixel_index),
+                          state,
+                          buffer,
+                          r.S_direct * float(q->stride));
 }
 
 #  ifdef __KERNEL_CUDA_PHOTON_COOP__
@@ -1034,6 +1298,19 @@ ccl_device_noinline Spectrum photon_general_term(KernelGlobals kg,
   return eval_all * (pdf_diffuse / (pdf_all * cos_g)) * power;
 }
 
+/* photon_general_term() of a record that a sum with the bits `select` keeps, else zero
+ * (photon_gather_select(), M3.11.T1). */
+ccl_device_forceinline Spectrum photon_general_term_kept(KernelGlobals kg,
+                                                         ccl_private ShaderData *sd,
+                                                         const PhotonGeneralTests t,
+                                                         const uint k,
+                                                         const uint select)
+{
+  const KernelPhotonGPU photon = t.map->gpu_photons[k];
+  return photon_select_keeps(select, photon) ? photon_general_term(kg, sd, t, k) :
+                                               zero_spectrum();
+}
+
 /* Whether record k of the query is a candidate. */
 ccl_device_forceinline bool photon_general_candidate(KernelGlobals kg,
                                                      const ccl_private PhotonGeneralTests &t,
@@ -1046,11 +1323,15 @@ ccl_device_forceinline bool photon_general_candidate(KernelGlobals kg,
   return photon_general_test(kg, t, photon, &allow_diffuse, &allow_rough, &cos_g);
 }
 
-/* The query's sum formed by its own thread from sd: candidate p to partial p mod 32. */
+/* The query's sum formed by its own thread from sd: candidate p to partial p mod 32. classed: the
+ * sum keeps the classes of `select` (photon_gather_select()), every candidate keeping its
+ * partial. */
+template<bool classed = false>
 ccl_device_forceinline float3 photon_general_sum_thread(KernelGlobals kg,
                                                         ccl_private ShaderData *sd,
                                                         const ccl_private PhotonGeneralQuery *q,
-                                                        const uint num_records)
+                                                        const uint num_records,
+                                                        const uint select = 0u)
 {
   PhotonPairwiseSum tree;
   if (num_records <= 32u) {
@@ -1065,7 +1346,13 @@ ccl_device_forceinline float3 photon_general_sum_thread(KernelGlobals kg,
            k += q->stride)
       {
         if (photon_general_candidate(kg, q->t, k)) {
-          photon_pairwise_push(&tree, p, zero_float3() + photon_general_term(kg, sd, q->t, k));
+          if (classed) {
+            photon_pairwise_push(
+                &tree, p, zero_float3() + photon_general_term_kept(kg, sd, q->t, k, select));
+          }
+          else {
+            photon_pairwise_push(&tree, p, zero_float3() + photon_general_term(kg, sd, q->t, k));
+          }
           p++;
         }
       }
@@ -1086,7 +1373,12 @@ ccl_device_forceinline float3 photon_general_sum_thread(KernelGlobals kg,
       {
         if (photon_general_candidate(kg, q->t, k)) {
           if ((rank & 31u) == j) {
-            photon_gather_sum_add(&sum, photon_general_term(kg, sd, q->t, k));
+            if (classed) {
+              photon_gather_sum_add(&sum, photon_general_term_kept(kg, sd, q->t, k, select));
+            }
+            else {
+              photon_gather_sum_add(&sum, photon_general_term(kg, sd, q->t, k));
+            }
           }
           rank++;
         }
@@ -1100,10 +1392,13 @@ ccl_device_forceinline float3 photon_general_sum_thread(KernelGlobals kg,
 
 /* The warp's sum of the query in sh (the whole warp calls it, converged): each step the lanes test
  * 32 consecutive visited records, the candidates join the queue in visited order, and every 32
- * queued candidates are evaluated at once, candidate p by lane p mod 32 into its partial. */
+ * queued candidates are evaluated at once, candidate p by lane p mod 32 into its partial. classed:
+ * as photon_general_sum_thread(). */
+template<bool classed = false>
 ccl_device_forceinline float3 photon_general_sum_warp(KernelGlobals kg,
                                                       ccl_private PhotonGeneralShared *sh,
-                                                      const uint lane)
+                                                      const uint lane,
+                                                      const uint select = 0u)
 {
   const uint full = 0xffffffffu;
   const uint lanes_below = (1u << lane) - 1u;
@@ -1134,7 +1429,12 @@ ccl_device_forceinline float3 photon_general_sum_warp(KernelGlobals kg,
       __syncwarp();
       if (count >= 32u) {
         const uint kk = sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE];
-        photon_gather_sum_add(&partial, photon_general_term(kg, sd, t, kk));
+        if (classed) {
+          photon_gather_sum_add(&partial, photon_general_term_kept(kg, sd, t, kk, select));
+        }
+        else {
+          photon_gather_sum_add(&partial, photon_general_term(kg, sd, t, kk));
+        }
         head += 32u;
         count -= 32u;
         __syncwarp();
@@ -1142,8 +1442,17 @@ ccl_device_forceinline float3 photon_general_sum_warp(KernelGlobals kg,
     }
   }
   if (lane < count) {
-    photon_gather_sum_add(
-        &partial, photon_general_term(kg, sd, t, sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE]));
+    if (classed) {
+      photon_gather_sum_add(
+          &partial,
+          photon_general_term_kept(
+              kg, sd, t, sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE], select));
+    }
+    else {
+      photon_gather_sum_add(
+          &partial,
+          photon_general_term(kg, sd, t, sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE]));
+    }
   }
   return photon_warp_pairwise_sum(photon_gather_sum_get(&partial));
 }
@@ -1198,13 +1507,17 @@ ccl_device_forceinline float photon_general_pick_weight(const Spectrum term)
 
 /* photon_general_sum_thread() with the pick: r_pick->sum is S (zero: no pick), r_pick->index the
  * picked record and r_pick->x its weight. The partials and their merge are the warp's
- * (photon_general_sum_warp_pick()), value for value. */
-ccl_device_noinline float3 photon_general_sum_thread_pick(KernelGlobals kg,
-                                                          ccl_private ShaderData *sd,
-                                                          const ccl_private PhotonGeneralQuery *q,
-                                                          const uint num_records,
-                                                          const uint seed,
-                                                          ccl_private PhotonGeneralPick *r_pick)
+ * (photon_general_sum_warp_pick()), value for value. classed: the sum as
+ * photon_general_sum_thread()'s, the pick weighing every candidate. */
+template<bool classed>
+ccl_device_forceinline float3 photon_general_sum_thread_pick_body(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    const ccl_private PhotonGeneralQuery *q,
+    const uint num_records,
+    const uint seed,
+    ccl_private PhotonGeneralPick *r_pick,
+    const uint select)
 {
   PhotonPairwiseSum tree;
   PhotonGeneralPick merged;
@@ -1225,7 +1538,16 @@ ccl_device_noinline float3 photon_general_sum_thread_pick(KernelGlobals kg,
       {
         if (photon_general_candidate(kg, q->t, k)) {
           const Spectrum term = photon_general_term(kg, sd, q->t, k);
-          photon_pairwise_push(&tree, p, zero_float3() + term);
+          if (classed) {
+            photon_pairwise_push(&tree,
+                                 p,
+                                 zero_float3() + (photon_select_keeps(select, q->t.map->gpu_photons[k]) ?
+                                                      term :
+                                                      zero_spectrum()));
+          }
+          else {
+            photon_pairwise_push(&tree, p, zero_float3() + term);
+          }
           const float x = photon_general_pick_weight(term);
           if (photon_general_pick_add(&merged, x, p)) {
             r_pick->index = k;
@@ -1259,7 +1581,14 @@ ccl_device_noinline float3 photon_general_sum_thread_pick(KernelGlobals kg,
         if (photon_general_candidate(kg, q->t, k)) {
           if ((rank & 31u) == j) {
             const Spectrum term = photon_general_term(kg, sd, q->t, k);
-            photon_gather_sum_add(&sum, term);
+            if (classed) {
+              photon_gather_sum_add(
+                  &sum,
+                  photon_select_keeps(select, q->t.map->gpu_photons[k]) ? term : zero_spectrum());
+            }
+            else {
+              photon_gather_sum_add(&sum, term);
+            }
             photon_general_pick_add(&pick, photon_general_pick_weight(term), k);
           }
           rank++;
@@ -1277,14 +1606,40 @@ ccl_device_noinline float3 photon_general_sum_thread_pick(KernelGlobals kg,
   return tree.root;
 }
 
+/* Out of line, each: the default one keeps its signature and code of before (M3.11.T1). */
+ccl_device_noinline float3 photon_general_sum_thread_pick(KernelGlobals kg,
+                                                          ccl_private ShaderData *sd,
+                                                          const ccl_private PhotonGeneralQuery *q,
+                                                          const uint num_records,
+                                                          const uint seed,
+                                                          ccl_private PhotonGeneralPick *r_pick)
+{
+  return photon_general_sum_thread_pick_body<false>(kg, sd, q, num_records, seed, r_pick, 0u);
+}
+
+ccl_device_noinline float3 photon_general_sum_thread_pick_classed(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    const ccl_private PhotonGeneralQuery *q,
+    const uint num_records,
+    const uint seed,
+    ccl_private PhotonGeneralPick *r_pick,
+    const uint select)
+{
+  return photon_general_sum_thread_pick_body<true>(kg, sd, q, num_records, seed, r_pick, select);
+}
+
 /* photon_general_sum_warp() with the pick: lane j keeps partial j's pick, and every lane merges
  * the 32 picks in the order of j (photon_general_sum_thread_pick()), so *r_pick is the query's in
- * every lane. `seed` is the query's (photon_fast_pick_seed() of its path state). */
+ * every lane. `seed` is the query's (photon_fast_pick_seed() of its path state). classed: as
+ * photon_general_sum_thread_pick(). */
+template<bool classed = false>
 ccl_device_forceinline float3 photon_general_sum_warp_pick(KernelGlobals kg,
                                                            ccl_private PhotonGeneralShared *sh,
                                                            const uint lane,
                                                            const uint seed,
-                                                           ccl_private PhotonGeneralPick *r_pick)
+                                                           ccl_private PhotonGeneralPick *r_pick,
+                                                           const uint select = 0u)
 {
   const uint full = 0xffffffffu;
   const uint lanes_below = (1u << lane) - 1u;
@@ -1318,7 +1673,14 @@ ccl_device_forceinline float3 photon_general_sum_warp_pick(KernelGlobals kg,
       if (count >= 32u) {
         const uint kk = sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE];
         const Spectrum term = photon_general_term(kg, sd, t, kk);
-        photon_gather_sum_add(&partial, term);
+        if (classed) {
+          photon_gather_sum_add(
+              &partial,
+              photon_select_keeps(select, t.map->gpu_photons[kk]) ? term : zero_spectrum());
+        }
+        else {
+          photon_gather_sum_add(&partial, term);
+        }
         photon_general_pick_add(&pick, photon_general_pick_weight(term), kk);
         head += 32u;
         count -= 32u;
@@ -1329,7 +1691,13 @@ ccl_device_forceinline float3 photon_general_sum_warp_pick(KernelGlobals kg,
   if (lane < count) {
     const uint kk = sh->queue[(head + lane) % PHOTON_GENERAL_QUEUE];
     const Spectrum term = photon_general_term(kg, sd, t, kk);
-    photon_gather_sum_add(&partial, term);
+    if (classed) {
+      photon_gather_sum_add(
+          &partial, photon_select_keeps(select, t.map->gpu_photons[kk]) ? term : zero_spectrum());
+    }
+    else {
+      photon_gather_sum_add(&partial, term);
+    }
     photon_general_pick_add(&pick, photon_general_pick_weight(term), kk);
   }
   const float3 total = photon_warp_pairwise_sum(photon_gather_sum_get(&partial));
@@ -1405,7 +1773,9 @@ ccl_device_forceinline void photon_general_publish(const ccl_private PhotonGathe
 /* The warp's deferred general queries, one after another (the whole warp, converged), in a slot
  * of the pool. Not inlined, as photon_gather_general_cuda(): the camera's surface shading inlines
  * everything else, and this code, run only for general receivers, inlined into it, made the
- * compiler place that kernel's registers and spills worse for every path (M3.IQF). */
+ * compiler place that kernel's registers and spills worse for every path (M3.IQF). classes: the
+ * queries may be classed (photon_gather_classes_on(), M3.11.T1); without, the code of before. */
+template<bool classes>
 ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDeferred *d,
                                                const uint lane,
                                                const uint mask)
@@ -1415,6 +1785,9 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
   KernelGlobals kg = photon_gather_deferred_globals((ccl_private PhotonGatherDeferred *)d);
   float3 S = zero_float3();
   uint stride = 1u;
+  /* The direct caustic (M3.11.T1): the classes this lane's query keeps, and its direct share. */
+  const uint select = (classes && d->pending == 2) ? photon_gather_select(d->path_flag) : 0u;
+  float3 S_direct = zero_float3();
 #    ifdef __PHOTON_GUIDE__
   /* Guiding: whether this lane's query is of a counted map, its seed (set where the query was
    * deferred), and its pick. */
@@ -1429,12 +1802,27 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
       photon_general_publish(d, sh);
     }
     __syncwarp();
+    /* The query's classes (0 without classes). */
+    const uint b_select = classes ? __shfl_sync(0xffffffffu, select, src) : 0u;
+    if (classes && (b_select & PHOTON_SELECT_DIRECT_SUM)) {
+      /* Its direct share, a second walk (the sum below is formed as before, classed). */
+      const float3 total_direct = photon_general_sum_warp<true>(
+          kg, sh, lane, PHOTON_SELECT_DROP_INDIRECT);
+      if (int(lane) == src) {
+        S_direct = total_direct;
+      }
+      __syncwarp();
+    }
 #    ifdef __PHOTON_GUIDE__
     if (__shfl_sync(0xffffffffu, pick_counted, src) != 0u) {
       /* Guiding: the warp's sum with the query's pick (the same in every lane). */
       PhotonGeneralPick merged;
-      const float3 total_pick = photon_general_sum_warp_pick(
-          kg, sh, lane, __shfl_sync(0xffffffffu, pick_seed, src), &merged);
+      const float3 total_pick =
+          (classes && b_select != 0u) ?
+              photon_general_sum_warp_pick<true>(
+                  kg, sh, lane, __shfl_sync(0xffffffffu, pick_seed, src), &merged, b_select) :
+              photon_general_sum_warp_pick(
+                  kg, sh, lane, __shfl_sync(0xffffffffu, pick_seed, src), &merged);
       if (int(lane) == src) {
         S = total_pick;
         stride = sh->q.stride;
@@ -1446,7 +1834,9 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
       continue;
     }
 #    endif
-    const float3 total = photon_general_sum_warp(kg, sh, lane);
+    const float3 total = (classes && b_select != 0u) ?
+                             photon_general_sum_warp<true>(kg, sh, lane, b_select) :
+                             photon_general_sum_warp(kg, sh, lane);
     if (int(lane) == src) {
       S = total;
       stride = sh->q.stride;
@@ -1459,6 +1849,21 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
     /* Guiding: the credit into the path state (nothing where no candidate was picked). */
     photon_general_pick_write(&pick, d->throughput, d->inv_kernel_area * float(stride), d->state);
 #    endif
+    if (classes && select != 0u) {
+      photon_fast_write<true>(d->map,
+                              d->inv_kernel_area,
+                              S * float(stride),
+                              one_spectrum(),
+                              d->throughput,
+                              d->visibility,
+                              d->path_flag,
+                              d->sample,
+                              d->pixel_index,
+                              d->state,
+                              d->buffer,
+                              S_direct * float(stride));
+      return;
+    }
     /* The subset's weight (exactly the sum without a subset). */
     photon_fast_write(d->map,
                       d->inv_kernel_area,
@@ -1474,7 +1879,54 @@ ccl_device_noinline void photon_general_finish(const ccl_private PhotonGatherDef
   }
 }
 
-/* A general receiver's gather by the general path: false where photon_gather() is to gather. */
+/* A classed general query gathered by its own thread, with its writes (M3.11.T1). */
+ccl_device_forceinline void photon_general_gather_classes(KernelGlobals kg,
+                                                          ConstIntegratorState state,
+                                                          ccl_private ShaderData *sd,
+                                                          const ccl_private PhotonGeneralQuery *q,
+                                                          const uint num_records,
+                                                          const uint select,
+                                                          const float inv_kernel_area,
+                                                          const Spectrum throughput,
+                                                          const uint32_t path_flag,
+                                                          ccl_global float *buffer)
+{
+  float3 S;
+#    ifdef __PHOTON_GUIDE__
+  if (q->t.map->guide_share != nullptr) {
+    /* Guiding: the sum with its pick of every candidate, and the credit into the path state. */
+    PhotonGeneralPick pick;
+    S = photon_general_sum_thread_pick_classed(
+        kg, sd, q, num_records, photon_fast_pick_seed(state), &pick, select);
+    photon_general_pick_write(&pick, throughput, inv_kernel_area * float(q->stride), state);
+  }
+  else
+#    endif
+  {
+    S = photon_general_sum_thread<true>(kg, sd, q, num_records, select);
+  }
+  const float3 S_direct = (select & PHOTON_SELECT_DIRECT_SUM) ?
+                              photon_general_sum_thread<true>(
+                                  kg, sd, q, num_records, PHOTON_SELECT_DROP_INDIRECT) :
+                              zero_float3();
+  /* The subset's weight (exactly the sum without a subset). */
+  photon_fast_write<true>(q->t.map,
+                          inv_kernel_area,
+                          S * float(q->stride),
+                          one_spectrum(),
+                          throughput,
+                          uint32_t(INTEGRATOR_STATE(state, path, visibility)),
+                          path_flag,
+                          INTEGRATOR_STATE(state, path, sample),
+                          INTEGRATOR_STATE(state, path, render_pixel_index),
+                          state,
+                          buffer,
+                          S_direct * float(q->stride));
+}
+
+/* A general receiver's gather by the general path: false where photon_gather() is to gather.
+ * classes: the query may be classed (M3.11.T1); without, the code of before. */
+template<bool classes>
 ccl_device_forceinline bool photon_gather_general_try(
     KernelGlobals kg,
     ConstIntegratorState state,
@@ -1582,6 +2034,23 @@ ccl_device_forceinline bool photon_gather_general_try(
     return true;
   }
   /* Here, by this thread. */
+  if (classes) {
+    /* The direct caustic (M3.11.T1). */
+    const uint select = photon_gather_select(path_flag);
+    if (select != 0u) {
+      photon_general_gather_classes(kg,
+                                    state,
+                                    sd,
+                                    &q,
+                                    num_records,
+                                    select,
+                                    kern.inv_kernel_area,
+                                    throughput,
+                                    path_flag,
+                                    buffer);
+      return true;
+    }
+  }
 #    ifdef __PHOTON_GUIDE__
   if (map->guide_share != nullptr) {
     /* Guiding: the sum with its pick, and the credit into the path state. */
@@ -1624,17 +2093,20 @@ ccl_device_forceinline bool photon_gather_general_try(
  * query has no light passes). Out of line and the caller's last call, so that nothing of the
  * gather's hot path (the occupancy early-out, Lambertian receivers) has to live across it: with
  * this code inlined, or called with values live after it, the compiler placed that path's
- * registers and spills worse, a cost every camera path paid, general receivers or not (M3.IQF). */
-ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
-                                                    ConstIntegratorState state,
-                                                    ccl_private ShaderData *sd,
-                                                    const ccl_global KernelPhotonMap *map,
-                                                    const ccl_private PhotonGatherBounces *camera,
-                                                    ccl_global float *buffer,
-                                                    const Spectrum throughput,
-                                                    const uint32_t path_flag)
+ * registers and spills worse, a cost every camera path paid, general receivers or not (M3.IQF).
+ * classes: as photon_gather_general_try(); two out-of-line instantiations below. */
+template<bool classes>
+ccl_device_forceinline void photon_gather_general_cuda_impl(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    ccl_private ShaderData *sd,
+    const ccl_global KernelPhotonMap *map,
+    const ccl_private PhotonGatherBounces *camera,
+    ccl_global float *buffer,
+    const Spectrum throughput,
+    const uint32_t path_flag)
 {
-  if (photon_gather_general_try(
+  if (photon_gather_general_try<classes>(
           kg, state, sd, map, camera, buffer, throughput, path_flag, map->gather_mode))
   {
     return;
@@ -1676,17 +2148,47 @@ ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
                       &passes,
                       buffer);
 }
+
+ccl_device_noinline void photon_gather_general_cuda(KernelGlobals kg,
+                                                    ConstIntegratorState state,
+                                                    ccl_private ShaderData *sd,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const ccl_private PhotonGatherBounces *camera,
+                                                    ccl_global float *buffer,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag)
+{
+  photon_gather_general_cuda_impl<false>(
+      kg, state, sd, map, camera, buffer, throughput, path_flag);
+}
+
+/* A classed general query's gather (M3.11.T1), from photon_gather_cuda_classes(). */
+ccl_device_noinline void photon_gather_general_cuda_classes(
+    KernelGlobals kg,
+    ConstIntegratorState state,
+    ccl_private ShaderData *sd,
+    const ccl_global KernelPhotonMap *map,
+    const ccl_private PhotonGatherBounces *camera,
+    ccl_global float *buffer,
+    const Spectrum throughput,
+    const uint32_t path_flag)
+{
+  photon_gather_general_cuda_impl<true>(
+      kg, state, sd, map, camera, buffer, throughput, path_flag);
+}
 #  endif /* __KERNEL_CUDA_PHOTON_COOP__ */
 
-ccl_device bool photon_gather_cuda(KernelGlobals kg,
-                                   ConstIntegratorState state,
-                                   ccl_private ShaderData *sd,
-                                   const ccl_global KernelPhotonMap *map,
-                                   const ccl_private PhotonGatherBounces *camera,
-                                   ccl_global float *buffer,
-                                   const Spectrum throughput,
-                                   const uint32_t path_flag,
-                                   const bool use_passes)
+/* classes: the query is classed (photon_gather_select(), M3.11.T1); without, the code of before. */
+template<bool classes>
+ccl_device_forceinline bool photon_gather_cuda_impl(KernelGlobals kg,
+                                                    ConstIntegratorState state,
+                                                    ccl_private ShaderData *sd,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const ccl_private PhotonGatherBounces *camera,
+                                                    ccl_global float *buffer,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag,
+                                                    const bool use_passes)
 {
   const bool general_old = (map->gather_mode == PHOTON_GATHER_MODE_GENERAL_OLD);
   const int mode = general_old ? int(PHOTON_GATHER_MODE_AUTO) : map->gather_mode;
@@ -1706,7 +2208,13 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     if (general_old) {
       return false;
     }
-    photon_gather_general_cuda(kg, state, sd, map, camera, buffer, throughput, path_flag);
+    if (classes) {
+      photon_gather_general_cuda_classes(
+          kg, state, sd, map, camera, buffer, throughput, path_flag);
+    }
+    else {
+      photon_gather_general_cuda(kg, state, sd, map, camera, buffer, throughput, path_flag);
+    }
     return true;
 #  else
     /* Here by photon_gather() (the general gather is the coop binary's). */
@@ -1773,6 +2281,19 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
     return true;
   }
   /* Few records: here, by this thread. */
+  if (classes) {
+    photon_fast_gather_classes(&q,
+                               num_records,
+                               mode,
+                               photon_gather_select(path_flag),
+                               kern.inv_kernel_area,
+                               weight,
+                               throughput,
+                               path_flag,
+                               state,
+                               buffer);
+    return true;
+  }
 #  ifdef __PHOTON_GUIDE__
   if (map->guide_share != nullptr && mode != PHOTON_GATHER_MODE_FAST) {
     /* Guiding: the sum with its pick, and the credit into the path state. */
@@ -1818,9 +2339,45 @@ ccl_device bool photon_gather_cuda(KernelGlobals kg,
   return true;
 }
 
+/* A classed query's gather (M3.11.T1), out of line: only pointers and scalars cross the call, so
+ * the default gather keeps its code, registers and stack. */
+ccl_device_noinline bool photon_gather_cuda_classes(KernelGlobals kg,
+                                                    ConstIntegratorState state,
+                                                    ccl_private ShaderData *sd,
+                                                    const ccl_global KernelPhotonMap *map,
+                                                    const ccl_private PhotonGatherBounces *camera,
+                                                    ccl_global float *buffer,
+                                                    const Spectrum throughput,
+                                                    const uint32_t path_flag,
+                                                    const bool use_passes)
+{
+  return photon_gather_cuda_impl<true>(
+      kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
+}
+
+ccl_device bool photon_gather_cuda(KernelGlobals kg,
+                                   ConstIntegratorState state,
+                                   ccl_private ShaderData *sd,
+                                   const ccl_global KernelPhotonMap *map,
+                                   const ccl_private PhotonGatherBounces *camera,
+                                   ccl_global float *buffer,
+                                   const Spectrum throughput,
+                                   const uint32_t path_flag,
+                                   const bool use_passes)
+{
+  if (photon_gather_classes_on() && photon_gather_select(path_flag) != 0u) {
+    return photon_gather_cuda_classes(
+        kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
+  }
+  return photon_gather_cuda_impl<false>(
+      kg, state, sd, map, camera, buffer, throughput, path_flag, use_passes);
+}
+
 /* The deferred Lambertian gathers of the warp, at the end of the kernel (every thread of the block
- * calls it). */
-ccl_device_forceinline void photon_gather_deferred_finish(
+ * calls it). classes: queries may be classed (photon_gather_classes_on(), M3.11.T1); without,
+ * the code of before. */
+template<bool classes>
+ccl_device_forceinline void photon_gather_deferred_finish_impl(
     const ccl_private PhotonGatherDeferred *d)
 {
   const uint lane = threadIdx.x & 31u;
@@ -1831,7 +2388,7 @@ ccl_device_forceinline void photon_gather_deferred_finish(
   /* General queries, deferred only in whole warps (photon_gather_general_try()). */
   const uint general_mask = __ballot_sync(warp_mask, d->pending == 2);
   if (general_mask != 0u) {
-    photon_general_finish(d, lane, general_mask);
+    photon_general_finish<classes>(d, lane, general_mask);
   }
 #  endif
   /* Lambertian queries. */
@@ -1889,10 +2446,33 @@ ccl_device_forceinline void photon_gather_deferred_finish(
   const bool coop = pending && lanes == 32u;
   const uint coop_mask = __ballot_sync(warp_mask, coop);
   float3 S = zero_float3();
+  /* The direct caustic (M3.11.T1): the classes this lane's query keeps, and its direct share. */
+  const uint select = (classes && pending) ? photon_gather_select(d->path_flag) : 0u;
+  float3 S_direct = zero_float3();
   for (uint m = coop_mask; m != 0u; m &= m - 1u) {
     const int src = __ffs(m) - 1;
     PhotonFastQuery b;
     photon_fast_query_broadcast(&q, src, &b);
+    if (classes) {
+      const uint b_select = __shfl_sync(0xffffffffu, select, src);
+      if (b_select != 0u) {
+#  ifdef __PHOTON_GUIDE__
+        const uint seed = __shfl_sync(0xffffffffu, pick_seed, src);
+#  else
+        const uint seed = 0u;
+#  endif
+        const PhotonFastClassSums r = photon_fast_warp_classes(&b, lane, b_select, seed);
+        if (int(lane) == src) {
+          S = r.S;
+          S_direct = r.S_direct;
+#  ifdef __PHOTON_GUIDE__
+          pick_sum = r.pick_sum;
+          pick_index = r.pick_index;
+#  endif
+        }
+        continue;
+      }
+    }
 #  ifdef __PHOTON_GUIDE__
     if (b.map->guide_share != nullptr) {
       /* Guiding: lane j's partial with its pick, then the merge of the 32 picks in the order of
@@ -1935,8 +2515,23 @@ ccl_device_forceinline void photon_gather_deferred_finish(
     return;
   }
   if (!coop && num_records > 0u) {
+    if (classes && select != 0u) {
 #  ifdef __PHOTON_GUIDE__
-    if (q.map->guide_share != nullptr && mode != PHOTON_GATHER_MODE_FAST) {
+      const PhotonFastClassSums r = photon_fast_sum_classes(
+          &q, num_records, mode, select, q.map->guide_share != nullptr, pick_seed);
+      pick_sum = r.pick_sum;
+      pick_index = r.pick_index;
+#  else
+      const PhotonFastClassSums r = photon_fast_sum_classes(
+          &q, num_records, mode, select, false, 0u);
+#  endif
+      S = r.S;
+      S_direct = r.S_direct;
+    }
+    else
+#  ifdef __PHOTON_GUIDE__
+        if (q.map->guide_share != nullptr && mode != PHOTON_GATHER_MODE_FAST)
+    {
       S = photon_fast_sum_thread_pick(&q, num_records, pick_seed, &pick_sum, &pick_index);
     }
     else
@@ -1956,7 +2551,27 @@ ccl_device_forceinline void photon_gather_deferred_finish(
                          d->state);
 #  endif
   /* The subset's weight (exactly the sum without a subset). */
+  if (classes && select != 0u) {
+    photon_gather_deferred_write<true>(d, S * float(q.stride), S_direct * float(q.stride));
+    return;
+  }
   photon_gather_deferred_write(d, S * float(q.stride));
+}
+
+/* The deferred gathers of a render whose queries may be classed (M3.11.T1), out of line. */
+ccl_device_noinline void photon_gather_deferred_finish_classes(
+    const ccl_private PhotonGatherDeferred *d)
+{
+  photon_gather_deferred_finish_impl<true>(d);
+}
+
+ccl_device_forceinline void photon_gather_deferred_finish(const ccl_private PhotonGatherDeferred *d)
+{
+  if (photon_gather_classes_on()) {
+    photon_gather_deferred_finish_classes(d);
+    return;
+  }
+  photon_gather_deferred_finish_impl<false>(d);
 }
 
 /* --------------------------------------------------------------------------------------------
