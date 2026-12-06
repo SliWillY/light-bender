@@ -5,6 +5,7 @@
 #include "integrator/denoiser_oidn.h"
 
 #include <array>
+#include <cmath> /* Light Bender (D63), M3.11.T1: NAN, std::isnan(). */
 
 #include "device/device.h"
 #include "device/queue.h"
@@ -107,7 +108,10 @@ class OIDNDenoiseContext {
                      const BufferParams &buffer_params,
                      RenderBuffers *render_buffers,
                      const int num_samples,
-                     const bool allow_inplace_modification)
+                     const bool allow_inplace_modification,
+                     /* Light Bender (D63), M3.11.T1: the photon state (OIDNDenoiser). */
+                     const bool photon_caustics_active = false,
+                     const bool photon_hold_direct = false)
       : denoiser_(denoiser),
         denoise_params_(denoise_params),
         buffer_params_(buffer_params),
@@ -116,6 +120,15 @@ class OIDNDenoiseContext {
         allow_inplace_modification_(allow_inplace_modification),
         pass_sample_count_(buffer_params_.get_pass_offset(PASS_SAMPLE_COUNT))
   {
+    /* Light Bender (D63), M3.11.T1: the holdout (photon_holds_direct()) and the debug switches act
+     * only while the photon pass renders. */
+    if (photon_caustics_active) {
+      pass_caustics_direct_ = photon_hold_direct ?
+                                  buffer_params_.get_pass_offset(PASS_CAUSTICS_DIRECT) :
+                                  PASS_UNUSED;
+      photon_identity_ = Denoiser::photon_denoise_identity();
+      photon_lock_ = Denoiser::photon_denoise_lock();
+    }
     if (denoise_params_.passes & DENOISER_PASS_ALBEDO) {
       oidn_albedo_pass_ = OIDNPass(buffer_params_, "albedo", PASS_DENOISING_ALBEDO);
     }
@@ -161,7 +174,11 @@ class OIDNDenoiseContext {
       return false;
     }
 
-    OIDNPass oidn_color_access_pass = read_input_pass(oidn_color_pass, oidn_output_pass);
+    /* Light Bender (D63), M3.11.T1: the holdout and the exposure lock (read_input_pass()). */
+    const bool photon_hold = photon_holds_direct(pass_type);
+    float photon_input_scale = NAN;
+    OIDNPass oidn_color_access_pass = read_input_pass(
+        oidn_color_pass, oidn_output_pass, photon_hold, &photon_input_scale);
 
     if (!denoiser_->base_.oidn_filter_) {
       denoiser_->set_error("OpenImageDenoise filter is not initialized");
@@ -182,11 +199,27 @@ class OIDNDenoiseContext {
     const bool clean_aux = denoise_params_.prefilter != DENOISER_PREFILTER_FAST;
     oidnSetFilterInt(denoiser_->base_.oidn_filter_, "cleanAux", clean_aux);
 
-    if (!denoiser_->commit_and_execute_filter(denoiser_->base_.oidn_filter_)) {
+    /* Light Bender (D63), M3.11.T1: the exposure lock: OIDN's autoexposure of the full input
+     * (before the holdout), set as inputScale; NaN (OIDN's default, its own autoexposure)
+     * otherwise. Set only where the lock acts, and back to NaN after, as the filter is reused. */
+    const bool photon_lock = !std::isnan(photon_input_scale);
+    if (photon_lock) {
+      oidnSetFilterFloat(denoiser_->base_.oidn_filter_, "inputScale", photon_input_scale);
+    }
+
+    /* Light Bender (D63), M3.11.T1: CYCLES_PHOTON_DENOISE_IDENTITY=1 skips the denoiser itself
+     * (the output pass then holds its input, read_input_pass()). */
+    const bool photon_skip = photon_identity_;
+    const bool executed = photon_skip ||
+                          denoiser_->commit_and_execute_filter(denoiser_->base_.oidn_filter_);
+    if (photon_lock) {
+      oidnSetFilterFloat(denoiser_->base_.oidn_filter_, "inputScale", NAN);
+    }
+    if (!executed) {
       return false;
     }
 
-    postprocess_output(oidn_color_pass, oidn_output_pass);
+    postprocess_output(oidn_color_pass, oidn_output_pass, photon_hold);
     return true;
   }
 
@@ -246,14 +279,41 @@ class OIDNDenoiseContext {
   /* Special reader of the input pass.
    * To save memory it will read pixels into the output, and let the denoiser to perform an
    * in-place operation. */
-  OIDNPass read_input_pass(OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
+  /* Light Bender (D63), M3.11.T1: with photon_hold (photon_holds_direct()) the direct caustic is
+   * held out of the input: the input is always read into the output pass's copy (the render
+   * buffer's own pass stays as it is: the Noisy Image pass and the viewport's accumulation read
+   * it), in the units today's input has (the raw sums in the simple case, the accessor's values
+   * otherwise), and the direct pass, read in the same units into photon_direct_, is subtracted
+   * from it; postprocess_output() adds it back. With a direct pass of zeros the input is today's
+   * bit for bit (x - 0 = x). CYCLES_PHOTON_DENOISE_IDENTITY also reads into the copy, so that the
+   * skipped denoiser leaves its input as the output. photon_input_scale gets the exposure lock's
+   * inputScale (photon_locks_exposure()), from the full input before the holdout, else stays
+   * NaN. */
+  OIDNPass read_input_pass(OIDNPass &oidn_input_pass,
+                           const OIDNPass &oidn_output_pass,
+                           const bool photon_hold = false,
+                           float *photon_input_scale = nullptr)
   {
     const bool use_compositing = oidn_input_pass.use_compositing;
+    /* Light Bender (D63), M3.11.T1. */
+    const bool photon_copy = photon_hold || photon_identity_;
+    const bool photon_lock = photon_input_scale && photon_locks_exposure(oidn_input_pass.type,
+                                                                         photon_hold);
 
     /* Simple case: no compositing is involved, no scaling is needed.
      * The pass pixels will be referenced as-is, without extra processing. */
     if (!use_compositing && !is_pass_scale_needed(oidn_input_pass)) {
-      return oidn_input_pass;
+      /* Light Bender (D63), M3.11.T1: the raw sums, copied when held out. */
+      if (photon_lock) {
+        *photon_input_scale = photon_autoexposure(oidn_input_pass.offset);
+      }
+      if (!photon_copy) {
+        return oidn_input_pass;
+      }
+      photon_copy_raw_input(oidn_input_pass, oidn_output_pass, photon_hold);
+      OIDNPass oidn_input_pass_at_output = oidn_input_pass;
+      oidn_input_pass_at_output.offset = oidn_output_pass.offset;
+      return oidn_input_pass_at_output;
     }
 
     float *buffer_data = render_buffers_->buffer.data();
@@ -264,10 +324,125 @@ class OIDNDenoiseContext {
 
     read_pass_pixels(oidn_input_pass, destination);
 
+    /* Light Bender (D63), M3.11.T1: the lock from the full input, then the holdout, in the
+     * accessor's units. */
+    if (photon_lock) {
+      *photon_input_scale = photon_autoexposure(oidn_output_pass.offset);
+    }
+    if (photon_hold) {
+      photon_subtract_direct_read(oidn_output_pass);
+    }
+
     OIDNPass oidn_input_pass_at_output = oidn_input_pass;
     oidn_input_pass_at_output.offset = oidn_output_pass.offset;
 
     return oidn_input_pass_at_output;
+  }
+
+  /* Light Bender (D63), M3.11.T1: whether this pass's denoise holds the direct caustic out: the
+   * holdout is on (the constructor), the buffer has the direct pass, and the pass is Combined or
+   * the shadow catcher's matte. With a shadow catcher the classed kernels write the direct pass
+   * only on matte paths, so it is part of both. */
+  bool photon_holds_direct(const PassType pass_type) const
+  {
+    return pass_caustics_direct_ != PASS_UNUSED &&
+           (pass_type == PASS_COMBINED || pass_type == PASS_SHADOW_CATCHER_MATTE);
+  }
+
+  /* Light Bender (D63), M3.11.T1: whether the exposure lock acts on this pass's denoise: with the
+   * holdout (CYCLES_PHOTON_DENOISE_LOCK not 0), or, CYCLES_PHOTON_DENOISE_LOCK=2, on Combined and
+   * the matte whenever photons render (the lock's proof: the full image with the explicit value
+   * against OIDN's own). */
+  bool photon_locks_exposure(const PassType pass_type, const bool photon_hold) const
+  {
+    if (photon_lock_ == 2) {
+      return pass_type == PASS_COMBINED || pass_type == PASS_SHADOW_CATCHER_MATTE;
+    }
+    return photon_hold && photon_lock_ != 0;
+  }
+
+  /* Light Bender (D63), M3.11.T1: OIDN's autoexposure (Denoiser::photon_oidn_autoexposure()) of
+   * the RGB at this offset of every pixel of the buffer. */
+  float photon_autoexposure(const int pass_offset) const
+  {
+    const int64_t pixel_offset = buffer_params_.offset + buffer_params_.full_x +
+                                 buffer_params_.full_y * buffer_params_.stride;
+    const int64_t pass_stride = buffer_params_.pass_stride;
+    const float *data = render_buffers_->buffer.data() + pixel_offset * pass_stride + pass_offset;
+    return Denoiser::photon_oidn_autoexposure(data,
+                                              pass_stride,
+                                              buffer_params_.stride * pass_stride,
+                                              buffer_params_.width,
+                                              buffer_params_.height);
+  }
+
+  /* Light Bender (D63), M3.11.T1: the simple case's raw sums copied into the output pass, minus
+   * the direct pass's raw sums with photon_hold (kept in photon_direct_ for the add-back). */
+  void photon_copy_raw_input(const OIDNPass &oidn_input_pass,
+                             const OIDNPass &oidn_output_pass,
+                             const bool photon_hold)
+  {
+    const int64_t width = buffer_params_.width;
+    const int64_t height = buffer_params_.height;
+    const int64_t pass_stride = buffer_params_.pass_stride;
+    const int64_t row_stride = buffer_params_.stride * pass_stride;
+    const int64_t pixel_offset = buffer_params_.offset + buffer_params_.full_x +
+                                 buffer_params_.full_y * buffer_params_.stride;
+    float *buffer_data = render_buffers_->buffer.data() + pixel_offset * pass_stride;
+
+    if (photon_hold) {
+      photon_direct_.resize(width * height * 3);
+    }
+    for (int64_t y = 0; y < height; ++y) {
+      float *buffer_row = buffer_data + y * row_stride;
+      for (int64_t x = 0; x < width; ++x) {
+        float *buffer_pixel = buffer_row + x * pass_stride;
+        const float *in = buffer_pixel + oidn_input_pass.offset;
+        float *out = buffer_pixel + oidn_output_pass.offset;
+        if (photon_hold) {
+          float *direct = photon_direct_.data() + (y * width + x) * 3;
+          const float *direct_in = buffer_pixel + pass_caustics_direct_;
+          for (int c = 0; c < 3; ++c) {
+            direct[c] = direct_in[c];
+            out[c] = in[c] - direct[c];
+          }
+        }
+        else {
+          out[0] = in[0];
+          out[1] = in[1];
+          out[2] = in[2];
+        }
+      }
+    }
+  }
+
+  /* Light Bender (D63), M3.11.T1: the direct pass read by the accessor exactly as the input
+   * (read_pass_pixels()) into photon_direct_, and subtracted from the input in the output pass. */
+  void photon_subtract_direct_read(const OIDNPass &oidn_output_pass)
+  {
+    const int64_t width = buffer_params_.width;
+    const int64_t height = buffer_params_.height;
+    photon_direct_.resize(width * height * 3);
+
+    OIDNPass oidn_direct_pass(buffer_params_, "direct", PASS_CAUSTICS_DIRECT);
+    const PassAccessor::Destination destination(photon_direct_.data(), 3);
+    read_pass_pixels(oidn_direct_pass, destination);
+
+    const int64_t pass_stride = buffer_params_.pass_stride;
+    const int64_t row_stride = buffer_params_.stride * pass_stride;
+    const int64_t pixel_offset = buffer_params_.offset + buffer_params_.full_x +
+                                 buffer_params_.full_y * buffer_params_.stride;
+    float *buffer_data = render_buffers_->buffer.data() + pixel_offset * pass_stride;
+    for (int64_t y = 0; y < height; ++y) {
+      float *buffer_row = buffer_data + y * row_stride;
+      for (int64_t x = 0; x < width; ++x) {
+        float *out = buffer_row + x * pass_stride + oidn_output_pass.offset;
+        const float *direct = photon_direct_.data() + (y * width + x) * 3;
+        out[0] -= direct[0];
+        out[1] -= direct[1];
+        out[2] -= direct[2];
+      }
+    }
   }
 
   /* Read pass pixels using PassAccessor into the given destination. */
@@ -423,7 +598,12 @@ class OIDNDenoiseContext {
 
   /* Scale output pass to match adaptive sampling per-pixel scale, as well as bring alpha channel
    * back. */
-  void postprocess_output(const OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
+  /* Light Bender (D63), M3.11.T1: with photon_hold the held-out direct caustic (photon_direct_,
+   * in the input's units) is added back before the scale, unless
+   * CYCLES_PHOTON_DENOISE_DIRECT_ADDBACK=0. */
+  void postprocess_output(const OIDNPass &oidn_input_pass,
+                          const OIDNPass &oidn_output_pass,
+                          const bool photon_hold = false)
   {
     kernel_assert(oidn_input_pass.num_components == oidn_output_pass.num_components);
 
@@ -443,12 +623,22 @@ class OIDNDenoiseContext {
 
     const bool has_pass_sample_count = (pass_sample_count_ != PASS_UNUSED);
     const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing;
+    /* Light Bender (D63), M3.11.T1. */
+    const bool photon_addback = photon_hold && Denoiser::photon_denoise_direct_addback();
 
     for (int y = 0; y < height; ++y) {
       float *buffer_row = buffer_data + buffer_offset + y * row_stride;
       for (int x = 0; x < width; ++x) {
         float *buffer_pixel = buffer_row + x * pass_stride;
         float *denoised_pixel = buffer_pixel + oidn_output_pass.offset;
+
+        /* Light Bender (D63), M3.11.T1: the held-out direct caustic back, in the input's units. */
+        if (photon_addback) {
+          const float *direct = photon_direct_.data() + (int64_t(y) * width + x) * 3;
+          denoised_pixel[0] += direct[0];
+          denoised_pixel[1] += direct[1];
+          denoised_pixel[2] += direct[2];
+        }
 
         if (need_scale) {
           const float pixel_scale = has_pass_sample_count ?
@@ -543,6 +733,13 @@ class OIDNDenoiseContext {
   int num_samples_ = 0;
   bool allow_inplace_modification_ = false;
   int pass_sample_count_ = PASS_UNUSED;
+
+  /* Light Bender (D63), M3.11.T1: the holdout's direct pass (PASS_UNUSED when it is off), its
+   * pixels in the input's units (read_input_pass()), and the debug switches (Denoiser). */
+  int pass_caustics_direct_ = PASS_UNUSED;
+  array<float> photon_direct_;
+  bool photon_identity_ = false;
+  int photon_lock_ = 0;
 
   /* Optional albedo and normal passes, reused by denoising of different pass types. */
   OIDNPass oidn_albedo_pass_;
@@ -691,8 +888,15 @@ bool OIDNDenoiser::denoise_buffer(const BufferParams &buffer_params,
   unique_ptr<DeviceQueue> queue = create_device_queue(render_buffers);
   copy_render_buffers_from_device(queue, render_buffers);
 
-  OIDNDenoiseContext context(
-      this, params_, buffer_params, render_buffers, num_samples, allow_inplace_modification);
+  /* Light Bender (D63), M3.11.T1: the photon state for the holdout. */
+  OIDNDenoiseContext context(this,
+                             params_,
+                             buffer_params,
+                             render_buffers,
+                             num_samples,
+                             allow_inplace_modification,
+                             photon_caustics_active_,
+                             photon_hold_direct_);
 
   if (context.need_denoising()) {
     context.read_guiding_passes();
