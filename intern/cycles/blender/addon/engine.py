@@ -180,6 +180,7 @@ def system_info():
     return _cycles.system_info()
 
 
+# Light Bender (D63), M3.11.T1: whether the direct caustic's pass is a render output (tests only).
 def _photon_direct_pass_output():
     import os
     return os.environ.get("CYCLES_PHOTON_DIRECT_PASS", "") == "1"
@@ -223,7 +224,7 @@ def list_render_passes(scene, srl):
     if crl.use_pass_volume_transmit:       yield (n_("Volume Transmit"),       "RGB",  'COLOR')
     # Light Bender: photon caustics.
     if crl.use_pass_caustics:              yield (n_("Caustics"),              "RGB",  'COLOR')
-    # The direct caustic (M3.11.T1), the share the denoisers can hold out: a test output only, never
+    # Light Bender (D63), M3.11.T1: the direct caustic, the share the denoisers can hold out: a test output only, never
     # in the interface (environment variable CYCLES_PHOTON_DIRECT_PASS=1).
     if _photon_direct_pass_output():       yield ("Caustics Direct",         "RGB",  'COLOR')
     if crl.use_pass_volume_majorant:       yield (n_("Volume Majorant"),       "Z",    'VALUE')

@@ -800,7 +800,8 @@ static bool get_known_pass_type(blender::RenderPass &b_pass, PassType &type, Pas
   MAP_PASS("Volume Transmit", PASS_VOLUME_TRANSMIT, false);
   /* Light Bender: photon caustics. */
   MAP_PASS("Caustics", PASS_CAUSTICS, false);
-  /* M3.11.T1: the direct caustic, a test output only (CYCLES_PHOTON_DIRECT_PASS=1, engine.py). */
+  /* Light Bender (D63), M3.11.T1: the direct caustic, a test output only
+   * (CYCLES_PHOTON_DIRECT_PASS=1, engine.py). */
   MAP_PASS("Caustics Direct", PASS_CAUSTICS_DIRECT, false);
   MAP_PASS("Volume Majorant", PASS_VOLUME_MAJORANT, false);
 

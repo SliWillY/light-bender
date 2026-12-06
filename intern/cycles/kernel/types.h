@@ -319,12 +319,14 @@ enum PathRayFlag : uint32_t {
    * Holds for the whole path; set only under PASS_PHOTON_NT. */
   PATH_RAY_PHOTON_NT_PROBE = (1U << 30U),
 
+#  ifdef __PHOTON_CAUSTICS__
   /* Light Bender (D63), M3.11.T1: the camera path has bounced off a lobe at or above the Glossy
    * Threshold (reflection or transmission) or left a subsurface walk, so the photon light it
    * gathers from here on carries that bounce's per-sample grain and is never the direct caustic
    * kept out of the denoiser (PASS_CAUSTICS_DIRECT). Holds for the whole path; set only while
    * photons render. */
   PATH_RAY_PHOTON_CAMERA_BROAD = (1U << 31U),
+#  endif
 #endif
 };
 #ifdef __PHOTON_LAYOUT__
