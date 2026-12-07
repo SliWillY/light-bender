@@ -238,7 +238,7 @@ NODE_DEFINE(Integrator)
   SOCKET_INT(photon_caustics_max_transmission_bounce,
              "Photon Caustics Max Transmission Bounce",
              1024);
-  /* Light Bender, M3.11.T1: Denoise Direct Caustics. Off keeps the direct caustic out of the
+  /* Light Bender (D63), M3.11.T1: Denoise Direct Caustics. Off keeps the direct caustic out of the
    * denoisers (PhotonCausticsParams::denoise_hold_direct); on, the default, renders as before. */
   SOCKET_BOOLEAN(photon_caustics_denoise_direct, "Photon Caustics Denoise Direct", true);
 
@@ -796,7 +796,7 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   {
     params.use_volume = false;
   }
-  /* Light Bender, M3.11.T1: Denoise Direct Caustics off holds the direct caustic out of the
+  /* Light Bender (D63), M3.11.T1: Denoise Direct Caustics off holds the direct caustic out of the
    * denoiser where the photon light's own denoise steps run (SC6's conditions): OpenImageDenoise or
    * OptiX, no upscaling (only DLSS upscales), the photon pass on (one device). Only then does the
    * film get the direct pass and the device the classed kernels; with the setting on (the

@@ -548,7 +548,7 @@ const CPUKernels &Device::get_cpu_kernels(const bool photon_caustics, const bool
   /* Initialize CPU kernels once and reuse. */
   static const CPUKernels kernels(true);
   static const CPUKernels kernels_photon_free(false);
-  /* M3.11.T1: the copy with the direct caustic's classes. */
+  /* Light Bender (D63), M3.11.T1: the copy with the direct caustic's classes. */
   static const CPUKernels kernels_photon_classes(true, true);
   if (photon_caustics && photon_classes) {
     return kernels_photon_classes;

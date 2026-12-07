@@ -17,7 +17,7 @@ set(SRC_KERNEL_DEVICE_CPU
   # Light Bender: the kernel without the caustic photon pass (photon_caustics_features.h).
   kernel_photon_free.cpp
   kernel_avx2_photon_free.cpp
-  # Light Bender (M3.11.T1): the kernel with the direct caustic's classes.
+  # Light Bender (D63), M3.11.T1: the kernel with the direct caustic's classes.
   kernel_photon_classes.cpp
   kernel_avx2_photon_classes.cpp
 )

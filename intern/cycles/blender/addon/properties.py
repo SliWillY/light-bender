@@ -876,7 +876,7 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=1024,
     )
 
-    # Light Bender, M3.11.T1: off holds the direct caustic out of the denoiser and adds it back after
+    # Light Bender (D63), M3.11.T1: off holds the direct caustic out of the denoiser and adds it back after
     # (Integrator's socket photon_caustics_denoise_direct, default on: renders as before).
     photon_caustics_denoise_direct: BoolProperty(
         name="Denoise Direct Caustics",

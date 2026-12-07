@@ -856,7 +856,7 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         col.prop(cscene, "photon_caustics_intensity", text="Intensity")
         col.prop(cscene, "photon_caustics_volume", text="Volume Caustics")
         col.prop(cscene, "photon_caustics_guiding", text="Guiding")
-        # Light Bender, M3.11.T1.
+        # Light Bender (D63), M3.11.T1: Denoise Direct Caustics.
         col.prop(cscene, "photon_caustics_denoise_direct", text="Denoise Direct Caustics")
         if not cscene.use_photon_caustics:
             return

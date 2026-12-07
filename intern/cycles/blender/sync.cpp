@@ -407,7 +407,7 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
       get_int(cscene, "photon_caustics_max_glossy_bounces"));
   integrator->set_photon_caustics_max_transmission_bounce(
       get_int(cscene, "photon_caustics_max_transmission_bounces"));
-  /* Light Bender, M3.11.T1: Denoise Direct Caustics. */
+  /* Light Bender (D63), M3.11.T1: Denoise Direct Caustics. */
   integrator->set_photon_caustics_denoise_direct(
       get_boolean(cscene, "photon_caustics_denoise_direct"));
   integrator->set_filter_glossy(get_float(cscene, "blur_glossy"));

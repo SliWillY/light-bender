@@ -278,7 +278,8 @@ KERNEL_STRUCT_MEMBER(integrator, int, photon_nt_hold)
  * (photon_caustic_bounces_allow()); set only while photons render. Padded to 16 bytes. */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_max_glossy_bounce)
 KERNEL_STRUCT_MEMBER(integrator, int, photon_max_transmission_bounce)
-/* M3.11.T1: PhotonClassDebug bits, tests only (in the place of a padding member). */
+/* Light Bender (D63), M3.11.T1: PhotonClassDebug bits, tests only (in the place of a padding
+ * member). */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_class_debug)
 KERNEL_STRUCT_MEMBER(integrator, int, photon_pad2)
 #else
