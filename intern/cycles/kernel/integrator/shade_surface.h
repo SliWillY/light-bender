@@ -657,13 +657,17 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   }
 #  ifdef __PHOTON_CLASS_RULE__
   /* Light Bender (D63), M3.11.T1: a bounce off a lobe at or above the Glossy Threshold, a rough
-   * reflection (the frozen class, as above) or a rough transmission (its sampled alphas: frosted
-   * glass), makes every later gather of the path broad: the photon light it finds carries this
-   * bounce's per-sample grain, so it stays in the denoised part (PASS_CAUSTICS_DIRECT). */
+   * reflection (the frozen class, as above) or a rough microfacet transmission (its sampled
+   * alphas: frosted glass), makes every later gather of the path broad: the photon light it
+   * finds carries this bounce's per-sample grain, so it stays in the denoised part
+   * (PASS_CAUSTICS_DIRECT). Only microfacet lobes can be rough, as for the cut and the photons
+   * (photon_closure_is_rough()): hair's transmission lobes, whose sampled roughness is linear,
+   * are sharp here too (M3.11.T1F). */
   if ((label & LABEL_GLOSSY) && !(label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) &&
       ((label & LABEL_REFLECT) ?
            photon_closure_is_rough(kg, sc) :
-           photon_lobe_is_rough(kg, bsdf_sampled_roughness.x, bsdf_sampled_roughness.y)))
+           (CLOSURE_IS_BSDF_MICROFACET(sc->type) &&
+            photon_lobe_is_rough(kg, bsdf_sampled_roughness.x, bsdf_sampled_roughness.y))))
   {
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CAMERA_BROAD;
   }
