@@ -882,8 +882,9 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         name="Denoise Direct Caustics",
         description="Denoise the caustic light that reaches a surface straight from glass or mirrors. "
         "Off keeps it out of the denoiser: sharper caustics and truer rainbow colors, with their own grain "
-        "at low sample counts. Caustic light that bounced off other surfaces is always denoised with the "
-        "scene. OpenImageDenoise and OptiX, in renders and the viewport",
+        "at low sample counts. Caustic light that bounced off other surfaces, caustics seen in rough mirrors "
+        "or through frosted glass, and Volume Caustics in fog are always denoised with the scene. "
+        "OpenImageDenoise and OptiX, in renders and the viewport",
         update=update_photon_caustics,
         default=True,
     )

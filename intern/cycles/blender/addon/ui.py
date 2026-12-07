@@ -856,8 +856,11 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         col.prop(cscene, "photon_caustics_intensity", text="Intensity")
         col.prop(cscene, "photon_caustics_volume", text="Volume Caustics")
         col.prop(cscene, "photon_caustics_guiding", text="Guiding")
-        # Light Bender (D63), M3.11.T1: Denoise Direct Caustics.
-        col.prop(cscene, "photon_caustics_denoise_direct", text="Denoise Direct Caustics")
+        # Light Bender (D63), M3.11.T1: Denoise Direct Caustics, greyed out like Blender's own denoiser
+        # settings while neither the render nor the viewport denoises.
+        sub = col.column()
+        sub.active = cscene.use_denoising or cscene.use_preview_denoising
+        sub.prop(cscene, "photon_caustics_denoise_direct", text="Denoise Direct Caustics")
         if not cscene.use_photon_caustics:
             return
 
