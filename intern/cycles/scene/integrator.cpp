@@ -405,6 +405,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
    * Guiding is on (get_photon_caustics_params()). */
   kintegrator->photon_rough_threshold = use_photons ? photon_params.rough_threshold : 0.0f;
+  /* Light Bender (D63), M3.11.T1F: the direct caustic's class rule keeps the Glossy Threshold
+   * under Path Guiding too: a caustic seen in a rough mirror or through frosted glass carries
+   * that bounce's grain and stays denoised, guided or not. The CPU's classed kernel copy reads it
+   * only while guiding turns the cut's threshold off (photon_class_lobe_is_rough()). */
+  kintegrator->photon_class_rough_threshold =
+      use_photons ? photon_rough_threshold(photon_caustics_glossy_threshold) : 0.0f;
   /* The direct caustic's test classification (M3.11.T1), only while photons render. */
   kintegrator->photon_class_debug = use_photons ? photon_class_debug_flags() : 0;
   /* Its filter needs the classed gathers, on OptiX the classed copies of the photon binaries

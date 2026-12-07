@@ -662,12 +662,17 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
    * finds carries this bounce's per-sample grain, so it stays in the denoised part
    * (PASS_CAUSTICS_DIRECT). Only microfacet lobes can be rough, as for the cut and the photons
    * (photon_closure_is_rough()): hair's transmission lobes, whose sampled roughness is linear,
-   * are sharp here too (M3.11.T1F). */
+   * are sharp here too (M3.11.T1F). Under CPU Path Guiding, by the class rule's own threshold and
+   * any closure that can give the label (photon_camera_bounce_broad(), M3.11.T1F). */
+#    ifdef __PATH_GUIDING__
+  if (photon_camera_bounce_broad(kg, state, sd, sc, label, bsdf_sampled_roughness))
+#    else
   if ((label & LABEL_GLOSSY) && !(label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) &&
       ((label & LABEL_REFLECT) ?
            photon_closure_is_rough(kg, sc) :
            (CLOSURE_IS_BSDF_MICROFACET(sc->type) &&
             photon_lobe_is_rough(kg, bsdf_sampled_roughness.x, bsdf_sampled_roughness.y))))
+#    endif
   {
     INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_PHOTON_CAMERA_BROAD;
   }
@@ -884,6 +889,13 @@ ccl_device int integrate_surface(KernelGlobals kg,
     else
 #endif
     {
+#ifdef __PHOTON_CLASS_RULE__
+#  ifdef __PATH_GUIDING__
+      /* Light Bender (D63), M3.11.T1F: the class rule's reflection classes under Path Guiding,
+       * before Filter Glossy can raise the alphas (no-op while the cut's threshold is on). */
+      photon_closures_freeze_class(kg, &sd);
+#  endif
+#endif
       /* Filter closures. */
       surface_shader_prepare_closures(kg, state, &sd, path_visibility);
 

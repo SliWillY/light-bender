@@ -376,6 +376,112 @@ ccl_device_inline Spectrum photon_gather_direct_get(const ccl_private PhotonGath
 {
   return direct ? photon_gather_sum_get(&direct->L) * direct->scale : zero_spectrum();
 }
+
+#  ifdef __PATH_GUIDING__
+/* The class rule under CPU Path Guiding (M3.11.T1F). Surface guiding turns the cut's roughness
+ * threshold off (M3.T8-B: the cut, the receiver and the store treat rough reflections as sharp
+ * ones), but a bounce off a lobe at or above the Glossy Threshold still gives the light found
+ * beyond it that bounce's per-sample grain: the class rule keeps the threshold
+ * (KernelIntegrator::photon_class_rough_threshold), so such light stays denoised, guided or not.
+ * Whenever the cut's threshold is on, the two are equal and these tests are the cut's. Only
+ * here: guiding runs on the CPU only, and elsewhere the class rule reads the cut's tests. */
+ccl_device_inline bool photon_class_lobe_is_rough(KernelGlobals kg, const float ax, const float ay)
+{
+  const float threshold = kernel_data.integrator.photon_class_rough_threshold;
+  return threshold > 0.0f && saturatef(ax) * saturatef(ay) >= threshold;
+}
+
+/* Freeze each microfacet closure's reflection class by the class threshold, as
+ * photon_closures_freeze_rough() does for the cut's (before Filter Glossy raises the alphas),
+ * into the same field. Only while the cut's threshold is off: with it on, the field holds this
+ * class already; with it off, the cut never reads the field (photon_closure_is_rough()). */
+ccl_device_inline void photon_closures_freeze_class(KernelGlobals kg, ccl_private ShaderData *sd)
+{
+  if (kernel_data.integrator.photon_rough_threshold > 0.0f ||
+      !(kernel_data.integrator.photon_class_rough_threshold > 0.0f))
+  {
+    return;
+  }
+  for (int i = 0; i < sd->num_closure; i++) {
+    ccl_private ShaderClosure *sc = &sd->closure[i];
+    if (CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+      ccl_private MicrofacetBsdf *bsdf = (ccl_private MicrofacetBsdf *)sc;
+      bsdf->photon_rough = int(photon_closure_reflection_splits(bsdf) &&
+                               photon_class_lobe_is_rough(kg, bsdf->alpha_x, bsdf->alpha_y));
+    }
+  }
+}
+
+/* The class of sc's reflection lobe by the class threshold, frozen at shader evaluation (the
+ * camera side: photon_closures_freeze_class()). */
+ccl_device_inline bool photon_class_closure_is_rough(KernelGlobals kg,
+                                                     const ccl_private ShaderClosure *sc)
+{
+  return kernel_data.integrator.photon_class_rough_threshold > 0.0f &&
+         CLOSURE_IS_BSDF_MICROFACET(sc->type) &&
+         ((const ccl_private MicrofacetBsdf *)sc)->photon_rough != 0;
+}
+
+/* The class of sc's reflection lobe by the class threshold, from the alphas at a photon's
+ * bounce: photons never blur them (no surface_shader_prepare_closures()), so these are the alphas
+ * a freeze reads. */
+ccl_device_inline bool photon_class_reflection_is_rough(KernelGlobals kg,
+                                                        const ccl_private ShaderClosure *sc)
+{
+  if (!CLOSURE_IS_BSDF_MICROFACET(sc->type)) {
+    return false;
+  }
+  const ccl_private MicrofacetBsdf *bsdf = (const ccl_private MicrofacetBsdf *)sc;
+  return photon_closure_reflection_splits(bsdf) &&
+         photon_class_lobe_is_rough(kg, bsdf->alpha_x, bsdf->alpha_y);
+}
+
+/* Whether a camera bounce off sc with this label is broad (PATH_RAY_PHOTON_CAMERA_BROAD): a rough
+ * reflection by the frozen class, or a rough microfacet transmission by its sampled alphas. Under
+ * surface guiding the label can come from another closure than sc (Product MIS's guided
+ * direction, whose sampled roughness is (1, 1); RIS's guided candidate, a closure picked by the
+ * pdfs at wo; surface_shader.h), and which one isn't known here: the bounce is broad if any
+ * closure that can give the label is broad. Exact where the shader's closures agree; where they
+ * don't, broad, which keeps the light denoised as with the setting on. */
+ccl_device_inline bool photon_camera_bounce_broad(KernelGlobals kg,
+                                                  IntegratorState state,
+                                                  const ccl_private ShaderData *sd,
+                                                  const ccl_private ShaderClosure *sc,
+                                                  const int label,
+                                                  const float2 sampled_roughness)
+{
+  if (!(label & LABEL_GLOSSY) || (label & (LABEL_TRANSPARENT | LABEL_SINGULAR))) {
+    return false;
+  }
+  const bool reflect = (label & LABEL_REFLECT) != 0;
+#    if PATH_GUIDING_LEVEL >= 4
+  if (kernel_data.integrator.use_surface_guiding &&
+      (kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING) &&
+      INTEGRATOR_STATE(state, guiding, use_surface_guiding))
+  {
+    for (int i = 0; i < sd->num_closure; i++) {
+      const ccl_private ShaderClosure *ci = &sd->closure[i];
+      if (reflect ? photon_class_closure_is_rough(kg, ci) :
+                    (CLOSURE_IS_BSDF_MICROFACET(ci->type) &&
+                     (CLOSURE_IS_BSDF_TRANSMISSION(ci->type) || CLOSURE_IS_GLASS(ci->type)) &&
+                     photon_class_lobe_is_rough(kg,
+                                                ((const ccl_private MicrofacetBsdf *)ci)->alpha_x,
+                                                ((const ccl_private MicrofacetBsdf *)ci)->alpha_y)))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+#    else
+  (void)state;
+  (void)sd;
+#    endif
+  return reflect ? photon_class_closure_is_rough(kg, sc) :
+                   (CLOSURE_IS_BSDF_MICROFACET(sc->type) &&
+                    photon_class_lobe_is_rough(kg, sampled_roughness.x, sampled_roughness.y));
+}
+#  endif /* __PATH_GUIDING__ */
 #endif /* __PHOTON_CLASS_RULE__ */
 
 /* Most light groups a gather sums separately; a photon of any further group is written at once

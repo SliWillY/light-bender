@@ -288,7 +288,10 @@ KERNEL_STRUCT_MEMBER(integrator, int, photon_max_transmission_bounce)
 /* Light Bender (D63), M3.11.T1: PhotonClassDebug bits, tests only (in the place of a padding
  * member). */
 KERNEL_STRUCT_MEMBER(integrator, int, photon_class_debug)
-KERNEL_STRUCT_MEMBER(integrator, int, photon_pad2)
+/* Light Bender (D63), M3.11.T1F: the class rule's roughness threshold, photon_rough_threshold's
+ * value kept under surface Path Guiding, which turns the cut's off (M3.T8-B); set only while
+ * photons render (photon_class_lobe_is_rough(); in the place of a padding member). */
+KERNEL_STRUCT_MEMBER(integrator, float, photon_class_rough_threshold)
 #else
 KERNEL_STRUCT_MEMBER(integrator, int, pad1)
 #endif

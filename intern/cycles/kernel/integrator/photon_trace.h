@@ -6189,9 +6189,17 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* M3.11.T1: a broad vertex (KernelPhoton::caustic_direct), by what the photon sampled: a
      * diffuse closure (a subsurface one is diffuse here, photon_bssrdf_to_diffuse()) or a rough
      * reflection lobe, by the class frozen at shader evaluation, before sd is shaded again. Sharp
-     * glossy, transmission at any roughness (D67 A) and transparent crossings are not broad. */
+     * glossy, transmission at any roughness (D67 A) and transparent crossings are not broad.
+     * Under CPU Path Guiding the cut's threshold is off and the frozen class unset: there the
+     * class rule's own threshold, from the alphas (photon_class_reflection_is_rough(),
+     * M3.11.T1F), equal to the frozen class whenever the cut's threshold is on. */
+#  ifdef __PATH_GUIDING__
+    const bool sampled_broad = (label & LABEL_DIFFUSE) ||
+                               ((label & LABEL_REFLECT) && photon_class_reflection_is_rough(kg, sc));
+#  else
     const bool sampled_broad = (label & LABEL_DIFFUSE) ||
                                ((label & LABEL_REFLECT) && photon_closure_is_rough(kg, sc));
+#  endif
 #endif
     if (delta_weight && !(photon_label_kind(label) & kinds) && !(sharp && !scattered)) {
       /* The camera path's ray of this delta or sharp lobe doesn't see the previous vertex. At the
