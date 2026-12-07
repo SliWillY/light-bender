@@ -641,7 +641,16 @@ void CUDADevice::load_photon_classes(const int pair)
                   strlen("kernel_photon_"),
                   coop ? "kernel_photon_classes_coop_" : "kernel_photon_classes_");
     PhotonBinary &target = coop ? coop_classes : classes;
-    if (!path_exists(cubin) || !load_photon_binary(target, cubin, main_kernel_params)) {
+    const bool found = path_exists(cubin);
+    if (found && !coop && !load_photon_binary(target, cubin, main_kernel_params)) {
+      /* Light Bender (D63), M3.11.T1F: a binary has_photon_classes_kernels() promised from its
+       * file that doesn't load would leave the CUDA gathers' share out of a direct pass the
+       * main module's shading writes (part-written, then held out): an error, as stock's for a
+       * module that fails to load. */
+      set_error(string_printf("Failed to load CUDA kernel from '%s'", cubin.c_str()));
+      continue;
+    }
+    if (!found || (coop && !load_photon_binary(target, cubin, main_kernel_params))) {
       LOG_WARNING << "Caustic photons: no binary " << cubin
                   << (coop ? ", interactive sessions with the direct caustic's pass gather "
                              "general receivers in place" :
