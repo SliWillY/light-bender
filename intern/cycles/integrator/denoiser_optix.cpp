@@ -280,6 +280,31 @@ bool OptiXDenoiser::denoise_photon_exposure(const DenoiseContext &context, const
                                                            sizeof(float),
                                                        scratch,
                                                        scratch_bytes));
+  /* Light Bender (D63), M3.11.T1F: CYCLES_PHOTON_DENOISE_LOCK_ULPS=k (test only, read once), as
+   * for OIDN (Denoiser::photon_oidn_autoexposure()): the intensity moved by k float steps and
+   * logged, the lock rows' moved-lock control on OptiX. */
+  static const int lock_ulps = []() {
+    const char *value = getenv("CYCLES_PHOTON_DENOISE_LOCK_ULPS");
+    return (value != nullptr && value[0] != '\0') ? atoi(value) : INT_MIN;
+  }();
+  if (lock_ulps != INT_MIN) {
+    const CUDAContextScope scope(static_cast<OptiXDevice *>(denoiser_device_));
+    float intensity = 0.0f;
+    if (cuStreamSynchronize(stream) != CUDA_SUCCESS ||
+        cuMemcpyDtoH(&intensity, photon_exposure_.device_pointer, sizeof(float)) != CUDA_SUCCESS)
+    {
+      return false;
+    }
+    const float computed = intensity;
+    for (int i = 0; i < std::abs(lock_ulps); i++) {
+      intensity = std::nextafter(intensity, lock_ulps > 0 ? FLT_MAX : 0.0f);
+    }
+    if (cuMemcpyHtoD(photon_exposure_.device_pointer, &intensity, sizeof(float)) != CUDA_SUCCESS) {
+      return false;
+    }
+    LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK_ULPS, OptiX's exposure lock "
+             << computed << ", moved by " << lock_ulps << " steps to " << intensity;
+  }
   photon_exposure_set_ = true;
   return true;
 }
