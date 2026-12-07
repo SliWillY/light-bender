@@ -399,9 +399,11 @@ RenderWork Session::run_update_for_next_iteration()
           photon_caustics_params.detail != previous_params.detail ||
           photon_caustics_params.radius != previous_params.radius || seed != photon_cache_seed_ ||
           photon_caustics_params.time_slabs != previous_params.time_slabs ||
-          /* Light Bender (D63), M3.11.T1: maps traced by the classed kernels carry each record's
-           * class, the others don't: a toggle of Denoise Direct Caustics retraces them. */
-          photon_caustics_params.denoise_hold_direct != previous_params.denoise_hold_direct ||
+          /* Light Bender (D63), M3.11.T1: on the CPU only the classed kernel copy's maps carry
+           * each record's class, so a toggle of Denoise Direct Caustics retraces them there. GPU
+           * traces always classify (__PHOTON_CLASS_RULE__), so their maps serve both. */
+          (params.device.type == DEVICE_CPU &&
+           photon_caustics_params.denoise_hold_direct != previous_params.denoise_hold_direct) ||
           (camera_modified && scene->need_motion() == Scene::MOTION_BLUR);
       if (photons_changed) {
         photon_cache_generation_++;
