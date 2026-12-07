@@ -561,7 +561,9 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
         ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(
             *kernel_thread_globals_);
         IntegratorStateCPU state = {};
-        KernelPhoton path_photons[max_photons_per_path];
+        /* Light Bender (D63), M3.11.T1F: zeroed, as the kernel copy without the direct caustic's
+         * classes never writes the records' caustic_direct byte, which photon dumps carry. */
+        KernelPhoton path_photons[max_photons_per_path] = {};
         vector<KernelPhoton> &out = chunk_photons[c];
 
         const double chunk_start = time_dt();
