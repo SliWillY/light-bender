@@ -164,7 +164,10 @@ KERNEL_STRUCT_MEMBER(film, int, pass_photon_adaptive)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_combined)
 /* Light Bender (D63), M3.11.T1 (in the place of a padding member): the Caustics pass's direct
- * share (PASS_CAUSTICS_DIRECT), PASS_UNUSED unless a denoiser keeps it out. */
+ * share (PASS_CAUSTICS_DIRECT), while photons render where a denoiser holds it out (Denoise
+ * Direct Caustics off) or the test output asks for it (CYCLES_PHOTON_DIRECT_PASS=1), on OptiX
+ * only with the classed copies of the photon binaries (Film::device_update()); PASS_UNUSED
+ * otherwise. */
 KERNEL_STRUCT_MEMBER(film, int, pass_caustics_direct)
 /* Light Bender (D63), M3.STF item 2: under the probe test the photon light of the Indirect light
  * passes and of the light groups (group g at pass_photon_nt_lightgroup + 3 g), kept apart

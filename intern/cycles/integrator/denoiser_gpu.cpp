@@ -387,7 +387,17 @@ int Denoiser::photon_denoise_lock()
 {
   static const int lock = []() {
     const char *value = getenv("CYCLES_PHOTON_DENOISE_LOCK");
-    const int lock = (value != nullptr && value[0] != '\0') ? atoi(value) : 1;
+    if (value == nullptr || value[0] == '\0') {
+      return 1;
+    }
+    /* Only 0, 1 and 2 have a meaning: any other value ("on", a typo) keeps the default rather
+     * than turning the lock off. */
+    if (!((value[0] == '0' || value[0] == '1' || value[0] == '2') && value[1] == '\0')) {
+      LOG_WARNING << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK=" << value
+                  << " is not 0, 1 or 2, the exposure lock keeps its default (1)";
+      return 1;
+    }
+    const int lock = value[0] - '0';
     if (lock != 1) {
       LOG_INFO << "Caustic photons: CYCLES_PHOTON_DENOISE_LOCK=" << lock
                << (lock == 0 ? ", the holdout's exposure lock off" :
