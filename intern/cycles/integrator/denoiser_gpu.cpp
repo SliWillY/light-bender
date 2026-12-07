@@ -807,6 +807,9 @@ void DenoiserGPU::denoise_color_read(const DenoiseContext &context, const Denois
 
 bool DenoiserGPU::denoise_pass(DenoiseContext &context, PassType pass_type)
 {
+  /* Light Bender (D63), M3.11.T1: no exposure lock left over from an earlier pass. */
+  denoise_photon_exposure_clear();
+
   const BufferParams &buffer_params = context.buffer_params;
 
   const DenoisePass pass(pass_type, buffer_params);

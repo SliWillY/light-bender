@@ -50,6 +50,10 @@ class OIDNDenoiserGPU : public DenoiserGPU {
    * at d_rgb (Denoiser::photon_oidn_autoexposure() on a host copy) into photon_input_scale_,
    * which the next denoise_run() sets as the filter's inputScale (NaN in stock: OIDN's own). */
   bool denoise_photon_exposure(const DenoiseContext &context, device_ptr d_rgb) override;
+  void denoise_photon_exposure_clear() override
+  {
+    photon_input_scale_ = NAN;
+  }
   float photon_input_scale_ = NAN;
 
   bool commit_and_execute_filter(OIDNFilter filter, ExecMode mode = ExecMode::SYNC);

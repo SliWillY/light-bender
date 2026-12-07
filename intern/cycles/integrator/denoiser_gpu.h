@@ -111,6 +111,10 @@ class DenoiserGPU : public Denoiser {
   {
     return false;
   }
+  /* Light Bender (D63), M3.11.T1: forget a lock no denoise_run() consumed (an error return
+   * between the preprocess that set it and the run), at the start of each pass's denoise, so a
+   * lock only ever reaches the run of the pass it was computed for. */
+  virtual void denoise_photon_exposure_clear() {}
 
   /* Returns true if task is fully handled. */
   virtual bool denoise_run(const DenoiseContext &context, const DenoisePass &pass) = 0;

@@ -60,6 +60,10 @@ class OptiXDenoiser : public DenoiserGPU {
    * denoise_run() hands to OptiX as hdrIntensity and hdrAverageColor (OptiX computes both from
    * its input when they are null, as in stock). */
   bool denoise_photon_exposure(const DenoiseContext &context, device_ptr d_rgb) override;
+  void denoise_photon_exposure_clear() override
+  {
+    photon_exposure_set_ = false;
+  }
 
   OptixDenoiser optix_denoiser_ = nullptr;
 
@@ -82,7 +86,8 @@ class OptiXDenoiser : public DenoiserGPU {
   /* Light Bender (D63), M3.11.T1: denoise_photon_exposure()'s result: [0] the intensity, [1..3]
    * the average log color, then scratch when the state's is too small. */
   device_only_memory<float> photon_exposure_;
-  /* Whether photon_exposure_ holds the lock for the next denoise_run() (reset there). */
+  /* Whether photon_exposure_ holds the lock for the next denoise_run() (reset there and at the
+   * start of each pass's denoise). */
   bool photon_exposure_set_ = false;
 };
 
