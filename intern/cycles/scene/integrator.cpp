@@ -798,15 +798,20 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   }
   /* Light Bender (D63), M3.11.T1: Denoise Direct Caustics off holds the direct caustic out of the
    * denoiser where the photon light's own denoise steps run (SC6's conditions): OpenImageDenoise or
-   * OptiX, no upscaling (only DLSS upscales), the photon pass on (one device). Only then does the
-   * film get the direct pass and the device the classed kernels; with the setting on (the
-   * default) neither exists, as before. */
+   * OptiX, no upscaling (only DLSS upscales), the photon pass on (one device), and on OptiX only
+   * with the classed copies of the photon binaries, which write the direct pass
+   * (Device::has_photon_classes_kernels(), which logs why if not; asked only here, so only a
+   * render that wants the pass logs it). Only then does the film get the direct pass and the
+   * device the classed kernels; otherwise, as with the setting on (the default), neither exists
+   * and the image is the setting on's. */
   if (params.use && !photon_caustics_denoise_direct) {
     const DenoiseParams denoise_params = get_denoise_params();
     params.denoise_hold_direct = denoise_params.use &&
                                  (denoise_params.type == DENOISER_OPENIMAGEDENOISE ||
                                   denoise_params.type == DENOISER_OPTIX) &&
-                                 denoise_params.upscale_factor == 1.0f;
+                                 denoise_params.upscale_factor == 1.0f &&
+                                 (device->info.type != DEVICE_OPTIX ||
+                                  device->has_photon_classes_kernels());
   }
   return params;
 }

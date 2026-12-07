@@ -391,7 +391,10 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
       /* Light Bender (D63), M3.11.T1: the direct caustic the denoisers hold out. */
       case PASS_CAUSTICS_DIRECT:
         /* Written only where the device has the classed gathers (on OptiX the classed copies of
-         * the photon binaries): else the pass stays empty, and the denoisers hold nothing out. */
+         * the photon binaries). The denoisers' holdout asks for them before it adds the pass
+         * (PhotonCausticsParams::denoise_hold_direct); this keeps the test output
+         * (CYCLES_PHOTON_DIRECT_PASS=1) empty without them rather than part-written by the
+         * main module's classed shading. */
         if (!(device->info.type == DEVICE_OPTIX && !device->has_photon_classes_kernels())) {
           kfilm->pass_caustics_direct = kfilm->pass_stride;
         }
