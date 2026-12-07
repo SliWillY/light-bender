@@ -177,7 +177,11 @@ KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_glossy)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_transmission)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_volume)
 KERNEL_STRUCT_MEMBER(film, int, pass_photon_nt_lightgroup)
-KERNEL_STRUCT_MEMBER(film, int, photon_pad4)
+/* Light Bender (D63), M3.11.T1F (in the place of a padding member): the direct caustic in the
+ * shadow catcher's matte weights (PASS_CAUSTICS_DIRECT_MATTE), set with the direct pass under
+ * the probe test in a scene with a catcher while a denoiser holds it out; PASS_UNUSED
+ * otherwise. */
+KERNEL_STRUCT_MEMBER(film, int, pass_caustics_direct_matte)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad5)
 KERNEL_STRUCT_MEMBER(film, int, photon_pad6)
 #else

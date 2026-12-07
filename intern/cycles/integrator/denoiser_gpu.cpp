@@ -610,7 +610,7 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
     }
   }
   if (photon_hold) {
-    denoise_direct_read(context);
+    denoise_direct_read(context, pass);
   }
   else if (!use_clamp) {
     /* CYCLES_PHOTON_DENOISE_LOCK=2 on OpenImageDenoise without the holdout: its input as it is. */
@@ -654,12 +654,20 @@ bool DenoiserGPU::denoise_filter_color_preprocess(const DenoiseContext &context,
 /* Light Bender (D63), M3.11.T1: the direct caustic's pass read exactly as denoise_color_read()
  * reads the color (noisy, exposure 1, per sample, Noise Threshold's photon part by PassAccessor),
  * into the compact photon_direct, rows in the buffer's order. */
-void DenoiserGPU::denoise_direct_read(const DenoiseContext &context)
+void DenoiserGPU::denoise_direct_read(const DenoiseContext &context, const DenoisePass &pass)
 {
+  /* Light Bender (D63), M3.11.T1F: the matte holds out its own share where the buffer has it
+   * (Noise Threshold's probe test with a catcher: the matte's equal weights), else the direct
+   * pass. */
+  const PassType direct_type = (pass.type == PASS_SHADOW_CATCHER_MATTE &&
+                                context.buffer_params.get_pass_offset(
+                                    PASS_CAUSTICS_DIRECT_MATTE) != PASS_UNUSED) ?
+                                   PASS_CAUSTICS_DIRECT_MATTE :
+                                   PASS_CAUSTICS_DIRECT;
   PassAccessor::PassAccessInfo pass_access_info;
-  pass_access_info.type = PASS_CAUSTICS_DIRECT;
+  pass_access_info.type = direct_type;
   pass_access_info.mode = PassMode::NOISY;
-  pass_access_info.offset = context.buffer_params.get_pass_offset(PASS_CAUSTICS_DIRECT);
+  pass_access_info.offset = context.buffer_params.get_pass_offset(direct_type);
   pass_access_info.use_approximate_shadow_catcher = false;
   pass_access_info.use_approximate_shadow_catcher_background = false;
   pass_access_info.show_active_pixels = false;

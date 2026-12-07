@@ -212,7 +212,7 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
   kfilm->pass_photon_nt_transmission = PASS_UNUSED;
   kfilm->pass_photon_nt_volume = PASS_UNUSED;
   kfilm->pass_photon_nt_lightgroup = PASS_UNUSED;
-  kfilm->photon_pad4 = 0;
+  kfilm->pass_caustics_direct_matte = PASS_UNUSED;
   kfilm->photon_pad5 = 0;
   kfilm->photon_pad6 = 0;
   /* Light Bender (D63), M3.STF item 2: the light groups' photon light (PASS_PHOTON_NT_LIGHT): group g at
@@ -398,6 +398,11 @@ void Film::device_update(Device *device, DeviceScene *dscene, Scene *scene)
         if (!(device->info.type == DEVICE_OPTIX && !device->has_photon_classes_kernels())) {
           kfilm->pass_caustics_direct = kfilm->pass_stride;
         }
+        break;
+      /* Light Bender (D63), M3.11.T1F: its share in the matte's weights (added only with the
+       * holdout, which needs the classed kernels). */
+      case PASS_CAUSTICS_DIRECT_MATTE:
+        kfilm->pass_caustics_direct_matte = kfilm->pass_stride;
         break;
       case PASS_PHOTON_ADAPTIVE:
         kfilm->pass_photon_adaptive = kfilm->pass_stride;
@@ -726,10 +731,17 @@ void Film::update_passes(Scene *scene)
     /* Light Bender (D63), M3.11.T1: with Denoise Direct Caustics off, the direct caustic the
      * denoiser holds out of its input (an internal pass, not an output; its kernel offset follows
      * the device's classed kernels, below). */
-    if (!Pass::contains(scene->passes, PASS_CAUSTICS_DIRECT) &&
-        integrator->get_photon_caustics_params(scene->device).denoise_hold_direct)
-    {
+    const bool photon_hold_direct =
+        integrator->get_photon_caustics_params(scene->device).denoise_hold_direct;
+    if (!Pass::contains(scene->passes, PASS_CAUSTICS_DIRECT) && photon_hold_direct) {
       add_auto_pass(scene, PASS_CAUSTICS_DIRECT);
+    }
+    /* Light Bender (D63), M3.11.T1F: under Noise Threshold's probe test the matte keeps equal
+     * weights, while the direct pass is weighted by photon counts like Combined's photon light
+     * (photon_nt_write()): the matte's holdout takes the same light in the matte's weights, so
+     * both holdouts are exact. */
+    if (photon_hold_direct && use_photon_nt && scene->has_shadow_catcher()) {
+      add_auto_pass(scene, PASS_CAUSTICS_DIRECT_MATTE);
     }
   }
 

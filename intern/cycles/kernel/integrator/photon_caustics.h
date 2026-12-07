@@ -1218,6 +1218,14 @@ ccl_photon_nt_outline bool photon_nt_write(KernelGlobals kg,
   if (photon_direct_pass_write(kg, path_flag)) {
     film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct,
                              ensure_finite(light_direct * w));
+    /* M3.11.T1F: and with the matte's equal weights (as `equal` above), which the denoisers
+     * hold out of the matte: this one is read per sample like the matte, so the matte's holdout
+     * removes exactly its direct light. Only in a scene with a catcher, where the direct pass
+     * has matte paths only. */
+    if (kernel_data.film.pass_caustics_direct_matte != PASS_UNUSED) {
+      film_write_pass_spectrum(buffer + kernel_data.film.pass_caustics_direct_matte,
+                               ensure_finite(light_direct * PHOTON_NT_KEPT_SCALE));
+    }
   }
 #endif
   return true;

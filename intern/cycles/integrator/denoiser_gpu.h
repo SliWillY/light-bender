@@ -52,7 +52,7 @@ class DenoiserGPU : public Denoiser {
   void denoise_color_read(const DenoiseContext &context, const DenoisePass &pass);
   /* Light Bender (D63), M3.11.T1: read the direct caustic's pass into the context's photon_direct
    * as denoise_color_read() reads the color (denoise_holds_direct()). */
-  void denoise_direct_read(const DenoiseContext &context);
+  void denoise_direct_read(const DenoiseContext &context, const DenoisePass &pass);
 
   /* Run corresponding filter kernels, preparing data for the denoiser or copying data from the
    * denoiser result to the render buffer. */

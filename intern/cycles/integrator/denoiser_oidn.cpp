@@ -126,6 +126,10 @@ class OIDNDenoiseContext {
       pass_caustics_direct_ = photon_hold_direct ?
                                   buffer_params_.get_pass_offset(PASS_CAUSTICS_DIRECT) :
                                   PASS_UNUSED;
+      pass_caustics_direct_matte_ = photon_hold_direct ?
+                                        buffer_params_.get_pass_offset(
+                                            PASS_CAUSTICS_DIRECT_MATTE) :
+                                        PASS_UNUSED;
       photon_identity_ = Denoiser::photon_denoise_identity();
       photon_lock_ = Denoiser::photon_denoise_lock();
     }
@@ -349,6 +353,16 @@ class OIDNDenoiseContext {
            (pass_type == PASS_COMBINED || pass_type == PASS_SHADOW_CATCHER_MATTE);
   }
 
+  /* Light Bender (D63), M3.11.T1F: the pass held out of pass_type's input: the matte's own
+   * share where the buffer has it (Noise Threshold's probe test with a catcher), else the direct
+   * pass. */
+  PassType photon_direct_type(const PassType pass_type) const
+  {
+    return (pass_type == PASS_SHADOW_CATCHER_MATTE && pass_caustics_direct_matte_ != PASS_UNUSED) ?
+               PASS_CAUSTICS_DIRECT_MATTE :
+               PASS_CAUSTICS_DIRECT;
+  }
+
   /* Light Bender (D63), M3.11.T1: whether the exposure lock acts on this pass's denoise: with the
    * holdout (CYCLES_PHOTON_DENOISE_LOCK not 0), or, CYCLES_PHOTON_DENOISE_LOCK=2, on Combined and
    * the matte whenever photons render (the lock's proof: the full image with the explicit value
@@ -393,6 +407,9 @@ class OIDNDenoiseContext {
     if (photon_hold) {
       photon_direct_.resize(width * height * 3);
     }
+    const int direct_offset = photon_hold ? buffer_params_.get_pass_offset(
+                                                photon_direct_type(oidn_output_pass.type)) :
+                                            PASS_UNUSED;
     for (int64_t y = 0; y < height; ++y) {
       float *buffer_row = buffer_data + y * row_stride;
       for (int64_t x = 0; x < width; ++x) {
@@ -401,7 +418,7 @@ class OIDNDenoiseContext {
         float *out = buffer_pixel + oidn_output_pass.offset;
         if (photon_hold) {
           float *direct = photon_direct_.data() + (y * width + x) * 3;
-          const float *direct_in = buffer_pixel + pass_caustics_direct_;
+          const float *direct_in = buffer_pixel + direct_offset;
           for (int c = 0; c < 3; ++c) {
             direct[c] = direct_in[c];
             out[c] = in[c] - direct[c];
@@ -424,7 +441,8 @@ class OIDNDenoiseContext {
     const int64_t height = buffer_params_.height;
     photon_direct_.resize(width * height * 3);
 
-    OIDNPass oidn_direct_pass(buffer_params_, "direct", PASS_CAUSTICS_DIRECT);
+    OIDNPass oidn_direct_pass(
+        buffer_params_, "direct", photon_direct_type(oidn_output_pass.type));
     const PassAccessor::Destination destination(photon_direct_.data(), 3);
     read_pass_pixels(oidn_direct_pass, destination);
 
@@ -737,6 +755,9 @@ class OIDNDenoiseContext {
   /* Light Bender (D63), M3.11.T1: the holdout's direct pass (PASS_UNUSED when it is off), its
    * pixels in the input's units (read_input_pass()), and the debug switches (Denoiser). */
   int pass_caustics_direct_ = PASS_UNUSED;
+  /* Light Bender (D63), M3.11.T1F: the matte's share (photon_direct_type()), PASS_UNUSED
+   * without it. */
+  int pass_caustics_direct_matte_ = PASS_UNUSED;
   array<float> photon_direct_;
   bool photon_identity_ = false;
   int photon_lock_ = 0;

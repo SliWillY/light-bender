@@ -71,6 +71,8 @@ const NodeEnum *Pass::get_type_enum()
     pass_type_enum.insert("caustics", PASS_CAUSTICS);
     /* Light Bender (D63), M3.11.T1: the Caustics pass's direct share. */
     pass_type_enum.insert("caustics_direct", PASS_CAUSTICS_DIRECT);
+    /* Light Bender (D63), M3.11.T1F: its share in the matte's weights. */
+    pass_type_enum.insert("caustics_direct_matte", PASS_CAUSTICS_DIRECT_MATTE);
 
     /* Data passes. */
     pass_type_enum.insert("depth", PASS_DEPTH);
@@ -227,6 +229,8 @@ PassInfo Pass::get_info(const PassType type,
     case PASS_CAUSTICS:
     /* Light Bender (D63), M3.11.T1: the Caustics pass's direct share, in its units. */
     case PASS_CAUSTICS_DIRECT:
+    /* Light Bender (D63), M3.11.T1F: the matte's share, in the matte's units (per sample). */
+    case PASS_CAUSTICS_DIRECT_MATTE:
       pass_info.num_components = 3;
       pass_info.use_exposure = true;
       break;

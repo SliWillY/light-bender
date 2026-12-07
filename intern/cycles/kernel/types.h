@@ -452,6 +452,11 @@ enum PassType {
    * broad vertex, gathered by a camera path without one): an internal pass that the denoisers
    * keep out of their input and add back. */
   PASS_CAUSTICS_DIRECT,
+  /* Light Bender (D63), M3.11.T1F: the same light with the shadow catcher's matte weights, which
+   * the denoisers hold out of the matte: under Noise Threshold's probe test (PASS_PHOTON_NT) the
+   * matte keeps equal weights while PASS_CAUSTICS_DIRECT is weighted by photon counts. Only
+   * there, with a catcher and the holdout on. */
+  PASS_CAUSTICS_DIRECT_MATTE,
 #endif
   PASS_CATEGORY_LIGHT_END = 31,
 
