@@ -915,6 +915,15 @@ struct KernelPhotonVolumeCoeff {
   ShaderVolumeClosure phases[PHOTON_VOLUME_COEFF_PHASES];
 };
 
+/* M3.13.T1: a camera pixel at the surface, independent of photon count and gather radius.
+ * A zero fallback leaves the old zero-width shading alone. */
+struct KernelPhotonFootprint {
+  packed_float3 origin = make_float3(0.0f);
+  float width = 0.0f;
+  float angle = 0.0f;
+  float fallback = 0.0f;
+};
+
 /* What the photon tracing kernel needs to emit the photons of one pass. */
 struct KernelPhotonEmit {
   /* Emitters, chosen with probability mostly proportional to an estimate of their power: a light
@@ -996,6 +1005,7 @@ struct KernelPhotonEmit {
   const KernelPhotonGuideTable *guide_tables = nullptr;
   uint *guide_emitted = nullptr;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
+  KernelPhotonFootprint footprint;
 };
 
 /* -------------------------------------------------------------------- */

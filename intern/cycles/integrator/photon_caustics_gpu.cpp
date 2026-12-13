@@ -3279,8 +3279,14 @@ const PhotonCausticsGPU::CachedMap *PhotonCausticsGPU::find_cached(const KernelP
   return nullptr;
 }
 
-bool PhotonCausticsGPU::cache_has(const KernelPhotonEmit &emit, const int num_paths) const
+bool PhotonCausticsGPU::cache_has(const KernelPhotonEmit &emit, const int num_paths)
 {
+  /* M3.13.T1: the first lookup sees the new camera before any map can be reused.
+   * Drop stale maps without forgetting the memory limits learned for this scene. */
+  if (!photon_same_footprint(cache_footprint_, emit.footprint)) {
+    cache_clear();
+    cache_footprint_ = emit.footprint;
+  }
   return find_cached(emit, num_paths) != nullptr;
 }
 

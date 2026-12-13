@@ -87,6 +87,9 @@ struct PhotonCausticsSceneData {
   /* The caustics cut can keep a closure that camera paths sample as glossy: SVM's hair closures,
    * or any closure with Open Shading Language (photon_caustics_shading()). */
   bool cut_keeps_glossy = false;
+  /* M3.13.T1: only shaders that read a footprint make photon maps depend on the camera. */
+  bool needs_footprint = false;
+  float smallest_caster_radius = 0.0f;
   /* Per light of the device scene's light array and per mesh emitter: whether it may lie inside
    * a volume object (photon_caustics_volumes()). */
   vector<bool> light_in_volume;
@@ -382,6 +385,13 @@ PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
                                                      const vector<float3> &positions,
                                                      float custom_camera_angle);
 
+/* M3.13.T1: exact key for the maps and pass-one positions. Ortho has no origin term. */
+inline bool photon_same_footprint(const KernelPhotonFootprint &a, const KernelPhotonFootprint &b)
+{
+  return a.width == b.width && a.angle == b.angle && float3(a.origin) == float3(b.origin) &&
+         a.fallback == b.fallback;
+}
+
 /* Host side of one photon pass: which lights emit, and the hash grid over the stored photons. */
 class PhotonCausticsPass {
  public:
@@ -389,6 +399,8 @@ class PhotonCausticsPass {
    * at the casters, and take what emission and the gather need from params (scene data, Casters,
    * Intensity). */
   void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
+  /* M3.13.T1: true when the previous maps shaded a different footprint. */
+  bool update_footprint(const KernelCamera &cam, float custom_angle);
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
    * sample index and the scene's seed (KernelIntegrator::seed), so a different seed or animated
@@ -627,6 +639,7 @@ class PhotonCausticsPass {
   /* Whether each emitter may lie inside a volume object (KernelPhotonEmit). */
   vector<int> light_volume_init_;
   PhotonCausticsSceneData scene_;
+  KernelPhotonFootprint footprint_;
   bool casters_selected_ = false;
   /* Time slabs: PhotonCausticsParams::time_slabs, and whether Noise Threshold's probe test runs
    * (the film has PASS_PHOTON_NT), for time_slab(). */

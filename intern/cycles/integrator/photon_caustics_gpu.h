@@ -92,7 +92,7 @@ class PhotonCausticsGPU {
    * (PHOTON_CACHE_COARSE): stats.num_rebuilt. */
   void cache_begin(uint64_t generation);
   bool cache_wants(int pass) const;
-  bool cache_has(const KernelPhotonEmit &emit, int num_paths) const;
+  bool cache_has(const KernelPhotonEmit &emit, int num_paths);
   int add_cached_map(const KernelPhotonEmit &emit,
                      int num_paths,
                      float radius,
@@ -804,6 +804,7 @@ class PhotonCausticsGPU {
   void cache_clear();
   vector<CachedMap> cache_;
   uint64_t cache_generation_ = ~uint64_t(0);
+  KernelPhotonFootprint cache_footprint_;
   /* Maps the cache's memory holds: 0 not sized yet in this generation, -1 no cache. */
   int cache_max_ = 0;
   device_only_memory<KernelPhotonGPU> cache_photons_;

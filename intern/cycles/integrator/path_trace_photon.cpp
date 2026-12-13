@@ -464,10 +464,18 @@ bool PathTrace::photon_caustics_active() const
 
 void PathTrace::photon_cache_begin(const uint64_t generation)
 {
-  if (generation != photon_cache_generation_) {
+  /* M3.13.T1: check both radius modes before any map or first-radius lookup. A camera
+   * move changes shading only for footprint readers. Keep the scene generation and seed. */
+  const KernelCamera &cam = device_scene_->data.cam;
+  const float custom_angle = (photon_caustics_params_.scene.needs_footprint &&
+                              cam.type == CAMERA_CUSTOM) ?
+                                 path_trace_works_[0]->photon_custom_camera_angle() :
+                                 0.0f;
+  const bool changed = photon_caustics_pass_.update_footprint(cam, custom_angle);
+  if (generation != photon_cache_generation_ || changed) {
     if (!photon_cpu_cache_.empty()) {
-      LOG_DEBUG << "Caustic photons: the scene changed, " << photon_cpu_cache_.size()
-                << " maps dropped from the map cache";
+      LOG_DEBUG << "Caustic photons: the scene or shader footprint changed, "
+                << photon_cpu_cache_.size() << " maps dropped from the map cache";
     }
     photon_cpu_cache_.clear();
     photon_cpu_cache_max_ = 0;

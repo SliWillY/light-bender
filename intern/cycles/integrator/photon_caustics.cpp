@@ -9,12 +9,14 @@
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/devicescene.h"
+#include "scene/image.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
 #include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "scene/volume.h"
 
 #include "util/algorithm.h"
@@ -359,6 +361,7 @@ static void photon_caustics_casters(const Scene *scene,
                                     const PhotonCausticsParams &params,
                                     PhotonCausticsSceneData &data)
 {
+  data.smallest_caster_radius = 0.0f;
   data.any_ticked = false;
   for (const Object *object : scene->objects) {
     if (photon_caustics_object_traced(object, params.use_volume) &&
@@ -404,6 +407,12 @@ static void photon_caustics_casters(const Scene *scene,
     KernelPhotonCaster caster;
     caster.center = center;
     caster.radius = radius;
+    /* M3.13.T1: take the smallest diameter before merging aiming spheres. */
+    if (radius > 0.0f && isfinite_safe(radius) &&
+        (data.smallest_caster_radius == 0.0f || radius < data.smallest_caster_radius))
+    {
+      data.smallest_caster_radius = radius;
+    }
     spheres.push_back(caster);
   }
   if (auto_aim) {
@@ -784,15 +793,27 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
 static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData &data)
 {
   data.cut_keeps_glossy = scene->shader_manager->use_osl();
+  /* M3.13.T1: keep scanning after hair or OSL. A Bump output can drive any socket,
+   * and a Normal Map alone doesn't need a height step. OSL scripts can read Dx/Dy
+   * directly. Include image cache candidates even without SVM derivative flags. */
+  data.needs_footprint = false;
+  const bool cache = scene->image_manager->get_use_texture_cache();
   for (const Shader *shader : scene->shaders) {
-    if (data.cut_keeps_glossy) {
-      break;
-    }
     if (!shader->reference_count() || !shader->graph) {
       continue;
     }
+    data.needs_footprint |= shader->has_bump_from_displacement;
     for (ShaderNode *node : shader->graph->nodes) {
-      if (node->special_type != SHADER_SPECIAL_TYPE_CLOSURE) {
+      if (node->special_type == SHADER_SPECIAL_TYPE_BUMP ||
+          node->special_type == SHADER_SPECIAL_TYPE_OSL || node->need_derivatives() ||
+          node->bump != SHADER_BUMP_NONE ||
+          (cache && node->special_type == SHADER_SPECIAL_TYPE_IMAGE_SLOT) ||
+          (node->type == WireframeNode::get_node_type() &&
+           static_cast<WireframeNode *>(node)->get_use_pixel_size()))
+      {
+        data.needs_footprint = true;
+      }
+      if (data.cut_keeps_glossy || node->special_type != SHADER_SPECIAL_TYPE_CLOSURE) {
         continue;
       }
       const ClosureType type = node->get_closure_type();
@@ -800,10 +821,10 @@ static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData 
           type == CLOSURE_BSDF_HAIR_CHIANG_ID || type == CLOSURE_BSDF_HAIR_HUANG_ID)
       {
         data.cut_keeps_glossy = true;
-        break;
       }
     }
   }
+  LOG_DEBUG << "Caustic photons: shader footprint " << (data.needs_footprint ? "on" : "off");
 }
 
 /* Time slabs (M3.6.T3 item 7): what moves during the shutter (PhotonCausticsSceneData::motion_any,
@@ -996,6 +1017,49 @@ static float photon_caustics_pixel_footprint(const KernelCamera &cam,
   }
   const float angle = 0.5f * (len(D1 - D0) + len(D2 - D0));
   return angle * len(Pc) * cam.differential_scale;
+}
+
+/* M3.13.T1: use the centre pixel's mean chord on the unit sphere. Work directly
+ * in camera space so a distant world origin can't round away the neighbouring pixels.
+ * Like the camera rays this uses the full resolution, even on a divided viewport. */
+bool PhotonCausticsPass::update_footprint(const KernelCamera &cam, const float custom_angle)
+{
+  KernelPhotonFootprint next;
+  if (scene_.needs_footprint) {
+    const float fallback = 0.002f * scene_.smallest_caster_radius;
+    next.fallback = fallback > 0.0f ? fallback : 0.001f;
+    if (cam.type == CAMERA_ORTHOGRAPHIC) {
+      const float width = 0.5f * (len(make_float3(cam.dx)) + len(make_float3(cam.dy))) *
+                          cam.differential_scale;
+      next.width = (isfinite_safe(width) && width > 0.0f) ? width : next.fallback;
+    }
+    else {
+      float angle = custom_angle;
+      if (cam.type != CAMERA_CUSTOM) {
+        const auto direction = [&cam](const float x, const float y) {
+          const float3 p = transform_perspective(
+              &cam.rastertocamera, make_float3(0.5f * cam.width + x, 0.5f * cam.height + y, 0.0f));
+          return cam.type == CAMERA_PANORAMA ? panorama_to_direction(&cam, p.x, p.y) :
+                                               normalize(p);
+        };
+        const float3 centre = direction(0.0f, 0.0f);
+        angle = 0.5f * (len(direction(1.0f, 0.0f) - centre) + len(direction(0.0f, 1.0f) - centre));
+      }
+      angle *= cam.differential_scale;
+      const float3 origin = transform_point(&cam.cameratoworld, zero_float3());
+      if (isfinite_safe(angle) && angle > 0.0f && isfinite_safe(origin)) {
+        next.angle = angle;
+        next.origin = origin;
+      }
+    }
+  }
+  const bool changed = !photon_same_footprint(footprint_, next);
+  footprint_ = next;
+  if (changed) {
+    LOG_DEBUG << "Caustic photons: shader pixel width " << next.width << ", angle " << next.angle
+              << ", fallback " << next.fallback;
+  }
+  return changed;
 }
 
 PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
@@ -1887,6 +1951,7 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   }
   emit.casters_selected = casters_selected_;
   emit.cut_keeps_glossy = scene_.cut_keeps_glossy;
+  emit.footprint = footprint_;
   emit.volume_store_probability = volume_store_probability_;
   const PhotonRouletteRefs &roulette = photon_caustics_roulette_refs();
   emit.roulette_ref = roulette.ref;
