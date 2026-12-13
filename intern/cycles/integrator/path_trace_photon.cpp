@@ -1127,8 +1127,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     int num_capped_pass = 0;
     int paths_kept = trace_paths;
     if (emit.num_lights > 0) {
+      uint footprint_clamps = 0;
+      emit.footprint_clamps = &footprint_clamps;
       num_capped_pass = path_trace_work->trace_photons(
           emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, guide_words, paths_kept);
+      emit.footprint_clamps = nullptr;
+      if (emit.footprint.fallback > 0.0f) {
+        LOG_DEBUG << "Caustic photons: shader footprint clamps " << footprint_clamps << " on pass "
+                  << pass;
+      }
     }
     if (photon_cancel_check_.requested(time_dt(), "CPU trace end")) {
       /* The photon trace stopped part way: no grid and no sample for this pass, nothing of it

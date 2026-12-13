@@ -2032,6 +2032,10 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       }
       continue;
     }
+    if (counters[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP]) {
+      LOG_DEBUG << "Caustic photons (GPU): shader footprint clamps in batch "
+                << counters[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP];
+    }
     stats.num_capped += int(counters[PHOTON_GPU_COUNTER_CAPPED]);
     stats.path_max = max(stats.path_max, counters[PHOTON_GPU_COUNTER_PATH_MAX]);
     break;
@@ -2955,6 +2959,10 @@ int PhotonCausticsGPU::finish_maps(PhotonPassGPUStats &stats)
     stats.num_stored += num_stored;
     if (!group_counted[fast.group]) {
       group_counted[fast.group] = true;
+      if (g[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP]) {
+        LOG_DEBUG << "Caustic photons (GPU): shader footprint clamps in group "
+                  << g[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP];
+      }
       stats.num_capped += int(g[PHOTON_GPU_COUNTER_CAPPED]);
       stats.path_max = max(stats.path_max, g[PHOTON_GPU_COUNTER_PATH_MAX]);
     }

@@ -3003,6 +3003,58 @@ ccl_device_inline void photon_bssrdf_to_diffuse(ccl_private ShaderData *sd)
   sd->runtime_flag = (sd->runtime_flag & ~SR_BSSRDF) | SR_BSDF | SR_BSDF_HAS_EVAL;
 }
 
+/* M3.13.T1: the photon has no screen pixel. Use the camera's estimate at the physical
+ * hit, independent of the length of either the light ray or the synthetic reverse ray.
+ * A Bump node applies its own Filter Width, so leave the pixel width unscaled here. */
+ccl_photon_outline float2 photon_shader_pixel(const ccl_private KernelPhotonEmit *emit,
+                                              const float3 P)
+{
+  const ccl_private KernelPhotonFootprint *fp = &emit->footprint;
+  float width = fp->width;
+  if (fp->angle > 0.0f) {
+    width += fp->angle * len(P - float3(fp->origin));
+  }
+  if (!(width > 0.0f) || !isfinite_safe(width)) {
+    width = fp->fallback;
+  }
+
+  /* Leave several float steps at the default Filter Width of 0.1, even far from
+   * the origin. Count only physical hits, not repeated shading of the same vertex. */
+  const float minimum = (32.0f * FLT_EPSILON) * reduce_max(fabs(P));
+  if (width < minimum) {
+    width = minimum;
+#ifdef __KERNEL_OPTIX__
+    atomic_fetch_and_inc_uint32(&photon_gpu_batch()->counters[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP]);
+#else
+    if (emit->footprint_clamps) {
+      atomic_fetch_and_inc_uint32(emit->footprint_clamps);
+    }
+#endif
+  }
+  return make_float2(width, fp->angle);
+}
+
+/* M3.13.T1: stock setup picks the facing normal and tangents. Solve again on each
+ * side so UV and Generated get the same pixel size as Position. Keep ray widths zero. */
+ccl_device_inline float2 photon_setup_from_ray(KernelGlobals kg,
+                                               ccl_private ShaderData *sd,
+                                               const ccl_private Ray *ray,
+                                               const ccl_private Intersection *isect,
+                                               const ccl_private KernelPhotonEmit *emit,
+                                               float2 pixel)
+{
+  shader_setup_from_ray(kg, sd, ray, isect);
+  if (emit && emit->footprint.fallback > 0.0f) {
+    pixel = photon_shader_pixel(emit, sd->P);
+  }
+  if (pixel.x > 0.0f) {
+    sd->dP = pixel.x;
+    sd->dI = pixel.y;
+    differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
+  }
+  return pixel;
+}
+
 /* Set up and shade the photon's vertex as a path arriving along `ray` sees it, with the photon's
  * wavelength and as reached by a diffuse reflection: a diffuse ray, with the caustics cut (`cut`,
  * the kept shading) or without it (the full shading). S1 (M3.T8-B): the cut follows
@@ -3014,9 +3066,10 @@ ccl_device_inline void photon_shade(KernelGlobals kg,
                                     const ccl_private Ray *ray,
                                     const ccl_private Intersection *isect,
                                     const float rand_wavelength,
-                                    const bool cut)
+                                    const bool cut,
+                                    const float2 pixel)
 {
-  shader_setup_from_ray(kg, sd, ray, isect);
+  photon_setup_from_ray(kg, sd, ray, isect, nullptr, pixel);
 #ifdef __SPECTRAL__
   if (sd->shader_flag & SD_REQUIRES_WAVELENGTH) {
     /* Same wavelength for the whole path, like camera paths. */
@@ -3251,6 +3304,7 @@ ccl_photon_outline bool photon_sharp_camera_weight(KernelGlobals kg,
                                                    const ccl_private Ray *camera_ray,
                                                    const ccl_private Intersection *isect,
                                                    const float rand_wavelength,
+                                                   const float2 pixel,
                                                    const int index,
                                                    const uint signature,
                                                    const float3 wi,
@@ -3259,7 +3313,7 @@ ccl_photon_outline bool photon_sharp_camera_weight(KernelGlobals kg,
                                                    ccl_private Spectrum *r_weight,
                                                    ccl_private bool *r_rough)
 {
-  photon_shade(kg, state, sd, camera_ray, isect, rand_wavelength, false);
+  photon_shade(kg, state, sd, camera_ray, isect, rand_wavelength, false, pixel);
   if (index < 0 || index >= sd->num_closure || photon_closure_signature(sd) != signature) {
     return false;
   }
@@ -5850,7 +5904,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     ray.tmin = 0.0f;
 
     ShaderData sd;
-    shader_setup_from_ray(kg, &sd, &ray, &isect);
+    const float2 pixel = photon_setup_from_ray(kg, &sd, &ray, &isect, emit, zero_float2());
 #ifdef __SPECTRAL__
     if (sd.shader_flag & SD_REQUIRES_WAVELENGTH) {
       /* Same wavelength for the whole path, like camera paths. */
@@ -6316,7 +6370,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         float kept_sample_weight;
         const Spectrum full_weight = photon_closure_delta_weight(
             &sd, &picked, &full_sample_weight);
-        photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, true);
+        photon_shade(kg, state, &sd, &ray, &isect, rand_wavelength, true, pixel);
         const Spectrum kept_weight = photon_closure_delta_weight(
             &sd, &picked, &kept_sample_weight);
         if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
@@ -6351,6 +6405,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                          &camera_ray,
                                          &isect,
                                          rand_wavelength,
+                                         pixel,
                                          sharp_index,
                                          sharp_set.signature,
                                          wi,
@@ -6367,7 +6422,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
           }
         }
         else {
-          photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
+          photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false, pixel);
         }
         photon_camera_side_sums(kg,
                                 &sd,
@@ -6402,6 +6457,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        &camera_ray,
                                        &isect,
                                        rand_wavelength,
+                                       pixel,
                                        sharp_index,
                                        sharp_set.signature,
                                        wi,
@@ -6434,7 +6490,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         factor = (cos_wi > 1e-8f) ? fabsf(dot(D, sd.Ng)) / (cos_wi * pdf) : 0.0f;
       }
 
-      photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false);
+      photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, false, pixel);
       /* Sums per closure type: with a Light Path node, so the kept weights can be capped, on the
        * light side, for the light's ray visibility, and where kinds are missing. */
       const bool per_type = light_side || kinds_partial ||
@@ -6483,8 +6539,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
       }
       else {
         const uint64_t full_types = photon_closure_types(&sd);
-        photon_shade(
-            kg, state, &sd, &camera_ray, &isect, rand_wavelength, true);
+        photon_shade(kg, state, &sd, &camera_ray, &isect, rand_wavelength, true, pixel);
         if (photon_kept_has_other_closures(full_types, photon_closure_types(&sd))) {
           weight_kept = weight;
         }
