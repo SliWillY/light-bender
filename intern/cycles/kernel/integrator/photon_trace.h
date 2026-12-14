@@ -555,6 +555,10 @@
 
 #include "kernel/util/lookup_table.h"
 
+#ifdef __PHOTON_SPLIT__
+#  include "kernel/integrator/photon_split_types.h"
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /* Upper bound on surface interactions along one photon path, transparent ones included. */
@@ -1112,7 +1116,33 @@ struct PhotonLight {
   uint guide_thread;
 #  endif
 #endif
+#ifdef __PHOTON_SPLIT__
+  /* M3.13.T3-D: how the emission measured the start (PhotonSplitMode), the start's density in
+   * that measure, its unaimed part (1 - a) p_own, the sum of the aim domains' measures, and the
+   * cones' growth or a narrow area light's tan(Spread / 2) (photon_split_rho()). */
+  int split_mode;
+  float split_pdf;
+  float split_own;
+  float split_total;
+  float split_grow;
+#endif
 };
+
+#ifdef __PHOTON_SPLIT__
+ccl_device_inline void photon_split_note_start(ccl_private PhotonLight *light,
+                                               const int mode,
+                                               const float pdf,
+                                               const float own,
+                                               const float total,
+                                               const float grow)
+{
+  light->split_mode = mode;
+  light->split_pdf = pdf;
+  light->split_own = own;
+  light->split_total = total;
+  light->split_grow = grow;
+}
+#endif
 
 /* The light's shader in the photon's power at emission, for a photon leaving P along D: a constant
  * shader (the light's strength times its constant emission), which is the same from every vertex,
@@ -1821,8 +1851,20 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
   const float rand_aim = photon_rng_1D(emit, photon_index, PHOTON_RNG_AIM);
 #ifdef __PHOTON_GUIDE__
   if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+#  ifdef __PHOTON_SPLIT__
+    const bool guided = photon_guide_emit_direction(
+        emit, light, cones, total, rand_aim, a, type, N, cos_cone, rand_direction, D, pdf);
+    photon_split_note_start(light,
+                            PHOTON_SPLIT_MODE_CONE,
+                            *pdf,
+                            (1.0f - a) * photon_emit_direction_pdf(type, N, cos_cone, *D),
+                            total,
+                            grow);
+    return guided;
+#  else
     return photon_guide_emit_direction(
         emit, light, cones, total, rand_aim, a, type, N, cos_cone, rand_direction, D, pdf);
+#  endif
   }
 #endif
   int picked = -1;
@@ -1840,6 +1882,14 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
   if (light->guide_emitter >= 0) {
     photon_guide_cone_word(emit, light, cones, total, a, *D, *pdf, picked);
   }
+#endif
+#ifdef __PHOTON_SPLIT__
+  photon_split_note_start(light,
+                          PHOTON_SPLIT_MODE_CONE,
+                          *pdf,
+                          (1.0f - a) * photon_emit_direction_pdf(type, N, cos_cone, *D),
+                          total,
+                          grow);
 #endif
   return *pdf > 0.0f;
 }
@@ -1875,8 +1925,20 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   }
 #ifdef __PHOTON_GUIDE__
   if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+#  ifdef __PHOTON_SPLIT__
+    const bool guided = photon_guide_sun_start(
+        emit, light, photon_index, a, D, rand_position, total, P, pdf_area);
+    photon_split_note_start(light,
+                            PHOTON_SPLIT_MODE_DISK,
+                            *pdf_area,
+                            (1.0f - a) / (M_PI_F * sqr(radius)),
+                            M_PI_F * total,
+                            0.0f);
+    return guided;
+#  else
     return photon_guide_sun_start(
         emit, light, photon_index, a, D, rand_position, total, P, pdf_area);
+#  endif
   }
 #endif
 
@@ -1918,6 +1980,14 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   if (light->guide_emitter >= 0) {
     photon_guide_sun_word(emit, light, a, D, O, *P, picked, total, pdf);
   }
+#endif
+#ifdef __PHOTON_SPLIT__
+  photon_split_note_start(light,
+                          PHOTON_SPLIT_MODE_DISK,
+                          pdf,
+                          (1.0f - a) / (M_PI_F * sqr(radius)),
+                          M_PI_F * total,
+                          0.0f);
 #endif
   return pdf > 0.0f;
 }
@@ -2298,6 +2368,12 @@ ccl_device_noinline bool photon_emit_area_light_spread(KernelGlobals kg,
     /* The light's own sampling (also where every box is empty with a < 1). */
     uv = photon_area_uniform_uv(is_ellipse, rand_position);
   }
+#ifdef __PHOTON_SPLIT__
+  if (aim_position && total > 0.0f) {
+    photon_split_note_start(
+        light, PHOTON_SPLIT_MODE_BOX, pdf_uv, (1.0f - a) * uniform_uv, total, T);
+  }
+#endif
   /* The light's area is len_u len_v times (u, v)'s (photon_area_light_area()). */
   const float pdf_area = pdf_uv / (klight->area.len_u * klight->area.len_v);
   const float3 P = klight->co + klight->area.axis_u * (klight->area.len_u * uv.x) +
@@ -5340,6 +5416,302 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
 }
 #endif
 
+#ifdef __PHOTON_SPLIT__
+/* M3.13.T3-D (D130): the one-class split (kernel/integrator/photon_split_types.h). Only in the
+ * split copy of the CPU kernel, whose trace runs only with CYCLES_PHOTON_SPLIT on: every other
+ * copy compiles the trace's text of before the split. */
+
+ccl_device_inline float photon_split_lum(const Spectrum s)
+{
+  const float3 c = spectrum_to_rgb(s);
+  return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+}
+
+/* The event's cell of a sample at P: the lowest caster whose cone from P (outside its sphere)
+ * holds the direction of a broad, not delta-weighted reflection; -1 for any other sample.
+ * `r_inside`: P lies inside some caster's sphere. */
+ccl_device_inline int photon_split_cell(const ccl_private KernelPhotonEmit *emit,
+                                        const float3 P,
+                                        const int label,
+                                        const bool delta_weight,
+                                        const float3 wo,
+                                        ccl_private bool *r_inside)
+{
+  if (!(label & LABEL_REFLECT) || (label & (LABEL_TRANSPARENT | LABEL_SINGULAR)) || delta_weight)
+  {
+    return -1;
+  }
+  const float3 D = normalize(wo);
+  for (int k = 0; k < emit->num_casters; k++) {
+    const PhotonAimCone cone = photon_aim_cone(emit, k, P, 0.0f, true);
+    if (cone.cos_angle <= -1.0f) {
+      *r_inside = true;
+      continue;
+    }
+    if (cone.solid_angle > 0.0f && photon_aim_cone_contains(&cone, D)) {
+      return k;
+    }
+  }
+  return -1;
+}
+
+/* The cell of the sample that rand_bsdf gives at sd, drawn as the trace draws it. */
+ccl_device int photon_split_sample_cell(KernelGlobals kg,
+                                        ccl_private ShaderData *sd,
+                                        const ccl_private KernelPhotonEmit *emit,
+                                        const float3 rand_bsdf)
+{
+  float3 rand = rand_bsdf;
+  const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(sd, &rand);
+  if (!CLOSURE_IS_BSDF(sc->type) || CLOSURE_IS_RAY_PORTAL(sc->type)) {
+    return -1;
+  }
+  BsdfEval eval ccl_optional_struct_init;
+  float3 wo ccl_optional_struct_init;
+  float pdf = 0.0f;
+  float2 roughness = make_float2(1.0f, 1.0f);
+  float eta = 1.0f;
+  const bool split_sharp = photon_shader_has_sharp(sd);
+  const int label = photon_bsdf_sample_closure(
+      kg, sd, sc, rand, split_sharp, &eval, &wo, &pdf, &roughness, &eta);
+  if (pdf == 0.0f || bsdf_eval_is_zero(&eval)) {
+    return -1;
+  }
+  const bool sharp = split_sharp && !(label & LABEL_SINGULAR) && photon_closure_is_sharp(sc);
+  const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
+  bool inside = false;
+  return photon_split_cell(emit, sd->P, label, delta_weight, wo, &inside);
+}
+
+/* A, the vertex's reflecting closures' pick weights, at most one. */
+ccl_device_inline float photon_split_albedo(const ccl_private ShaderData *sd)
+{
+  float sum = 0.0f;
+  for (int i = 0; i < sd->num_closure; i++) {
+    const ClosureType type = sd->closure[i].type;
+    if (CLOSURE_IS_BSDF_DIFFUSE(type) || CLOSURE_IS_BSDF_GLOSSY(type)) {
+      sum += sd->closure[i].sample_weight;
+    }
+  }
+  return fminf(sum, 1.0f);
+}
+
+/* rho_k: the mean start density of the photons aimed at caster k, in the measure of the photon's
+ * own start, over that start's density. The aimed density's mean over k's domain is the integral
+ * of q^2 over that of q: 1 / (the domains' total measure) unguided, and from k's table under
+ * Guiding (equal-measure cells). The photons aimed at k are taken to have the photon's own
+ * unaimed density. Only at events, so the loop over the cells is rare. */
+ccl_device float photon_split_rho(KernelGlobals kg,
+                                  const ccl_private KernelPhotonEmit *emit,
+                                  const ccl_private PhotonLight *light,
+                                  const int k)
+{
+  if (light->split_mode == PHOTON_SPLIT_MODE_NONE || !(light->split_pdf > 0.0f) ||
+      !(light->split_total > 0.0f))
+  {
+    return 1.0f;
+  }
+  const float a = light->aim_probability;
+  const float total = light->split_total;
+  float q_mean = 1.0f / total;
+#  ifdef __PHOTON_GUIDE__
+  if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
+    /* The measure of each caster's domain, from the photon's own start. */
+    float measure[PHOTON_MAX_CASTERS];
+    if (light->split_mode == PHOTON_SPLIT_MODE_CONE) {
+      PhotonAimCone cones[PHOTON_MAX_CASTERS];
+      photon_aim_cones(emit, light->P, light->split_grow, a < 1.0f, cones);
+      for (int j = 0; j < emit->num_casters; j++) {
+        measure[j] = photon_guide_cone_tabled(&cones[j]) ? cones[j].solid_angle : 0.0f;
+      }
+    }
+    else if (light->split_mode == PHOTON_SPLIT_MODE_DISK) {
+      for (int j = 0; j < emit->num_casters; j++) {
+        measure[j] = M_PI_F * sqr(emit->casters[j].radius);
+      }
+    }
+    else {
+      PhotonAreaAimFrame frame;
+      photon_area_aim_frame(&kernel_data_fetch(lights, light->id), light->split_grow, &frame);
+      for (int j = 0; j < emit->num_casters; j++) {
+        float4 box;
+        measure[j] = photon_area_aim_box(emit, &frame, j, &box);
+      }
+    }
+    const ccl_global float *weight = emit->guide_weight + light->guide_emitter * emit->num_casters;
+    float total_weight = 0.0f;
+    for (int j = 0; j < emit->num_casters; j++) {
+      if (measure[j] > 0.0f) {
+        total_weight += weight[j];
+      }
+    }
+    const float beta = (total_weight > 0.0f) ? emit->guide_beta : 0.0f;
+    if (beta > 0.0f && measure[k] > 0.0f) {
+      const ccl_global KernelPhotonGuideTable *table = emit->guide_tables +
+                                                       light->guide_emitter * emit->num_casters +
+                                                       k;
+      const float scale = beta * weight[k] / (total_weight * measure[k]);
+      const float uniform = (1.0f - beta) / total;
+      float sum = 0.0f;
+      float sum_sq = 0.0f;
+      for (int c = 0; c < PHOTON_GUIDE_CELLS; c++) {
+        const float q = scale * table->density[c] + uniform;
+        sum += q;
+        sum_sq += q * q;
+      }
+      if (sum > 0.0f) {
+        q_mean = sum_sq / sum;
+      }
+    }
+  }
+#  endif
+  return (light->split_own + a * q_mean) / light->split_pdf;
+}
+
+/* After the trace's own closure sample at a surface vertex (sd still the photon's shading): a
+ * parent tests for its event at its first scattering vertex and counts the left-out candidates; a
+ * child marks its event step, whose realized weight photon_split_weight() records. */
+ccl_device void photon_split_surface_sample(KernelGlobals kg,
+                                            const ccl_private ShaderData *sd,
+                                            const ccl_private KernelPhotonEmit *emit,
+                                            const ccl_private PhotonLight *light,
+                                            const int light_index,
+                                            const int step,
+                                            const bool scattered,
+                                            const int label,
+                                            const bool delta_weight,
+                                            const float3 wo,
+                                            const Spectrum throughput,
+                                            const int num_stored)
+{
+  ccl_private PhotonSplitPath *split = photon_split_path;
+  if (split == nullptr || (label & LABEL_TRANSPARENT)) {
+    return;
+  }
+  split->pending = 0;
+  if (split->child >= 0) {
+    split->pending = (step == split->event_step) ? 1 : 0;
+    return;
+  }
+  const bool broad_reflect = (label & LABEL_REFLECT) && !delta_weight;
+  if (scattered) {
+    /* A later vertex: counted where every vertex before was a broad reflection. */
+    if (split->event || !split->all_broad) {
+      return;
+    }
+    if (!broad_reflect) {
+      split->all_broad = 0;
+      return;
+    }
+    bool inside = false;
+    if (photon_split_cell(emit, sd->P, label, delta_weight, wo, &inside) >= 0) {
+      split->left_later++;
+    }
+    return;
+  }
+  split->all_broad = broad_reflect ? 1 : 0;
+  if ((label & LABEL_TRANSMIT) && (label & LABEL_DIFFUSE)) {
+    split->left_translucent++;
+    return;
+  }
+  bool inside = false;
+  const int k = photon_split_cell(emit, sd->P, label, delta_weight, wo, &inside);
+  if (k < 0) {
+    if (inside && broad_reflect) {
+      split->left_inside++;
+    }
+    return;
+  }
+  const float albedo = photon_split_albedo(sd);
+  const float t = photon_split_lum(throughput);
+  const float rho = photon_split_rho(kg, emit, light, k);
+  const float h = rho * albedo * t;
+  if (!(h >= PHOTON_SPLIT_H_MIN)) {
+    split->left_light++;
+    return;
+  }
+  split->event = 1;
+  split->step = step;
+  split->caster = k;
+  split->light = light_index;
+  split->records_before = num_stored;
+  split->h = h;
+  split->rho = rho;
+  split->albedo = albedo;
+  split->t = t;
+  split->n_want = photon_split_n_want(h);
+  split->pending = 1;
+}
+
+/* The realized weight of the event's bounce, of a parent or a child. */
+ccl_device_inline void photon_split_weight(const Spectrum weight)
+{
+  ccl_private PhotonSplitPath *split = photon_split_path;
+  if (split != nullptr && split->pending) {
+    split->pending = 0;
+    split->weight = photon_split_lum(weight);
+  }
+}
+
+/* A volume scatter: the first scattering vertex is left out (counted). */
+ccl_device_inline void photon_split_volume_scatter(const bool scattered)
+{
+  ccl_private PhotonSplitPath *split = photon_split_path;
+  if (split != nullptr && split->child < 0 && !scattered) {
+    split->left_volume++;
+    split->all_broad = 0;
+  }
+}
+
+/* Before the closure pick at a child's event step: checks that the parent's numbers give the event
+ * (else a prefix mismatch, a defect), then draws the child's own sample in the same cell by
+ * rejection with independent hashed numbers (else the parent's sample), and switches the child to
+ * its own random numbers: its index for every later draw and, if the path isn't spectral yet, its
+ * wavelength. Returns true where the index changed. A replay (child 0) changes nothing. */
+ccl_device bool photon_split_child_redraw(KernelGlobals kg,
+                                          ccl_private ShaderData *sd,
+                                          const ccl_private KernelPhotonEmit *emit,
+                                          const int step,
+                                          const bool spectral,
+                                          ccl_private uint *photon_index,
+                                          ccl_private float3 *rand_bsdf,
+                                          ccl_private float *rand_wavelength)
+{
+  ccl_private PhotonSplitPath *split = photon_split_path;
+  if (split == nullptr || split->child < 0 || step != split->event_step) {
+    return false;
+  }
+  const int k = split->event_caster;
+  if (photon_split_sample_cell(kg, sd, emit, *rand_bsdf) != k) {
+    split->mismatch = 1;
+  }
+  if (split->child == 0) {
+    return false;
+  }
+  const uint key = hash_uint4(emit->seed, emit->pass, *photon_index, uint(split->child));
+  split->fallback = 1;
+  split->attempts = PHOTON_SPLIT_MAX_ATTEMPTS;
+  for (int attempt = 0; attempt < PHOTON_SPLIT_MAX_ATTEMPTS; attempt++) {
+    const uint h = hash_uint2(key, uint(attempt));
+    const float3 rand = make_float3(float(hash_uint2(h, 0u) >> 8) * (1.0f / 16777216.0f),
+                                    float(hash_uint2(h, 1u) >> 8) * (1.0f / 16777216.0f),
+                                    float(hash_uint2(h, 2u) >> 8) * (1.0f / 16777216.0f));
+    if (photon_split_sample_cell(kg, sd, emit, rand) == k) {
+      *rand_bsdf = rand;
+      split->fallback = 0;
+      split->attempts = attempt + 1;
+      break;
+    }
+  }
+  const uint index = photon_split_child_index(*photon_index, emit->seed, split->child);
+  if (!spectral) {
+    *rand_wavelength = photon_rng_1D(emit, index, PHOTON_RNG_WAVELENGTH);
+  }
+  *photon_index = index;
+  return true;
+}
+#endif /* __PHOTON_SPLIT__ */
+
 /* Trace photon path `photon_index` of the pass described by `emit`. Stores at most
  * PHOTON_MAX_STORED_PER_PATH surface and PHOTON_MAX_VOLUME_STORED_PER_PATH volume photons,
  * `max_photons` in all, and returns how many it stored. A path that has light to store beyond
@@ -5350,12 +5722,21 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
+#ifdef __PHOTON_SPLIT__
+                                       const uint path_index,
+#else
                                        const uint photon_index,
+#endif
                                        ccl_private KernelPhoton *photons,
                                        const int max_photons,
                                        ccl_private bool *r_capped,
                                        ccl_private uint *r_guide_word)
 {
+#ifdef __PHOTON_SPLIT__
+  /* M3.13.T3-D: the index the path's random numbers are drawn by, a child's own after its event
+   * (photon_split_child_redraw()). */
+  uint photon_index = path_index;
+#endif
   if (emit->num_lights == 0) {
     return 0;
   }
@@ -5412,6 +5793,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   light.leaves_back = false;
   light.via_portal = false;
   light.time = photon_time_sample(kg, emit, photon_index);
+#ifdef __PHOTON_SPLIT__
+  photon_split_note_start(&light, PHOTON_SPLIT_MODE_NONE, 0.0f, 0.0f, 0.0f, 0.0f);
+#endif
 #ifdef __PHOTON_GUIDE__
   /* Guiding: the path's emitter, and its word until it leaves inside an aim domain. */
   light.guide_emitter = (emit->guide_num_emitters > 0) ? emit->guide_slot[light_index] : -1;
@@ -5600,7 +5984,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
    * copied into each surface record at its store. */
   bool caustic_direct = true;
 #endif
+#ifdef __PHOTON_SPLIT__
+  /* A child's own after its event (photon_split_child_redraw()). */
+  float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
+#else
   const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
+#endif
   bool spectral = false;
 
   int num_stored = 0;
@@ -5805,6 +6194,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         throughput *= scatter.weight;
         throughput_kept *= scatter.weight;
         throughput_cont = throughput;
+#ifdef __PHOTON_SPLIT__
+        photon_split_volume_scatter(scattered);
+#endif
         scattered = true;
 #ifdef __PHOTON_CLASS_RULE__
         /* A volume scatter is a broad vertex (M3.11.T1). */
@@ -6083,6 +6475,20 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     /* Sample the next direction with Cycles' closure sampling, from the photon's side. */
     float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
+#ifdef __PHOTON_SPLIT__
+    /* M3.13.T3-D: a child's own sample at its event, and its own random numbers from there. */
+    if (photon_split_child_redraw(
+            kg, &sd, emit, step, spectral, &photon_index, &rand_bsdf, &rand_wavelength))
+    {
+      INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = hash_uint2(photon_index, emit->seed);
+#  ifdef __VOLUME__
+      if (use_volumes) {
+        INTEGRATOR_STATE_WRITE(volume_state, shadow_path, rng_pixel) = hash_uint2(photon_index,
+                                                                                  emit->seed);
+      }
+#  endif
+    }
+#endif
     const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
     if (!CLOSURE_IS_BSDF(sc->type)) {
       /* A BSSRDF, which photon_bssrdf_to_diffuse() leaves none of. */
@@ -6185,6 +6591,21 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
     /* The sharp lobe's closure index, before sd is shaded again (photon_sharp_camera_weight()). */
     const int sharp_index = sharp ? int(sc - sd.closure) : -1;
+#ifdef __PHOTON_SPLIT__
+    /* M3.13.T3-D: a parent's event, at its first scattering vertex. */
+    photon_split_surface_sample(kg,
+                                &sd,
+                                emit,
+                                &light,
+                                light_index,
+                                step,
+                                scattered,
+                                label,
+                                delta_weight,
+                                wo,
+                                throughput,
+                                num_stored);
+#endif
 #ifdef __PHOTON_CLASS_RULE__
     /* M3.11.T1: a broad vertex (KernelPhoton::caustic_direct), by what the photon sampled: a
      * diffuse closure (a subsurface one is diffuse here, photon_bssrdf_to_diffuse()) or a rough
@@ -6524,6 +6945,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* A camera path that arrives here from the sampled direction goes on toward wi by a diffuse
      * ray, with the cut at the previous vertex (the kept throughput so far), or by a glossy or
      * transmission ray, without it (the uncut one). A transparent crossing keeps its ray. */
+#ifdef __PHOTON_SPLIT__
+    photon_split_weight(weight);
+#endif
     const Spectrum uncut_before = throughput_uncut;
     if (transparent) {
       throughput_uncut *= weight;

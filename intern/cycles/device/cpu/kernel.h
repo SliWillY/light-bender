@@ -149,7 +149,9 @@ class CPUKernels {
    * without it (kernel/photon_caustics_features.h). `photon_caustics` picks the copy; the copy
    * without the pass has no integrator_photon_trace. `photon_classes` (Light Bender (D63),
    * M3.11.T1; with `photon_caustics`) picks the copy with the direct caustic's classes. */
-  explicit CPUKernels(const bool photon_caustics, const bool photon_classes = false);
+  explicit CPUKernels(const bool photon_caustics,
+                      const bool photon_classes = false,
+                      const bool photon_split = false);
 };
 
 CCL_NAMESPACE_END
