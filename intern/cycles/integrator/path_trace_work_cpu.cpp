@@ -743,6 +743,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
             event.albedo = context.albedo;
             event.t = context.t;
             event.weight = context.weight;
+            event.power = context.power;
             event.n_want = context.n_want;
             split.events.push_back(event);
           }
@@ -820,9 +821,25 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
   log.time_parents = time_dt() - parents_start;
   log.num_parent_paths = r_paths_kept;
 
+  /* M3.13.T3-D run 2e: each event's s for the cross-pass plan of later passes, from its parent's
+   * records after the event (in path order, before the split's 1 / N). */
+  for (PhotonSplitEvent &event : log.events) {
+    const KernelPhoton *record = photons.data() + first_photon + event.first_record;
+    float stored = 0.0f;
+    for (int r = event.records_before; r < event.num_records; r++) {
+      const float3 power = float3(record[r].power);
+      stored += 0.2126f * power.x + 0.7152f * power.y + 0.0722f * power.z;
+    }
+    event.stored_after = stored;
+    event.s_fixed = photon_split_s_fixed(stored, event.power);
+  }
+
   /* The plan, over the kept paths' events (in path order). */
   log.budget = photon_split_budget(settings, num_paths);
-  log.planned = photon_split_plan(log.events, log.budget, settings.force_n);
+  log.planned = photon_split_plan(log.events, log.budget, settings.force_n, log.plan_q);
+  for (const PhotonSplitEvent &event : log.events) {
+    log.num_q_neutral += (log.plan_q.enabled && event.q_neutral) ? 1 : 0;
+  }
   log.num_events = int(log.events.size());
   for (const PhotonSplitEvent &event : log.events) {
     if (event.n_plan_want > PHOTON_SPLIT_N_MAX) {

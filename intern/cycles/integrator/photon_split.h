@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "util/math_base.h"
 #include "util/string.h"
 #include "util/types.h"
 #include "util/vector.h"
@@ -28,13 +29,16 @@ CCL_NAMESPACE_BEGIN
  *   PREFIX_children.csv, appended to.
  * - CYCLES_PHOTON_SPLIT_GUIDE: 1 (the default) lets Guiding learn from a split family as from its
  *   parent unsplit (PathTraceWorkCPU::trace_photons_split(), photon_guide_word_split()); 0 lets
- *   every record credit its own power, as M3.13.T3-D run 2b did. */
+ *   every record credit its own power, as M3.13.T3-D run 2b did.
+ * - CYCLES_PHOTON_SPLIT_PLAN: 1 (the default) orders the events by the cross-pass plan
+ *   (PhotonSplitHistory, M3.13.T3-D run 2e); 0 by N_want alone, as before. */
 struct PhotonSplitSettings {
   bool enabled = false;
   uint force_n = 0;
   double budget = PHOTON_SPLIT_BUDGET_DEFAULT;
   bool verify = false;
   bool guide_unsplit = true;
+  bool plan_cross_pass = true;
   string log_prefix;
 
   static PhotonSplitSettings from_env();
@@ -57,6 +61,15 @@ struct PhotonSplitEvent {
   float albedo = 0.0f;
   float t = 0.0f;
   float weight = 0.0f;
+  /* The cross-pass plan (M3.13.T3-D run 2e): the parent's power after the event's bounce, its
+   * records' power after the event (luminance both, before the split's 1 / N), its s as fixed
+   * point (photon_split_s_fixed()), and the q the plan gave the event (q_neutral: the group had
+   * fewer than PHOTON_SPLIT_Q_MIN_EVENTS earlier events). */
+  float power = 0.0f;
+  float stored_after = 0.0f;
+  uint64_t s_fixed = 0;
+  float q = 1.0f;
+  bool q_neutral = true;
   /* The trace's N_want, the one the plan used (CYCLES_PHOTON_SPLIT_N may force it), the planned
    * N, and the family's ordinal among the split events (photon_split_child_index()). */
   uint n_want = 1;
@@ -66,6 +79,48 @@ struct PhotonSplitEvent {
   /* The family is in the pass's photons (photon_split_fit()). */
   bool kept = true;
 };
+
+/* M3.13.T3-D run 2e: one group's (an event's light and caster) sum of s, as fixed point, and its
+ * number of events. */
+struct PhotonSplitGroupSums {
+  int light = -1;
+  int caster = -1;
+  uint64_t sum = 0;
+  uint64_t count = 0;
+};
+
+/* The cross-pass plan's q for one pass (PhotonSplitHistory::plan_q()): the groups with at least
+ * PHOTON_SPLIT_Q_MIN_EVENTS events in the earlier passes, sorted by light and caster, with their
+ * sums; every other group takes `neutral`. Without `enabled` the plan orders by N_want alone. */
+struct PhotonSplitPlanQ {
+  bool enabled = false;
+  float neutral = 1.0f;
+  vector<PhotonSplitGroupSums> groups;
+
+  /* q of an event of (light, caster); `r_neutral` where it is the neutral one. */
+  float q(int light, int caster, bool *r_neutral) const;
+};
+
+/* The cross-pass plan's sums of every pass of the render (pass 1 first). A pass's are set when it
+ * is traced and, for a kept map, from the trace that made it (PathTrace::PhotonCPUCachedMap), so
+ * that a render continued from kept maps plans as a fresh one. Kept and reset with the kept maps.
+ * A render traces its passes in order, so every pass before the one planned has its sums set by
+ * the same render. */
+class PhotonSplitHistory {
+ public:
+  void clear();
+  void set_pass(int pass, vector<PhotonSplitGroupSums> sums);
+  /* The sums of `pass` (empty where not set). */
+  const vector<PhotonSplitGroupSums> &pass_sums(int pass) const;
+  /* The q of `pass` from the sums of passes 1 .. pass - 1. */
+  PhotonSplitPlanQ plan_q(int pass) const;
+
+ private:
+  vector<vector<PhotonSplitGroupSums>> passes_;
+};
+
+/* A pass's sums from its events (sorted by light and caster). */
+vector<PhotonSplitGroupSums> photon_split_pass_sums(const vector<PhotonSplitEvent> &events);
 
 /* A child's (or a verify replay's) trace. */
 struct PhotonSplitChild {
@@ -87,6 +142,9 @@ struct PhotonSplitChild {
 
 /* One traced pass of the split, for the rate log. */
 struct PhotonSplitPassLog {
+  /* Set by the caller before the trace: the cross-pass plan's q of the pass. */
+  PhotonSplitPlanQ plan_q;
+  int num_q_neutral = 0;
   int pass = 0;
   uint seed = 0;
   int num_paths = 0;
@@ -135,9 +193,13 @@ struct PhotonSplitPassLog {
  * held to twice PHOTON_SPLIT_MAX_FAMILIES. */
 uint64_t photon_split_budget(const PhotonSplitSettings &settings, int num_paths);
 
-/* Gives every event its N by photon_split_plan_n(), in photon_split_order_key() order, and every
- * split event its ordinal in that order. Returns the family members planned. */
-uint64_t photon_split_plan(vector<PhotonSplitEvent> &events, uint64_t budget, uint force_n);
+/* Gives every event its N by photon_split_plan_n(), in photon_split_order_key() order (with
+ * `plan_q` enabled: its q and photon_split_priority_key() order), and every split event its ordinal
+ * in that order. Returns the family members planned. */
+uint64_t photon_split_plan(vector<PhotonSplitEvent> &events,
+                           uint64_t budget,
+                           uint force_n,
+                           const PhotonSplitPlanQ &plan_q);
 
 /* Appends the pass's rows to the rate log. */
 void photon_split_write_log(const string &prefix, const PhotonSplitPassLog &log);

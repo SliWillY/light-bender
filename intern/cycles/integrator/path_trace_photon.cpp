@@ -477,6 +477,8 @@ void PathTrace::photon_cache_begin(const uint64_t generation)
     photon_cache_positions_.clear();
     photon_cache_positions_valid_ = false;
     photon_cache_generation_ = generation;
+    /* M3.13.T3-D run 2e: the split's sums go with the kept maps. */
+    photon_split_history_.clear();
   }
   path_trace_works_[0]->photon_cache_begin(generation);
 }
@@ -586,6 +588,8 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
                           size_t(double(map->num_volume_photons) * double(intensity_scale) + 0.5) :
                           map->num_volume_photons;
   photon_caustics_pass_.copy_map(entry->map);
+  /* M3.13.T3-D run 2e: the split's sums of the pass, set after its trace (empty without it). */
+  entry->split_sums = photon_split_history_.pass_sums(int(emit.pass));
   photon_cpu_cache_.push_back(std::move(entry));
   photon_cpu_cache_used_ += map_bytes;
   LOG_DEBUG << "Caustic photons: pass " << emit.pass << " kept in the map cache ("
@@ -604,6 +608,7 @@ void PathTrace::photon_caustics_free_host_memory()
   photon_cache_positions_ = vector<float3>();
   photon_cache_positions_valid_ = false;
   photon_cache_generation_ = ~uint64_t(0);
+  photon_split_history_.clear();
   photon_caustics_buffer_ = vector<KernelPhoton>();
   photon_caustics_guide_words_ = vector<uint>();
   photon_caustics_pass_.free_memory();
@@ -1088,6 +1093,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                                            photon_caustics_params_.interactive);
       }
       photon_last_volume_ = kept->num_volume;
+      if (use_split) {
+        /* M3.13.T3-D run 2e: the kept map's sums, from the trace that made it. */
+        photon_split_history_.set_pass(pass, kept->split_sums);
+      }
       min_volume_store_probability = min(min_volume_store_probability,
                                          emit.volume_store_probability);
       num_stored += kept->map.photons.size() + kept->map.volume_photons.size();
@@ -1132,6 +1141,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     int paths_kept = trace_paths;
     /* The split's pass: its parents' photons come first in the buffer, its children's after. */
     PhotonSplitPassLog split_log;
+    if (use_split && split_settings.plan_cross_pass) {
+      split_log.plan_q = photon_split_history_.plan_q(pass);
+    }
     if (emit.num_lights > 0) {
       if (use_split) {
         num_capped_pass = path_trace_work->trace_photons_split(emit,
@@ -1157,6 +1169,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       /* The photon trace stopped part way: no grid and no sample for this pass, nothing of it
        * counted. */
       break;
+    }
+    if (use_split) {
+      /* M3.13.T3-D run 2e: the pass's sums, for the cross-pass plan of the passes after it. */
+      photon_split_history_.set_pass(pass, photon_split_pass_sums(split_log.events));
     }
     if (emit.num_lights > 0) {
       traced_paths += trace_paths;

@@ -77,6 +77,37 @@ ccl_device_inline uint photon_split_plan_n(const uint n_want,
   return (n_want <= PHOTON_SPLIT_N_MAX && scan_inclusive <= budget) ? n_want : 1u;
 }
 
+/* M3.13.T3-D run 2e, the cross-pass plan (PhotonSplitHistory, integrator/photon_split.h): the
+ * events take the budget in the order of their priority h q, where q estimates what the
+ * continuation of an event of the same light and caster stores: s, the parent's stored power after
+ * its event over its power after the event's bounce, from the events of all earlier passes of the
+ * render. No event's N then reads its own continuation (or any other of its pass), so the split
+ * stays unbiased. q is the group's mean of s over at least PHOTON_SPLIT_Q_MIN_EVENTS earlier
+ * events, else the mean over all groups, and 1 in pass 1. s is summed as fixed point
+ * (PHOTON_SPLIT_S_ONE to 1, held to PHOTON_SPLIT_S_MAX), so that the sums are integer adds, the
+ * same in any order. */
+#define PHOTON_SPLIT_S_ONE 65536.0f
+#define PHOTON_SPLIT_S_MAX 65536.0f
+#define PHOTON_SPLIT_Q_MIN_EVENTS 4
+
+/* An event's s as fixed point, from its parent's stored power after the event and its power after
+ * the bounce (luminance both). */
+ccl_device_inline uint64_t photon_split_s_fixed(const float stored, const float power)
+{
+  const float s = (stored > 0.0f && power > 0.0f) ? min(stored / power, PHOTON_SPLIT_S_MAX) :
+                                                    0.0f;
+  return uint64_t(s * PHOTON_SPLIT_S_ONE + 0.5f);
+}
+
+/* The order in which events take the pass's budget under the cross-pass plan: the largest h q
+ * first (the bits of a float at or above zero order as its value), then by path. */
+ccl_device_inline uint64_t photon_split_priority_key(const float h, const float q, const uint path)
+{
+  const float p = h * q;
+  const uint bits = (p > 0.0f) ? __float_as_uint(min(p, FLT_MAX)) : 0u;
+  return (uint64_t(0xffffffffu - bits) << 32) | uint64_t(path);
+}
+
 /* The split events of a pass, at most: the children's index blocks (photon_split_child_index())
  * then fit below 2^32. The plan's budget is held to twice this, each split event taking at least
  * two of it. */
@@ -117,8 +148,10 @@ struct PhotonSplitPath {
   float albedo = 0.0f;
   float t = 0.0f;
   uint n_want = 0;
-  /* A parent's or child's realized bounce weight at the event (luminance). */
+  /* A parent's or child's realized bounce weight at the event (luminance), and its power after the
+   * bounce (luminance; the cross-pass plan's s, M3.13.T3-D run 2e). */
   float weight = 0.0f;
+  float power = 0.0f;
   /* A child's (or replay's) rejection: attempts, whether it took the parent's sample, and whether
    * the parent's own numbers failed to give the event (a prefix mismatch, a defect). */
   int attempts = 0;

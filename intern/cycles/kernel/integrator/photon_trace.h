@@ -5646,13 +5646,15 @@ ccl_device void photon_split_surface_sample(KernelGlobals kg,
   split->pending = 1;
 }
 
-/* The realized weight of the event's bounce, of a parent or a child. */
-ccl_device_inline void photon_split_weight(const Spectrum weight)
+/* The realized weight of the event's bounce, of a parent or a child, and the power it carries on
+ * from there (`power_before`: its power on arrival). */
+ccl_device_inline void photon_split_weight(const Spectrum weight, const Spectrum power_before)
 {
   ccl_private PhotonSplitPath *split = photon_split_path;
   if (split != nullptr && split->pending) {
     split->pending = 0;
     split->weight = photon_split_lum(weight);
+    split->power = photon_split_lum(power_before * weight);
   }
 }
 
@@ -6949,7 +6951,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * ray, with the cut at the previous vertex (the kept throughput so far), or by a glossy or
      * transmission ray, without it (the uncut one). A transparent crossing keeps its ray. */
 #ifdef __PHOTON_SPLIT__
-    photon_split_weight(weight);
+    photon_split_weight(weight, throughput * power);
 #endif
     const Spectrum uncut_before = throughput_uncut;
     if (transparent) {
