@@ -3017,20 +3017,6 @@ ccl_photon_outline float2 photon_shader_pixel(const ccl_private KernelPhotonEmit
   if (!(width > 0.0f) || !isfinite_safe(width)) {
     width = fp->fallback;
   }
-
-  /* Leave several float steps at the default Filter Width of 0.1, even far from
-   * the origin. Count only physical hits, not repeated shading of the same vertex. */
-  const float minimum = (32.0f * FLT_EPSILON) * reduce_max(fabs(P));
-  if (width < minimum) {
-    width = minimum;
-#ifdef __KERNEL_OPTIX__
-    atomic_fetch_and_inc_uint32(&photon_gpu_batch()->counters[PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP]);
-#else
-    if (emit->footprint_clamps) {
-      atomic_fetch_and_inc_uint32(emit->footprint_clamps);
-    }
-#endif
-  }
   return make_float2(width, fp->angle);
 }
 

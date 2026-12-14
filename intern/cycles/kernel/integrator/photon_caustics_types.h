@@ -785,8 +785,6 @@ enum PhotonGPUCounter {
   PHOTON_GPU_COUNTER_CACHE_MISS = 2,
   /* The most photons one path of the batch stored. */
   PHOTON_GPU_COUNTER_PATH_MAX = 3,
-  /* M3.13.T1: physical hits whose shader step would round away. */
-  PHOTON_GPU_COUNTER_FOOTPRINT_CLAMP = 4,
   PHOTON_GPU_COUNTER_NUM = 8,
 };
 
@@ -1008,8 +1006,6 @@ struct KernelPhotonEmit {
   uint *guide_emitted = nullptr;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
   KernelPhotonFootprint footprint;
-  /* M3.13.T1: the CPU pass's counter. OptiX uses the batch counters. */
-  uint *footprint_clamps = nullptr;
 };
 
 /* -------------------------------------------------------------------- */
