@@ -26,8 +26,6 @@
 #include "util/tbb.h"
 #include "util/time.h"
 
-#include <cstring>
-
 CCL_NAMESPACE_BEGIN
 
 /* Create TBB arena for execution of path tracing and rendering tasks. */
