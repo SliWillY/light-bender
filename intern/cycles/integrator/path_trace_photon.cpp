@@ -485,7 +485,7 @@ void PathTrace::photon_cache_begin(const uint64_t generation)
     photon_cache_positions_valid_ = false;
     photon_cache_generation_ = generation;
   }
-  path_trace_works_[0]->photon_cache_begin(generation);
+  path_trace_works_[0]->photon_cache_begin(generation, photon_caustics_pass_.footprint());
 }
 
 bool PathTrace::photon_cache_first_radius(const int pass, const KernelPhotonEmit &emit)

@@ -404,6 +404,10 @@ class PhotonCausticsPass {
   void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
   /* M3.13.T1: true when the previous maps shaded a different footprint. */
   bool update_footprint(const KernelCamera &cam, float custom_angle);
+  const KernelPhotonFootprint &footprint() const
+  {
+    return footprint_;
+  }
 
   /* Emission parameters of pass `pass` (starting at 1). The random numbers are seeded by the
    * sample index and the scene's seed (KernelIntegrator::seed), so a different seed or animated

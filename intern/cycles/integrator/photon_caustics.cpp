@@ -408,7 +408,7 @@ static void photon_caustics_casters(const Scene *scene,
     KernelPhotonCaster caster;
     caster.center = center;
     caster.radius = radius;
-    /* M3.13.T1: take the smallest diameter before merging aiming spheres. */
+    /* M3.13.T1: take the smallest radius before merging aiming spheres. */
     if (radius > 0.0f && isfinite_safe(radius) &&
         (data.smallest_caster_radius == 0.0f || radius < data.smallest_caster_radius))
     {

@@ -1549,10 +1549,12 @@ bool PathTraceWorkGPU::photon_pass_device(const KernelPhotonEmit &emit,
       emit, emitters_changed, num_paths, max_num_paths_, map, stats, cache);
 }
 
-void PathTraceWorkGPU::photon_cache_begin(const uint64_t generation)
+void PathTraceWorkGPU::photon_cache_begin(const uint64_t generation,
+                                          const KernelPhotonFootprint &footprint)
 {
   if (photon_caustics_) {
     photon_caustics_->cache_begin(generation);
+    photon_caustics_->cache_set_footprint(footprint);
   }
 }
 

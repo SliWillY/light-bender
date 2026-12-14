@@ -239,7 +239,10 @@ class PathTraceWork {
   }
   /* The device's map cache (PhotonCausticsGPU::cache_begin() and what follows it): the maps of the
    * first passes of one scene state, kept across render calls and renders. */
-  virtual void photon_cache_begin(uint64_t /*generation*/) {}
+  virtual void photon_cache_begin(uint64_t /*generation*/,
+                                  const KernelPhotonFootprint & /*footprint*/)
+  {
+  }
   virtual bool photon_cache_wants(int /*pass*/) const
   {
     return false;

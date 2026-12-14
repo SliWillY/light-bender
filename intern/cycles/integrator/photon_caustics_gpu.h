@@ -92,7 +92,8 @@ class PhotonCausticsGPU {
    * (PHOTON_CACHE_COARSE): stats.num_rebuilt. */
   void cache_begin(uint64_t generation);
   bool cache_wants(int pass) const;
-  bool cache_has(const KernelPhotonEmit &emit, int num_paths);
+  void cache_set_footprint(const KernelPhotonFootprint &footprint);
+  bool cache_has(const KernelPhotonEmit &emit, int num_paths) const;
   int add_cached_map(const KernelPhotonEmit &emit,
                      int num_paths,
                      float radius,
