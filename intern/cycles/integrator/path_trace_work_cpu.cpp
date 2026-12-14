@@ -18,12 +18,15 @@
 #include "integrator/pass_accessor_cpu.h"
 #include "integrator/path_trace_display.h"
 #include "integrator/photon_caustics.h"
+#include "integrator/photon_split.h"
 
 #include "scene/scene.h"
 #include "session/buffers.h"
 
 #include "util/tbb.h"
 #include "util/time.h"
+
+#include <cstring>
 
 CCL_NAMESPACE_BEGIN
 
@@ -55,7 +58,9 @@ PathTraceWorkCPU::PathTraceWorkCPU(Device *device,
       kernels_photon_(Device::get_cpu_kernels(true)),
       kernels_photon_free_(Device::get_cpu_kernels(false)),
       /* Light Bender (D63), M3.11.T1: the copy with the direct caustic's classes. */
-      kernels_photon_classes_(Device::get_cpu_kernels(true, true))
+      kernels_photon_classes_(Device::get_cpu_kernels(true, true)),
+      /* Light Bender (D63), M3.13.T3-D: the copy with the one-class split. */
+      kernels_photon_split_(Device::get_cpu_kernels(true, true, true))
 {
   DCHECK_EQ(device->info.type, DEVICE_CPU);
 }
@@ -637,6 +642,387 @@ int PathTraceWorkCPU::trace_photons(const KernelPhotonEmit &emit,
     wave = int(
         std::clamp(room / (4.0 * std::max(photons_per_chunk, 1.0)), 1.0, double(num_chunks)));
   }
+  return num_capped;
+}
+
+/* Light Bender (D63), M3.13.T3-D (D130): the one-class split (integrator/photon_split.h). Phase 1
+ * traces the parents as trace_photons() does, with the split copy of the kernel, which notes each
+ * path's event (PhotonSplitPath); the plan then gives each event its N by the rule the devices
+ * share; phase 2 traces the children 1..N-1 of every split family, each from the path's start, its
+ * records from the parent's `records_before` on kept; the families that don't fit the host memory
+ * go with their chunks (the family fit). Every record of a family after its event carries 1 / N:
+ * the parent's own continue as child 0. The children are appended after the parents, in the
+ * parents' path order and child order, so the result doesn't depend on the threads. */
+int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
+                                          const int num_paths,
+                                          const size_t max_photons,
+                                          vector<KernelPhoton> &photons,
+                                          vector<uint> *guide_words,
+                                          int &r_paths_kept,
+                                          const PhotonSplitSettings &settings,
+                                          PhotonSplitPassLog &log)
+{
+  const CPUKernels &kernels_ = kernels_photon_split_;
+  constexpr int chunk_size = 1024;
+  constexpr int max_photons_per_path = PHOTON_MAX_STORED_PER_PATH +
+                                       PHOTON_MAX_VOLUME_STORED_PER_PATH;
+  constexpr size_t max_first_wave = 256;
+  const int num_chunks = divide_up(num_paths, chunk_size);
+  const size_t first_photon = photons.size();
+  r_paths_kept = num_paths;
+  int num_capped = 0;
+  log.pass = int(emit.pass);
+  log.seed = emit.seed;
+  log.num_paths = num_paths;
+
+  /* A chunk's events and left-out candidates. */
+  struct ChunkSplit {
+    vector<PhotonSplitEvent> events;
+    int left[5] = {0, 0, 0, 0, 0};
+  };
+  /* The kept chunks' records, for the family fit. */
+  vector<size_t> chunk_records;
+
+  /* Phase 1: the parents, as in trace_photons(). */
+  const double parents_start = time_dt();
+  tbb::task_arena local_arena = local_tbb_arena_create(device_);
+  int wave = int(std::clamp(
+      max_photons / (size_t(chunk_size) * max_photons_per_path), size_t(1), max_first_wave));
+  PhotonCancelCheck *check = photon_cancel_check_;
+  for (int first_chunk = 0; first_chunk < num_chunks;) {
+    if (check != nullptr && check->requested(time_dt(), "host work between CPU waves")) {
+      break;
+    }
+    const int num_wave = min(wave, num_chunks - first_chunk);
+    vector<vector<KernelPhoton>> chunk_photons(num_wave);
+    vector<vector<uint>> chunk_words((guide_words != nullptr) ? num_wave : 0);
+    vector<int> chunk_num_capped(num_wave, 0);
+    vector<double> chunk_time(num_wave, 0.0);
+    vector<ChunkSplit> chunk_split(num_wave);
+
+    local_arena.execute([&]() {
+      parallel_for(0, num_wave, [&](const int c) {
+        if (is_cancel_requested()) {
+          return;
+        }
+        ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(
+            *kernel_thread_globals_);
+        IntegratorStateCPU state = {};
+        KernelPhoton path_photons[max_photons_per_path] = {};
+        vector<KernelPhoton> &out = chunk_photons[c];
+        ChunkSplit &split = chunk_split[c];
+
+        const double chunk_start = time_dt();
+        const int begin = (first_chunk + c) * chunk_size;
+        const int end = min(begin + chunk_size, num_paths);
+        for (int i = begin; i < end; i++) {
+          bool capped = false;
+          uint guide_word = PHOTON_GUIDE_NONE;
+          /* The trace notes the path's event and left-out candidates here (a parent). */
+          PhotonSplitPath context;
+          photon_split_path = &context;
+          const int num = kernels_.integrator_photon_trace(kernel_globals,
+                                                           &state,
+                                                           &emit,
+                                                           uint(i),
+                                                           path_photons,
+                                                           max_photons_per_path,
+                                                           &capped,
+                                                           &guide_word);
+          photon_split_path = nullptr;
+          if (context.event) {
+            PhotonSplitEvent event;
+            event.path = i;
+            event.light = context.light;
+            event.caster = context.caster;
+            event.step = context.step;
+            event.records_before = context.records_before;
+            event.num_records = num;
+            /* In the chunk for now; in the pass once the chunk is kept. */
+            event.first_record = out.size();
+            event.h = context.h;
+            event.rho = context.rho;
+            event.albedo = context.albedo;
+            event.t = context.t;
+            event.weight = context.weight;
+            event.n_want = context.n_want;
+            split.events.push_back(event);
+          }
+          split.left[0] += context.left_inside;
+          split.left[1] += context.left_light;
+          split.left[2] += context.left_later;
+          split.left[3] += context.left_volume;
+          split.left[4] += context.left_translucent;
+          out.insert(out.end(), path_photons, path_photons + num);
+          if (guide_words != nullptr) {
+            chunk_words[c].insert(chunk_words[c].end(), size_t(num), guide_word);
+          }
+          if (capped) {
+            chunk_num_capped[c]++;
+          }
+        }
+        chunk_time[c] = time_dt() - chunk_start;
+      });
+    });
+    if (check != nullptr) {
+      check->note(*std::max_element(chunk_time.begin(), chunk_time.end()), "CPU trace chunk");
+      check->restart(time_dt());
+    }
+    if (is_cancel_requested()) {
+      return num_capped;
+    }
+
+    size_t total = photons.size();
+    int num_fitting = 0;
+    while (num_fitting < num_wave &&
+           total - first_photon + chunk_photons[num_fitting].size() <= max_photons)
+    {
+      total += chunk_photons[num_fitting].size();
+      num_fitting++;
+    }
+    if (photons.capacity() < total) {
+      photons.reserve(std::min(std::max(total, photons.capacity() + photons.capacity() / 2),
+                               first_photon + max_photons));
+    }
+    if (guide_words != nullptr &&
+        guide_words->capacity() < guide_words->size() + (total - photons.size()))
+    {
+      guide_words->reserve(guide_words->size() + (photons.capacity() - photons.size()));
+    }
+    for (int c = 0; c < num_fitting; c++) {
+      const size_t chunk_first = photons.size() - first_photon;
+      for (PhotonSplitEvent &event : chunk_split[c].events) {
+        event.first_record += chunk_first;
+        log.events.push_back(event);
+      }
+      log.left_inside += chunk_split[c].left[0];
+      log.left_light += chunk_split[c].left[1];
+      log.left_later += chunk_split[c].left[2];
+      log.left_volume += chunk_split[c].left[3];
+      log.left_translucent += chunk_split[c].left[4];
+      log.thread_parents += chunk_time[c];
+      chunk_records.push_back(chunk_photons[c].size());
+      photons.insert(photons.end(), chunk_photons[c].begin(), chunk_photons[c].end());
+      if (guide_words != nullptr) {
+        guide_words->insert(guide_words->end(), chunk_words[c].begin(), chunk_words[c].end());
+      }
+      num_capped += chunk_num_capped[c];
+    }
+    if (num_fitting < num_wave) {
+      r_paths_kept = (first_chunk + num_fitting) * chunk_size;
+      break;
+    }
+    first_chunk += num_wave;
+
+    const double photons_per_chunk = double(photons.size() - first_photon) / double(first_chunk);
+    const double room = double(max_photons - (photons.size() - first_photon));
+    wave = int(
+        std::clamp(room / (4.0 * std::max(photons_per_chunk, 1.0)), 1.0, double(num_chunks)));
+  }
+  log.time_parents = time_dt() - parents_start;
+  log.num_parent_paths = r_paths_kept;
+
+  /* The plan, over the kept paths' events (in path order). */
+  log.budget = photon_split_budget(settings, num_paths);
+  log.planned = photon_split_plan(log.events, log.budget, settings.force_n);
+  log.num_events = int(log.events.size());
+  for (const PhotonSplitEvent &event : log.events) {
+    if (event.n_plan_want > PHOTON_SPLIT_N_MAX) {
+      log.num_too_heavy++;
+    }
+    else if (event.n > 1) {
+      log.num_split++;
+    }
+    else if (event.n_plan_want > 1) {
+      log.num_budget_cut++;
+    }
+  }
+
+  /* Phase 2: the children of every split family in (event, child) order, then a replay of every
+   * event's continuation with CYCLES_PHOTON_SPLIT_VERIFY (child 0, the parent's own numbers). */
+  for (int e = 0; e < int(log.events.size()); e++) {
+    for (uint j = 1; j < log.events[e].n; j++) {
+      PhotonSplitChild child;
+      child.event = e;
+      child.child = int(j);
+      log.children.push_back(child);
+    }
+  }
+  const int num_children = int(log.children.size());
+  if (settings.verify) {
+    for (int e = 0; e < int(log.events.size()); e++) {
+      PhotonSplitChild replay;
+      replay.event = e;
+      replay.child = 0;
+      log.children.push_back(replay);
+    }
+  }
+  const int num_jobs = int(log.children.size());
+  vector<vector<KernelPhoton>> job_photons(num_jobs);
+  vector<uint> job_words(num_jobs, PHOTON_GUIDE_NONE);
+  const double children_start = time_dt();
+  local_arena.execute([&]() {
+    parallel_for(0, num_jobs, [&](const int k) {
+      if (is_cancel_requested()) {
+        return;
+      }
+      ThreadKernelGlobalsCPU *kernel_globals = kernel_thread_globals_get(*kernel_thread_globals_);
+      IntegratorStateCPU state = {};
+      KernelPhoton path_photons[max_photons_per_path] = {};
+      PhotonSplitChild &child = log.children[k];
+      const PhotonSplitEvent &event = log.events[child.event];
+      bool capped = false;
+      uint guide_word = PHOTON_GUIDE_NONE;
+      PhotonSplitPath context;
+      context.child = child.child;
+      context.event_step = event.step;
+      context.event_caster = event.caster;
+      context.ordinal = event.ordinal;
+      const double start = time_dt();
+      photon_split_path = &context;
+      const int num = kernels_.integrator_photon_trace(kernel_globals,
+                                                       &state,
+                                                       &emit,
+                                                       uint(event.path),
+                                                       path_photons,
+                                                       max_photons_per_path,
+                                                       &capped,
+                                                       &guide_word);
+      photon_split_path = nullptr;
+      child.time = time_dt() - start;
+      child.attempts = context.attempts;
+      child.fallback = context.fallback;
+      child.mismatch = context.mismatch;
+      child.prefix_count_mismatch = (context.records_before != event.records_before) ? 1 : 0;
+      child.capped = capped ? 1 : 0;
+      child.weight = context.weight;
+      if (child.child == 0) {
+        /* The replay against the parent's records, all of them, bit for bit, and its word. */
+        bool differ = (num != event.num_records);
+        const KernelPhoton *parent = photons.data() + first_photon + event.first_record;
+        if (!differ && num > 0) {
+          differ = memcmp(parent, path_photons, sizeof(KernelPhoton) * size_t(num)) != 0;
+          if (!differ && guide_words != nullptr) {
+            differ = (*guide_words)[guide_words->size() - (photons.size() - first_photon) +
+                                    event.first_record] != guide_word;
+          }
+        }
+        child.records_differ = differ ? 1 : 0;
+        child.num_records = num;
+        return;
+      }
+      /* A child: its records from the parent's `records_before` on (those before are the
+       * parent's). */
+      const int first = min(event.records_before, num);
+      child.num_records = num - first;
+      job_photons[k].assign(path_photons + first, path_photons + num);
+      job_words[k] = guide_word;
+    });
+  });
+  /* The phase's wall time, the children and the replays together; the replays' threads' time. */
+  log.time_children = time_dt() - children_start;
+  if (is_cancel_requested()) {
+    return num_capped;
+  }
+  for (int k = 0; k < num_jobs; k++) {
+    const PhotonSplitChild &child = log.children[k];
+    if (k < num_children) {
+      log.num_fallback += child.fallback;
+    }
+    else {
+      log.num_verify++;
+      log.num_verify_differ += child.records_differ;
+      log.time_verify += child.time;
+    }
+    log.num_mismatch += (child.mismatch || child.prefix_count_mismatch) ? 1 : 0;
+  }
+  if (check != nullptr && num_jobs > 0) {
+    double longest = 0.0;
+    for (const PhotonSplitChild &child : log.children) {
+      longest = std::max(longest, child.time);
+    }
+    check->note(longest, "CPU split child");
+    check->restart(time_dt());
+  }
+
+  /* The family fit: with the children, the pass may hold more than max_photons. Then the largest
+   * chunk boundary whose parents and families fit is kept, as the waves keep the first paths. */
+  size_t child_total = 0;
+  for (int k = 0; k < num_children; k++) {
+    child_total += job_photons[k].size();
+  }
+  const size_t parent_total = photons.size() - first_photon;
+  if (parent_total + child_total > max_photons) {
+    const int num_kept_chunks = int(chunk_records.size());
+    /* Each kept chunk's family records, at its parents' chunk. */
+    vector<size_t> chunk_family(num_kept_chunks, 0);
+    for (int k = 0; k < num_children; k++) {
+      chunk_family[log.events[log.children[k].event].path / chunk_size] += job_photons[k].size();
+    }
+    int keep = 0;
+    size_t sum = 0;
+    while (keep < num_kept_chunks && sum + chunk_records[keep] + chunk_family[keep] <= max_photons)
+    {
+      sum += chunk_records[keep] + chunk_family[keep];
+      keep++;
+    }
+    const int path_end = min(keep * chunk_size, num_paths);
+    size_t parent_end = 0;
+    for (int c = 0; c < keep; c++) {
+      parent_end += chunk_records[c];
+    }
+    for (PhotonSplitEvent &event : log.events) {
+      if (event.path >= path_end) {
+        event.kept = false;
+        if (event.n > 1) {
+          log.num_families_dropped++;
+        }
+      }
+    }
+    photons.resize(first_photon + parent_end);
+    if (guide_words != nullptr) {
+      guide_words->resize(guide_words->size() - (parent_total - parent_end));
+    }
+    r_paths_kept = path_end;
+    if (!log.events.empty()) {
+      LOG_WARNING << "Caustic photons: pass " << emit.pass << " with its split families holds "
+                  << parent_total + child_total << " photons, more than the " << max_photons
+                  << " the host memory for photons holds: those of its first " << path_end
+                  << " paths and their families are kept";
+    }
+  }
+
+  /* Every record of a family after its event carries 1 / N, the parent's own and the children's,
+   * which follow the parents. */
+  for (const PhotonSplitEvent &event : log.events) {
+    if (event.n <= 1 || !event.kept) {
+      continue;
+    }
+    const float scale = 1.0f / float(event.n);
+    KernelPhoton *record = photons.data() + first_photon + event.first_record;
+    for (int r = event.records_before; r < event.num_records; r++) {
+      record[r].power = float3(record[r].power) * scale;
+    }
+  }
+  log.num_parent_records = photons.size() - first_photon;
+  for (int k = 0; k < num_children; k++) {
+    const PhotonSplitEvent &event = log.events[log.children[k].event];
+    if (!event.kept) {
+      continue;
+    }
+    const float scale = 1.0f / float(event.n);
+    for (KernelPhoton &record : job_photons[k]) {
+      record.power = float3(record.power) * scale;
+    }
+    photons.insert(photons.end(), job_photons[k].begin(), job_photons[k].end());
+    if (guide_words != nullptr) {
+      guide_words->insert(guide_words->end(), job_photons[k].size(), job_words[k]);
+    }
+    log.num_child_records += job_photons[k].size();
+    log.num_children++;
+    log.thread_children += log.children[k].time;
+  }
+  log.paths_kept = r_paths_kept;
   return num_capped;
 }
 

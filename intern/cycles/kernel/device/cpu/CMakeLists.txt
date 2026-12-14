@@ -20,7 +20,7 @@ set(SRC_KERNEL_DEVICE_CPU
   # Light Bender (D63), M3.11.T1: the kernel with the direct caustic's classes.
   kernel_photon_classes.cpp
   kernel_avx2_photon_classes.cpp
-  # M3.13.T3-D: the kernel with the one-class split.
+  # Light Bender (D63), M3.13.T3-D: the kernel with the one-class split.
   kernel_photon_split.cpp
   kernel_avx2_photon_split.cpp
 )

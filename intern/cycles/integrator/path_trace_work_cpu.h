@@ -80,6 +80,19 @@ class PathTraceWorkCPU : public PathTraceWork {
                     vector<KernelPhoton> &photons,
                     vector<uint> *guide_words,
                     int &r_paths_kept) override;
+  /* Light Bender (D63), M3.13.T3-D: the one-class split (integrator/photon_split.h). */
+  bool supports_photon_split() const override
+  {
+    return true;
+  }
+  int trace_photons_split(const KernelPhotonEmit &emit,
+                          const int num_paths,
+                          size_t max_photons,
+                          vector<KernelPhoton> &photons,
+                          vector<uint> *guide_words,
+                          int &r_paths_kept,
+                          const PhotonSplitSettings &settings,
+                          PhotonSplitPassLog &log) override;
   void set_photon_map(const KernelPhotonMap *map) override;
   float photon_custom_camera_angle() override;
   bool photon_begin_caustic_pixels(bool clear, int mark_last_pass) override;
@@ -105,6 +118,9 @@ class PathTraceWorkCPU : public PathTraceWork {
   const CPUKernels &kernels_photon_free_;
   /* Light Bender (D63), M3.11.T1: the copy with the direct caustic's classes. */
   const CPUKernels &kernels_photon_classes_;
+  /* Light Bender (D63), M3.13.T3-D: the copy with the one-class split, whose photon trace alone
+   * runs (trace_photons_split()). */
+  const CPUKernels &kernels_photon_split_;
   const CPUKernels &kernels() const;
 
   /* Pointer to device-owned kernel globals which is suitable for concurrent access from multiple

@@ -14,7 +14,8 @@ CCL_NAMESPACE_BEGIN
 /* Light Bender (decision D94 A): each function from the copy of the kernel with the caustic photon
  * pass or from the copy without it. */
 /* Light Bender (D63), M3.11.T1: or from the copy with the direct caustic's classes
- * (kernel_photon_classes.cpp). */
+ * (kernel_photon_classes.cpp). Light Bender (D63), M3.13.T3-D: or from the copy with the one-class
+ * split (kernel_photon_split.cpp). */
 #define KERNEL_FUNCTIONS(name) \
   (photon_split    ? KERNEL_NAME_EVAL(cpu_photon_split, name) : \
    photon_classes  ? KERNEL_NAME_EVAL(cpu_photon_classes, name) : \

@@ -32,6 +32,8 @@ set(SRC
   path_trace_work_gpu.cpp
   # Light Bender: photon caustics.
   photon_caustics.cpp
+  # Light Bender (D63), M3.13.T3-D: the one-class split.
+  photon_split.cpp
   render_scheduler.cpp
   shader_eval.cpp
   work_balancer.cpp
@@ -60,6 +62,8 @@ set(SRC_HEADERS
   path_trace_work_gpu.h
   # Light Bender: photon caustics.
   photon_caustics.h
+  # Light Bender (D63), M3.13.T3-D: the one-class split.
+  photon_split.h
   render_scheduler.h
   shader_eval.h
   work_balancer.h

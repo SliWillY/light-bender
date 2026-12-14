@@ -5591,6 +5591,9 @@ ccl_device void photon_split_surface_sample(KernelGlobals kg,
   split->pending = 0;
   if (split->child >= 0) {
     split->pending = (step == split->event_step) ? 1 : 0;
+    if (split->pending) {
+      split->records_before = num_stored;
+    }
     return;
   }
   const bool broad_reflect = (label & LABEL_REFLECT) && !delta_weight;
@@ -5703,7 +5706,7 @@ ccl_device bool photon_split_child_redraw(KernelGlobals kg,
       break;
     }
   }
-  const uint index = photon_split_child_index(*photon_index, emit->seed, split->child);
+  const uint index = photon_split_child_index(split->ordinal, split->child);
   if (!spectral) {
     *rand_wavelength = photon_rng_1D(emit, index, PHOTON_RNG_WAVELENGTH);
   }

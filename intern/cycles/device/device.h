@@ -311,7 +311,8 @@ class Device {
 
   /* Get CPU kernel functions for native instruction set. */
   /* Light Bender (decision D94 A): the CPU kernel's copy with the caustic photon pass, or the one
-   * without it, which renders whenever the pass is off (kernel/photon_caustics_features.h). */
+   * without it, which renders whenever the pass is off (kernel/photon_caustics_features.h).
+   * Light Bender (D63), M3.13.T3-D: `photon_split` picks the copy with the one-class split. */
   static const CPUKernels &get_cpu_kernels(const bool photon_caustics,
                                            const bool photon_classes = false,
                                            const bool photon_split = false);

@@ -23,6 +23,9 @@ class PathTraceDisplay;
 class RenderBuffers;
 /* Light Bender: photon caustics. */
 struct PhotonCancelCheck;
+/* Light Bender (D63), M3.13.T3-D: the one-class split (integrator/photon_split.h). */
+struct PhotonSplitSettings;
+struct PhotonSplitPassLog;
 
 class PathTraceWork {
  public:
@@ -184,6 +187,24 @@ class PathTraceWork {
   {
     r_paths_kept = num_paths;
     return 0;
+  }
+  /* Light Bender (D63), M3.13.T3-D: trace_photons() with the one-class split
+   * (CYCLES_PHOTON_SPLIT, PathTraceWorkCPU), its pass described in `log`. A work without it
+   * traces as trace_photons() and leaves `log` as it is. */
+  virtual bool supports_photon_split() const
+  {
+    return false;
+  }
+  virtual int trace_photons_split(const KernelPhotonEmit &emit,
+                                  const int num_paths,
+                                  const size_t max_photons,
+                                  vector<KernelPhoton> &photons,
+                                  vector<uint> *guide_words,
+                                  int &r_paths_kept,
+                                  const PhotonSplitSettings & /*settings*/,
+                                  PhotonSplitPassLog & /*log*/)
+  {
+    return trace_photons(emit, num_paths, max_photons, photons, guide_words, r_paths_kept);
   }
   /* Photon map used by the camera paths of the next samples (nullptr: none). */
   virtual void set_photon_map(const KernelPhotonMap * /*map*/) {}

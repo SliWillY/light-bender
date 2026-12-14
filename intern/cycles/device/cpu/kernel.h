@@ -148,7 +148,9 @@ class CPUKernels {
   /* Light Bender (decision D94 A): the CPU kernel exists twice, with the caustic photon pass and
    * without it (kernel/photon_caustics_features.h). `photon_caustics` picks the copy; the copy
    * without the pass has no integrator_photon_trace. `photon_classes` (Light Bender (D63),
-   * M3.11.T1; with `photon_caustics`) picks the copy with the direct caustic's classes. */
+   * M3.11.T1; with `photon_caustics`) picks the copy with the direct caustic's classes.
+   * `photon_split` (Light Bender (D63), M3.13.T3-D; with `photon_caustics`) picks the copy with
+   * the one-class split, whose photon trace alone runs. */
   explicit CPUKernels(const bool photon_caustics,
                       const bool photon_classes = false,
                       const bool photon_split = false);

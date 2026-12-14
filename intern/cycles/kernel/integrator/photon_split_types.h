@@ -61,7 +61,7 @@ ccl_device_inline uint photon_split_n_want(const float h)
 /* The order in which events take the pass's budget: the largest N_want first, then by path. */
 ccl_device_inline uint64_t photon_split_order_key(const uint n_want, const uint path)
 {
-  return (uint64_t(~n_want) << 32) | uint64_t(path);
+  return (uint64_t(0xffffffffu - n_want) << 32) | uint64_t(path);
 }
 
 /* The rule (the Lead's design check, item 1): a split is full or none. In photon_split_order_key()
@@ -77,11 +77,19 @@ ccl_device_inline uint photon_split_plan_n(const uint n_want,
   return (n_want <= PHOTON_SPLIT_N_MAX && scan_inclusive <= budget) ? n_want : 1u;
 }
 
-/* The random index a child draws by after its event: an aligned block of N_MAX indices per family
- * at a hashed place, so that a family's children are one stratified block. */
-ccl_device_inline uint photon_split_child_index(const uint path, const uint seed, const int child)
+/* The split events of a pass, at most: the children's index blocks (photon_split_child_index())
+ * then fit below 2^32. The plan's budget is held to twice this, each split event taking at least
+ * two of it. */
+#define PHOTON_SPLIT_MAX_FAMILIES (1u << 21)
+
+/* The random index a child draws by after its event: family `ordinal` (its place among the pass's
+ * split events in photon_split_order_key() order, from the shared plan) has the aligned block of
+ * N_MAX indices at 2^31 + ordinal N_MAX, so that its children are one stratified block, and no
+ * two families' blocks overlap each other or a parent's index (a path's index is below 2^30,
+ * Integrator::get_photon_caustics_params()). */
+ccl_device_inline uint photon_split_child_index(const uint ordinal, const int child)
 {
-  return (hash_uint3(path, seed, 0x73706c74u) & ~(PHOTON_SPLIT_N_MAX - 1u)) | uint(child);
+  return 0x80000000u | (ordinal * PHOTON_SPLIT_N_MAX) | uint(child);
 }
 
 #ifndef __KERNEL_GPU__
@@ -90,15 +98,19 @@ struct PhotonSplitPath {
   /* Set by the host. -1: a parent, which tests for its event; 0: a replay of the parent's
    * continuation (CYCLES_PHOTON_SPLIT_VERIFY); 1..N-1: a child. */
   int child = -1;
-  /* A child: the parent's event step and caster. */
+  /* A child: the parent's event step and caster, and the family's ordinal among the pass's split
+   * events (photon_split_child_index()). */
   int event_step = -1;
   int event_caster = -1;
+  uint ordinal = 0;
 
   /* Set by the trace. A parent's event. */
   int event = 0;
   int step = -1;
   int caster = -1;
   int light = -1;
+  /* The records stored before the event's vertex: a parent's, and a child's or replay's, which the
+   * host checks against its parent's. */
   int records_before = 0;
   float h = 0.0f;
   float rho = 0.0f;

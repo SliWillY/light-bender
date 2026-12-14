@@ -14,6 +14,7 @@
 #include "integrator/pass_accessor.h"
 #include "integrator/path_trace_display.h"
 #include "integrator/path_trace_tile.h"
+#include "integrator/photon_split.h"
 #include "integrator/render_scheduler.h"
 
 #include "scene/pass.h"
@@ -996,6 +997,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                           " in a pass that counts Guiding's emission" :
                       string());
   }
+  /* M3.13.T3-D (D130): the one-class split, a test (CYCLES_PHOTON_SPLIT,
+   * integrator/photon_split.h), on the CPU only in this build. */
+  const PhotonSplitSettings split_settings = PhotonSplitSettings::from_env();
+  const bool use_split = split_settings.enabled && !map_on_device &&
+                         path_trace_work->supports_photon_split();
+  if (split_settings.enabled && !use_split) {
+    LOG_WARNING << "Caustic photons: the one-class split (CYCLES_PHOTON_SPLIT) is CPU only in this "
+                   "build: these photons trace without it";
+  }
   for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
@@ -1118,10 +1128,27 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     /* Paths that ended with light left to store, having stored as many photons as one path can. */
     int num_capped_pass = 0;
     int paths_kept = trace_paths;
+    /* The split's pass: its parents' photons come first in the buffer, its children's after. */
+    PhotonSplitPassLog split_log;
     if (emit.num_lights > 0) {
-      num_capped_pass = path_trace_work->trace_photons(
-          emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, guide_words, paths_kept);
+      if (use_split) {
+        num_capped_pass = path_trace_work->trace_photons_split(emit,
+                                                               trace_paths,
+                                                               max_cpu_photons,
+                                                               photon_caustics_buffer_,
+                                                               guide_words,
+                                                               paths_kept,
+                                                               split_settings,
+                                                               split_log);
+      }
+      else {
+        num_capped_pass = path_trace_work->trace_photons(
+            emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, guide_words, paths_kept);
+      }
     }
+    const size_t num_parent_photons = (use_split && emit.num_lights > 0) ?
+                                          split_log.num_parent_records :
+                                          photon_caustics_buffer_.size();
     if (photon_cancel_check_.requested(time_dt(), "CPU trace end")) {
       /* The photon trace stopped part way: no grid and no sample for this pass, nothing of it
        * counted. */
@@ -1133,7 +1160,15 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     if (radius_auto && pass == 1) {
       /* The first radius from this pass's photons. */
       vector<float3> positions;
-      photon_caustics_first_surface_positions(photon_caustics_buffer_, positions);
+      if (num_parent_photons < photon_caustics_buffer_.size()) {
+        /* M3.13.T3-D: from the parents' photons, as without the split. */
+        const vector<KernelPhoton> parents(photon_caustics_buffer_.begin(),
+                                           photon_caustics_buffer_.begin() + num_parent_photons);
+        photon_caustics_first_surface_positions(parents, positions);
+      }
+      else {
+        photon_caustics_first_surface_positions(photon_caustics_buffer_, positions);
+      }
       photon_caustics_set_first_radius(positions);
       if (cache) {
         photon_cache_positions_ = std::move(positions);
@@ -1160,8 +1195,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     num_capped += num_capped_pass;
     /* Guiding: the pass's emission was counted (not that of a pass that may be kept). */
     if (guide_words != nullptr) {
+      /* M3.13.T3-D: with the split, its parents' photons (the children aren't paths). */
       photon_caustics_pass_.guide_end_pass((emit.num_lights > 0) ? paths_kept : 0,
-                                           photon_caustics_buffer_.size());
+                                           num_parent_photons);
     }
     LOG_TRACE << "Caustic photon pass " << pass << ": "
               << ((emit.num_lights > 0) ? trace_paths : 0) << " photon paths traced, "
@@ -1181,6 +1217,19 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                f);
         fclose(f);
       }
+    }
+    if (use_split && emit.num_lights > 0) {
+      LOG_DEBUG << "Caustic photon pass " << pass << ": the split's " << split_log.num_events
+                << " events, " << split_log.num_split << " split, " << split_log.num_too_heavy
+                << " too heavy, " << split_log.num_budget_cut << " beyond the budget of "
+                << split_log.budget << "; " << split_log.num_children << " children with "
+                << split_log.num_child_records << " photons; " << split_log.num_mismatch
+                << " prefix mismatches"
+                << (split_settings.verify ? ", " + std::to_string(split_log.num_verify_differ) +
+                                                " of " + std::to_string(split_log.num_verify) +
+                                                " replays differ" :
+                                            string());
+      photon_split_write_log(split_settings.log_prefix, split_log);
     }
     const float radius = photon_caustics_pass_radius(pass) * radius_scale;
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale, guide_words);
