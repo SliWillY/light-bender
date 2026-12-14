@@ -43,12 +43,16 @@ PhotonSplitSettings PhotonSplitSettings::from_env()
   if (const char *prefix = getenv("CYCLES_PHOTON_SPLIT_LOG")) {
     settings.log_prefix = prefix;
   }
+  if (const char *guide = getenv("CYCLES_PHOTON_SPLIT_GUIDE")) {
+    settings.guide_unsplit = atoi(guide) != 0;
+  }
   LOG_INFO << "Caustic photons: the one-class split (M3.13.T3-D) on, budget " << settings.budget
            << " of a pass's paths"
            << (settings.force_n ? ", N_want forced to " + std::to_string(settings.force_n) :
                                   string())
            << (settings.verify ? ", every event's continuation traced again and compared" :
-                                 string());
+                                 string())
+           << (settings.guide_unsplit ? "" : ", Guiding credits every record's own power");
   return settings;
 }
 
@@ -127,11 +131,12 @@ void photon_split_write_log(const string &prefix, const PhotonSplitPassLog &log)
           "seed,pass,paths,paths_kept,parent_paths,parent_records,child_records,budget,planned,"
           "events,too_heavy,budget_cut,split,families_dropped,children,mismatch,fallback,verify,"
           "verify_differ,left_inside,left_light,left_later,left_volume,left_translucent,"
-          "time_parents,time_children,time_verify,thread_parents,thread_children,c"))
+          "time_parents,time_children,time_verify,thread_parents,thread_children,c,time_post,"
+          "time_host,time_build,time_log_before"))
   {
     fprintf(f,
             "%u,%d,%d,%d,%d,%zu,%zu,%llu,%llu,%d,%d,%d,%d,%d,%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
-            "%.6f,%.6f,%.6f,%.6f,%.6f,%.4f\n",
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.6f,%.6f,%.6f,%.6f\n",
             log.seed,
             log.pass,
             log.num_paths,
@@ -161,7 +166,11 @@ void photon_split_write_log(const string &prefix, const PhotonSplitPassLog &log)
             log.time_verify,
             log.thread_parents,
             log.thread_children,
-            c);
+            c,
+            log.time_post,
+            log.time_host,
+            log.time_build,
+            log.time_log_before);
     fclose(f);
   }
   if (FILE *f = photon_split_log_open(prefix,

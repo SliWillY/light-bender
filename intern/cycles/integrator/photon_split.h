@@ -25,12 +25,16 @@ CCL_NAMESPACE_BEGIN
  * - CYCLES_PHOTON_SPLIT_VERIFY: 1 traces every event's continuation again with the parent's own
  *   numbers (child 0) and compares its records with the parent's, bit for bit.
  * - CYCLES_PHOTON_SPLIT_LOG: PREFIX of the rate log, PREFIX_passes.csv, PREFIX_events.csv and
- *   PREFIX_children.csv, appended to. */
+ *   PREFIX_children.csv, appended to.
+ * - CYCLES_PHOTON_SPLIT_GUIDE: 1 (the default) lets Guiding learn from a split family as from its
+ *   parent unsplit (PathTraceWorkCPU::trace_photons_split(), photon_guide_word_split()); 0 lets
+ *   every record credit its own power, as M3.13.T3-D run 2b did. */
 struct PhotonSplitSettings {
   bool enabled = false;
   uint force_n = 0;
   double budget = PHOTON_SPLIT_BUDGET_DEFAULT;
   bool verify = false;
+  bool guide_unsplit = true;
   string log_prefix;
 
   static PhotonSplitSettings from_env();
@@ -114,6 +118,14 @@ struct PhotonSplitPassLog {
   double time_verify = 0.0;
   double thread_parents = 0.0;
   double thread_children = 0.0;
+  /* M3.13.T3-D run 2d, the host work around the trace: after the children's phase (the fit, the
+   * 1 / N, the words, the appends), at the call site between the trace and the grid (the first
+   * radius, Guiding's pass end, the dump), the grid's build with the map's setup, and the rate
+   * log's writing in the pass before (its own time can't be in its row). */
+  double time_post = 0.0;
+  double time_host = 0.0;
+  double time_build = 0.0;
+  double time_log_before = 0.0;
   int num_parent_paths = 0;
   vector<PhotonSplitEvent> events;
   vector<PhotonSplitChild> children;

@@ -1006,6 +1006,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     LOG_WARNING << "Caustic photons: the one-class split (CYCLES_PHOTON_SPLIT) is CPU only in this "
                    "build: these photons trace without it";
   }
+  /* The rate log's own writing time so far (M3.13.T3-D run 2d). */
+  double split_log_time = 0.0;
   for (int i = 0; !map_on_device && i < num_samples; i++) {
     /* Only an instant cancel stops here, as in the work's own sample loop: after the user's Esc
      * the scheduled samples finish, since the scheduler has already counted them. */
@@ -1146,6 +1148,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
             emit, trace_paths, max_cpu_photons, photon_caustics_buffer_, guide_words, paths_kept);
       }
     }
+    /* M3.13.T3-D run 2d: the host work between the trace and the grid, in the rate log. */
+    const double split_host_start = time_dt();
     const size_t num_parent_photons = (use_split && emit.num_lights > 0) ?
                                           split_log.num_parent_records :
                                           photon_caustics_buffer_.size();
@@ -1218,19 +1222,8 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
         fclose(f);
       }
     }
-    if (use_split && emit.num_lights > 0) {
-      LOG_DEBUG << "Caustic photon pass " << pass << ": the split's " << split_log.num_events
-                << " events, " << split_log.num_split << " split, " << split_log.num_too_heavy
-                << " too heavy, " << split_log.num_budget_cut << " beyond the budget of "
-                << split_log.budget << "; " << split_log.num_children << " children with "
-                << split_log.num_child_records << " photons; " << split_log.num_mismatch
-                << " prefix mismatches"
-                << (split_settings.verify ? ", " + std::to_string(split_log.num_verify_differ) +
-                                                " of " + std::to_string(split_log.num_verify) +
-                                                " replays differ" :
-                                            string());
-      photon_split_write_log(split_settings.log_prefix, split_log);
-    }
+    split_log.time_host = time_dt() - split_host_start;
+    const double split_build_start = time_dt();
     const float radius = photon_caustics_pass_radius(pass) * radius_scale;
     photon_caustics_pass_.build(photon_caustics_buffer_, radius, intensity_scale, guide_words);
     photon_caustics_pass_.set_footprint_radius(photon_footprint_per_radius());
@@ -1255,6 +1248,24 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     if (cache) {
       photon_cpu_cache_store(emit, trace_paths, radius, intensity_scale);
+    }
+    split_log.time_build = time_dt() - split_build_start;
+    if (use_split && emit.num_lights > 0) {
+      LOG_DEBUG << "Caustic photon pass " << pass << ": the split's " << split_log.num_events
+                << " events, " << split_log.num_split << " split, " << split_log.num_too_heavy
+                << " too heavy, " << split_log.num_budget_cut << " beyond the budget of "
+                << split_log.budget << "; " << split_log.num_children << " children with "
+                << split_log.num_child_records << " photons; " << split_log.num_mismatch
+                << " prefix mismatches"
+                << (split_settings.verify ? ", " + std::to_string(split_log.num_verify_differ) +
+                                                " of " + std::to_string(split_log.num_verify) +
+                                                " replays differ" :
+                                            string());
+      /* After the grid (M3.13.T3-D run 2d), so that its row holds the build's time. */
+      split_log.time_log_before = split_log_time;
+      const double split_log_start = time_dt();
+      photon_split_write_log(split_settings.log_prefix, split_log);
+      split_log_time += time_dt() - split_log_start;
     }
     photon_time += time_dt() - photon_start_time;
     /* The grid's build: a check (a cancel abandons the pass, not rendered; a map kept above is a

@@ -943,6 +943,9 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
     check->restart(time_dt());
   }
 
+  /* M3.13.T3-D run 2d: the host work after the children's phase, in the rate log. */
+  const double post_start = time_dt();
+
   /* The family fit: with the children, the pass may hold more than max_photons. Then the largest
    * chunk boundary whose parents and families fit is kept, as the waves keep the first paths. */
   size_t child_total = 0;
@@ -991,7 +994,19 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
   }
 
   /* Every record of a family after its event carries 1 / N, the parent's own and the children's,
-   * which follow the parents. */
+   * which follow the parents.
+   *
+   * Guiding (M3.13.T3-D run 2d, the cost defect): it learns from the gathers' credits, each of
+   * which estimates the sum of x_i^2 over a cell's records as though every record were a path of
+   * its own. Credited each at 1 / N, a family's records let the split feed back into the
+   * emission (on LB_7 a pass then stored 75% more photons than with the split off). So the
+   * parent's records after the event carry log2 N in their words and credit N^2 times their
+   * value, and the children's carry none (photon_guide_word_split()): in expectation Guiding
+   * learns from the family what it learns from the parent unsplit, and the split doesn't steer
+   * the emission (CYCLES_PHOTON_SPLIT_GUIDE=0 restores every record's own credit). */
+  const size_t word_base = (guide_words != nullptr) ?
+                               guide_words->size() - (photons.size() - first_photon) :
+                               0;
   for (const PhotonSplitEvent &event : log.events) {
     if (event.n <= 1 || !event.kept) {
       continue;
@@ -1000,6 +1015,18 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
     KernelPhoton *record = photons.data() + first_photon + event.first_record;
     for (int r = event.records_before; r < event.num_records; r++) {
       record[r].power = float3(record[r].power) * scale;
+    }
+    if (guide_words != nullptr && settings.guide_unsplit) {
+      uint split_log2 = 0;
+      while ((1u << split_log2) < event.n) {
+        split_log2++;
+      }
+      uint *word = guide_words->data() + word_base + event.first_record;
+      for (int r = event.records_before; r < event.num_records; r++) {
+        if (word[r] != PHOTON_GUIDE_NONE) {
+          word[r] |= split_log2 << PHOTON_GUIDE_SPLIT_SHIFT;
+        }
+      }
     }
   }
   log.num_parent_records = photons.size() - first_photon;
@@ -1014,13 +1041,16 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
     }
     photons.insert(photons.end(), job_photons[k].begin(), job_photons[k].end());
     if (guide_words != nullptr) {
-      guide_words->insert(guide_words->end(), job_photons[k].size(), job_words[k]);
+      guide_words->insert(guide_words->end(),
+                          job_photons[k].size(),
+                          settings.guide_unsplit ? PHOTON_GUIDE_NONE : job_words[k]);
     }
     log.num_child_records += job_photons[k].size();
     log.num_children++;
     log.thread_children += log.children[k].time;
   }
   log.paths_kept = r_paths_kept;
+  log.time_post = time_dt() - post_start;
   return num_capped;
 }
 
