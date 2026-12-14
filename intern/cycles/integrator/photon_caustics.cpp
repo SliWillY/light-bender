@@ -997,7 +997,7 @@ static float photon_caustics_pixel_footprint(const KernelCamera &cam,
     y = clamp(y, 0.0f, h - 1.0f);
     const auto direction = [&cam](const float rx, const float ry) {
       const float3 p = transform_perspective(&cam.rastertocamera, make_float3(rx, ry, 0.0f));
-      return panorama_to_direction(&cam, p.x, p.y);
+      return safe_normalize(panorama_to_direction(&cam, p.x, p.y));
     };
     D0 = direction(x, y);
     D1 = direction(x + 1.0f, y);
@@ -1065,8 +1065,9 @@ bool PhotonCausticsPass::update_footprint(const KernelCamera &cam, const float c
         const auto direction = [&cam](const float x, const float y) {
           const float3 p = transform_perspective(
               &cam.rastertocamera, make_float3(0.5f * cam.width + x, 0.5f * cam.height + y, 0.0f));
-          return cam.type == CAMERA_PANORAMA ? panorama_to_direction(&cam, p.x, p.y) :
-                                               normalize(p);
+          return cam.type == CAMERA_PANORAMA ?
+                     safe_normalize(panorama_to_direction(&cam, p.x, p.y)) :
+                     normalize(p);
         };
         const float3 centre = direction(0.0f, 0.0f);
         angle = 0.5f * (len(direction(1.0f, 0.0f) - centre) + len(direction(0.0f, 1.0f) - centre));
@@ -1138,7 +1139,7 @@ PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
     if (cam.type == CAMERA_PANORAMA) {
       const float3 p = transform_perspective(
           &cam.rastertocamera, make_float3(0.5f * cam.width, 0.5f * cam.height, 0.0f));
-      D = panorama_to_direction(&cam, p.x, p.y);
+      D = safe_normalize(panorama_to_direction(&cam, p.x, p.y));
     }
     D = normalize(transform_direction(&cam.cameratoworld, D));
     result.footprint = photon_caustics_pixel_footprint(
