@@ -336,7 +336,7 @@ class PathTraceWork {
   }
   /* For a custom camera: the angle between the rays through the image centre and its neighbouring
    * pixels; 0 where the camera can't be evaluated here. */
-  virtual float photon_custom_camera_angle()
+  virtual float photon_custom_camera_angle(const KernelCamera * /*cam*/ = nullptr)
   {
     return 0.0f;
   }

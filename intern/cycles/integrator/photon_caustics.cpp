@@ -8,6 +8,7 @@
 
 #include "scene/background.h"
 #include "scene/bake.h"
+#include "scene/camera.h"
 #include "scene/devicescene.h"
 #include "scene/image.h"
 #include "scene/light.h"
@@ -1017,6 +1018,31 @@ static float photon_caustics_pixel_footprint(const KernelCamera &cam,
   }
   const float angle = 0.5f * (len(D1 - D0) + len(D2 - D0));
   return angle * len(Pc) * cam.differential_scale;
+}
+
+/* M3.13.T1: take a full pixel before the viewport picks its next divider. Scaling the
+ * divided camera's chord back changes low bits and invalidates otherwise reusable maps. */
+void PhotonCausticsParams::set_shader_camera(const Scene *host_scene)
+{
+  const Camera &camera = *host_scene->camera;
+  shader_camera = host_scene->dscene.data.cam;
+  shader_camera.width = camera.get_full_width();
+  shader_camera.height = camera.get_full_height();
+  shader_camera.differential_scale = 1.0f;
+  shader_camera.rastertocamera = camera.full_rastertocamera;
+  if (shader_camera.type == CAMERA_ORTHOGRAPHIC) {
+    shader_camera.dx = make_float4(camera.full_dx);
+    shader_camera.dy = make_float4(camera.full_dy);
+  }
+  else if (shader_camera.type == CAMERA_CUSTOM) {
+    /* Camera::update uses a perspective substitute for custom camera dicing. The OSL
+     * shader needs the affine raster-to-screen transform at full resolution instead. */
+    const Transform border = transform_from_viewplane(camera.viewport_camera_border);
+    const Transform raster = transform_scale(shader_camera.width, shader_camera.height, 1.0f) *
+                             transform_inverse(border);
+    const Transform screen = border * transform_from_viewplane(camera.viewplane);
+    shader_camera.rastertocamera = ProjectionTransform(transform_inverse(raster * screen));
+  }
 }
 
 /* M3.13.T1: use the centre pixel's mean chord on the unit sphere. Work directly

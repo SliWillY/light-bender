@@ -691,13 +691,15 @@ bool PathTraceWorkCPU::photon_count_caustic_pixels(uint64_t &r_marked)
   return true;
 }
 
-float PathTraceWorkCPU::photon_custom_camera_angle()
+float PathTraceWorkCPU::photon_custom_camera_angle(const KernelCamera *cam)
 {
   /* The camera rays through the image centre and its neighbouring pixels, from the camera's OSL
    * shader with the first thread's kernel globals (no kernel runs meanwhile), at the shutter's
    * centre and the lens's. */
   ThreadKernelGlobalsCPU *kg = kernel_thread_globals_->data();
-  const KernelCamera *cam = &kg->data.cam;
+  if (!cam) {
+    cam = &kg->data.cam;
+  }
   if (cam->type != CAMERA_CUSTOM) {
     return 0.0f;
   }

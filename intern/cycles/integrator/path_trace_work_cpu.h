@@ -81,7 +81,7 @@ class PathTraceWorkCPU : public PathTraceWork {
                     vector<uint> *guide_words,
                     int &r_paths_kept) override;
   void set_photon_map(const KernelPhotonMap *map) override;
-  float photon_custom_camera_angle() override;
+  float photon_custom_camera_angle(const KernelCamera *cam) override;
   bool photon_begin_caustic_pixels(bool clear, int mark_last_pass) override;
   void photon_set_caustic_marking(bool mark) override;
   bool photon_count_caustic_pixels(uint64_t &r_marked) override;

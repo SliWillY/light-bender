@@ -466,10 +466,10 @@ void PathTrace::photon_cache_begin(const uint64_t generation)
 {
   /* M3.13.T1: check both radius modes before any map or first-radius lookup. A camera
    * move changes shading only for footprint readers. Keep the scene generation and seed. */
-  const KernelCamera &cam = device_scene_->data.cam;
+  const KernelCamera &cam = photon_caustics_params_.shader_camera;
   const float custom_angle = (photon_caustics_params_.scene.needs_footprint &&
                               cam.type == CAMERA_CUSTOM) ?
-                                 path_trace_works_[0]->photon_custom_camera_angle() :
+                                 path_trace_works_[0]->photon_custom_camera_angle(&cam) :
                                  0.0f;
   const bool changed = photon_caustics_pass_.update_footprint(cam, custom_angle);
   if (generation != photon_cache_generation_ || changed) {

@@ -149,6 +149,9 @@ struct PhotonCausticsParams {
   bool time_slabs = false;
   /* From the scene (photon_caustics_scene_update()), kept until the scene changes. */
   PhotonCausticsSceneData scene;
+  /* M3.13.T1: camera-only updates reuse scene data but can change the shader pixel. */
+  KernelCamera shader_camera = {};
+  void set_shader_camera(const Scene *host_scene);
   /* The photon map cache's generation (Session::run_update_for_next_iteration()): a new one
    * whenever a pass's photons can differ (the scene, these settings, the seed, the camera with
    * motion blur), so that the maps cached under another are never used. */

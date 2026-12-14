@@ -370,6 +370,9 @@ RenderWork Session::run_update_for_next_iteration()
       else {
         photon_caustics_params.scene = previous_params.scene;
       }
+      if (photon_caustics_params.scene.needs_footprint) {
+        photon_caustics_params.set_shader_camera(scene.get());
+      }
       /* Time slabs (M3.6.T3 item 7, decision D94 D): decided per frame, from what moves in the
        * scene and whether the camera does. */
       photon_caustics_params.time_slabs = photon_caustics_time_slabs(scene.get(),
