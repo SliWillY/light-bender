@@ -680,6 +680,9 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
   };
   /* The kept chunks' records, for the family fit. */
   vector<size_t> chunk_records;
+  /* M3.13.T3-D review item 3: a whole chunk with families might not fit, but
+   * the CPU memory floor holds even the largest family of one path. */
+  size_t first_records[chunk_size] = {}, first_family[chunk_size] = {};
 
   /* Phase 1: the parents, as in trace_photons(). */
   const double parents_start = time_dt();
@@ -728,6 +731,9 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
                                                            &capped,
                                                            &guide_word);
           photon_split_path = nullptr;
+          if (i < chunk_size) {
+            first_records[i] = size_t(num);
+          }
           if (context.event) {
             PhotonSplitEvent event;
             event.path = i;
@@ -975,7 +981,11 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
     /* Each kept chunk's family records, at its parents' chunk. */
     vector<size_t> chunk_family(num_kept_chunks, 0);
     for (int k = 0; k < num_children; k++) {
-      chunk_family[log.events[log.children[k].event].path / chunk_size] += job_photons[k].size();
+      const int path = log.events[log.children[k].event].path;
+      chunk_family[path / chunk_size] += job_photons[k].size();
+      if (path < chunk_size) {
+        first_family[path] += job_photons[k].size();
+      }
     }
     int keep = 0;
     size_t sum = 0;
@@ -984,10 +994,18 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
       sum += chunk_records[keep] + chunk_family[keep];
       keep++;
     }
-    const int path_end = min(keep * chunk_size, num_paths);
+    int path_end = min(keep * chunk_size, num_paths);
     size_t parent_end = 0;
     for (int c = 0; c < keep; c++) {
       parent_end += chunk_records[c];
+    }
+    if (keep == 0) {
+      while (path_end < min(chunk_size, num_paths) &&
+             sum + first_records[path_end] + first_family[path_end] <= max_photons)
+      {
+        sum += first_records[path_end] + first_family[path_end];
+        parent_end += first_records[path_end++];
+      }
     }
     for (PhotonSplitEvent &event : log.events) {
       if (event.path >= path_end) {

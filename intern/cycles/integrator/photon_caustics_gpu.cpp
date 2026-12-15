@@ -2248,6 +2248,11 @@ bool PhotonCausticsGPU::split_plan()
       log.num_q_neutral += int(e.q_neutral);
     }
     e.n_plan_want = split_settings_.force_n ? split_settings_.force_n : e.n_want;
+    /* M3.13.T3-D review item 3: reserve one path even below the largest family's
+     * size. Decide from the cap before looking at the children's actual stores. */
+    if (e.path == 0 && e.n_plan_want * PHOTON_GPU_KEY_STRIDE > split_limit_) {
+      e.n_plan_want = 1;
+    }
   }
 
   const size_t n = events.size();
@@ -2609,6 +2614,9 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   };
   size_t num_stored = 0;
   int num_growths = 0;
+  if (split) {
+    limit = std::max(limit, size_t(PHOTON_GPU_KEY_STRIDE));
+  }
   int path_end = num_paths;
   size_t family_limit = 0;
   size_t family_room = 0;
