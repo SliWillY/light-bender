@@ -1965,7 +1965,8 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.sort_keys = nullptr;
     batch.perm = (const uint *)d_perm;
     /* Guiding: a counted pass's paths leave their words (trace_pass()). */
-    batch.guide_words = pass_guide_ ? (uint *)path_words_.device_pointer : nullptr;
+    batch.guide_words = pass_guide_ && !split_child_ ? (uint *)path_words_.device_pointer :
+                                                       nullptr;
     batch.split = nullptr;
     if (split) {
       KernelPhotonSplit &s = *split_.data();
@@ -2146,7 +2147,11 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     int num = int(min(size_t(num_batch), capacity_ - out_base));
     const DeviceKernelArguments args(&d_photons, &d_order, &d_out, &num);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_GRID_GATHER, num, args);
-    if (pass_guide_) {
+    if (pass_guide_ && split_child_) {
+      split_.data()->base = uint(out_base);
+      split_launch(PHOTON_SPLIT_WORDS, num);
+    }
+    else if (pass_guide_) {
       /* Guiding: the photons' words beside them, from the sorted keys' batch paths
        * (photon_guide_words). */
       device_ptr d_sorted_keys = in_b ? d_keys_b : d_keys;

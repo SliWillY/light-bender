@@ -53,6 +53,14 @@ static_assert(MAX_CLOSURE == PHOTON_GPU_LEAN_MAX_CLOSURE,
  * completes the priority key. Only eligible events enter the 64-bit inclusive scan. */
 ccl_device void photon_split_prepare(KernelPhotonBatch *batch, KernelPhotonSplit *s, uint i)
 {
+  /* M3.13.T3-D review item 1: give the records their words separately.
+   * The child trace cannot write the emitted paths' words. */
+  if (s->mode == PHOTON_SPLIT_WORDS) {
+    const uint slot = batch->path_offset + batch->keys[i] / PHOTON_GPU_KEY_STRIDE;
+    s->words[s->base + i] = s->guide_unsplit ? PHOTON_GUIDE_NONE :
+                                               s->events[s->children[slot].event].word;
+    return;
+  }
   if (s->mode == PHOTON_SPLIT_PLAN) {
     uint64_t scan = 0;
     uint ordinal = 0;
@@ -132,9 +140,6 @@ ccl_device void photon_split_finish(KernelPhotonBatch *batch,
     if (c.mismatch || c.prefix_count_mismatch) {
       atomicAdd(&batch->counters[PHOTON_SPLIT_MISMATCH], 1u);
     }
-    if (batch->guide_words && s->guide_unsplit) {
-      batch->guide_words[p.slot - batch->path_offset] = PHOTON_GUIDE_NONE;
-    }
     return;
   }
   if (s->left) {
@@ -151,6 +156,8 @@ ccl_device void photon_split_finish(KernelPhotonBatch *batch,
     if (i < s->capacity) {
       PhotonSplitEvent e;
       e.path = int(p.slot);
+      e.word = batch->guide_words ? batch->guide_words[p.slot - batch->path_offset] :
+                                    PHOTON_GUIDE_NONE;
       e.light = p.light;
       e.caster = p.caster;
       e.step = p.step;

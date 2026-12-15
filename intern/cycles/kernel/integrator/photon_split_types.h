@@ -185,6 +185,7 @@ inline thread_local PhotonSplitPath *photon_split_path = nullptr;
 
 /* A parent's event (PhotonSplitPath), where its path's records are, and its plan. */
 struct PhotonSplitEvent {
+  uint word = 0;
   int path = 0;
   int light = -1;
   int caster = -1;
@@ -245,6 +246,7 @@ enum PhotonSplitLaunch {
   PHOTON_SPLIT_KEYS,
   PHOTON_SPLIT_PLAN,
   PHOTON_SPLIT_SCALE,
+  PHOTON_SPLIT_WORDS,
   PHOTON_SPLIT_CHILD,
 };
 

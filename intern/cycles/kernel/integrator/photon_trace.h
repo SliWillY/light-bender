@@ -1542,6 +1542,12 @@ ccl_device_inline void photon_guide_path_inside(const ccl_private KernelPhotonEm
    * (photon_guide_emitted). */
   photon_guide_gpu_word_store(light->guide_thread, light->guide_word);
 #  else
+#    ifdef __PHOTON_SPLIT__
+  /* M3.13.T3-D review item 1: a child or verify replay repeats an emission already counted. */
+  if (photon_split_path && photon_split_path->child >= 0) {
+    return;
+  }
+#    endif
   atomic_fetch_and_inc_uint32(
       &emit->guide_emitted[(light->guide_emitter * emit->num_casters + caster) *
                                PHOTON_GUIDE_CELLS +
