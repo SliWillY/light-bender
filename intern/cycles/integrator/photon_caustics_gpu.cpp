@@ -1267,6 +1267,19 @@ void PhotonCausticsGPU::reserve(const int num_paths,
   alloc_path_sort(size_t(max(num_paths, 1)), budget_);
   alloc_batch_output(
       std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
+  /* M3.13.T3-D: reserve a batch of events and the pass's child metadata before
+   * the integrator states take their share. Overflow retries can use smaller batches. */
+  if (split_settings_.enabled) {
+    const size_t events = std::clamp(batch_paths / 64, size_t(1024), size_t(65536));
+    split_events_.alloc(events);
+    queue_->zero_to_device(split_events_);
+    split_sort_.alloc_to_device(4 * events, false);
+    const size_t children = photon_split_budget(split_settings_, num_paths);
+    if (children) {
+      split_children_.alloc(children);
+      queue_->zero_to_device(split_children_);
+    }
+  }
   const size_t batch_memory = memory_size() - launch_memory_;
   const size_t room = (budget > batch_memory) ? budget - batch_memory : 0;
   /* What every pass needs beside its arrays is claimed with them before the integrator states (D50
@@ -1369,7 +1382,12 @@ void PhotonCausticsGPU::reserve(const int num_paths,
 size_t PhotonCausticsGPU::memory_size()
 {
   size_t size = 0;
-  device_memory *mems[] = {&batch_photons_,
+  device_memory *mems[] = {&split_,
+                           &split_events_,
+                           &split_children_,
+                           &split_sort_,
+                           &split_left_,
+                           &batch_photons_,
                            &batch_keys_,
                            &batch_keys_b_,
                            &batch_order_,
@@ -3533,6 +3551,12 @@ void PhotonCausticsGPU::free_growth()
   cache_accel_.free();
   free_volume_memory();
   /* Scratch allocated where a pass needs it. */
+  split_.free();
+  split_events_.free();
+  split_children_.free();
+  split_sort_.free();
+  split_left_.free();
+  split_log_ = PhotonSplitPassLog();
   path_counts_.free();
   path_offsets_.free();
   /* Guiding's words (guide_ensure_arrays()). */
