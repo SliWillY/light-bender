@@ -2277,6 +2277,27 @@ bool PhotonCausticsGPU::split_plan()
   }
 
   const size_t n = events.size();
+  /* M3.13.T3-D: claim the whole plan before scaling any parent. The budget
+   * counts parents too, so it bounds the children even before the scan. */
+  const size_t children = size_t(log.budget);
+  const auto extra = [](const size_t need, const size_t have) {
+    return need > have ? need - have : 0;
+  };
+  const size_t growth = extra(n, split_events_.size()) * sizeof(PhotonSplitEvent) +
+                        extra(4 * n, split_sort_.data_size) * sizeof(uint) +
+                        extra(children, split_children_.size()) * sizeof(PhotonSplitChild);
+  if (growth && !device_has_memory(growth)) {
+    LOG_INFO << "Caustic photons (GPU): pass " << log.pass
+             << " has no room for the split plan, keeping N = 1";
+    for (PhotonSplitEvent &e : events) {
+      e.n = 1;
+    }
+    return true;
+  }
+  if (children > split_children_.size()) {
+    split_children_.alloc(children);
+    queue_->zero_to_device(split_children_);
+  }
   if (split_events_.size() < n) {
     split_events_.alloc(n);
   }
@@ -2338,9 +2359,7 @@ bool PhotonCausticsGPU::split_trace_children(int batch_paths,
     return true;
   }
   const double start = time_dt();
-  if (split_children_.size() < size_t(n)) {
-    split_children_.alloc(n);
-  }
+  assert(size_t(n) <= split_children_.size());
   std::copy(log.children.begin(), log.children.end(), split_children_.data());
   queue_->copy_to_device(split_children_);
   split_.data()->children = (PhotonSplitChild *)split_children_.device_pointer;
@@ -3577,9 +3596,27 @@ void PhotonCausticsGPU::free_growth()
   free_volume_memory();
   /* Scratch allocated where a pass needs it. */
   split_.free();
-  split_events_.free();
-  split_children_.free();
-  split_sort_.free();
+  /* M3.13.T3-D: keep the plan space claimed before the integrator states. */
+  if (split_settings_.enabled) {
+    const size_t paths = std::min(size_t(max(reserved_paths_, 1)),
+                                  size_t(PHOTON_GPU_MAX_BATCH_PATHS));
+    const size_t events = std::clamp(paths / 64, size_t(1024), size_t(65536));
+    const size_t children = photon_split_budget(split_settings_, reserved_paths_);
+    if (split_events_.size() > events) {
+      split_events_.alloc(events);
+      queue_->zero_to_device(split_events_);
+    }
+    if (split_sort_.data_size > 4 * events) {
+      split_sort_.alloc_to_device(4 * events, true);
+    }
+    if (split_children_.size() > children) {
+      split_children_.free();
+      if (children) {
+        split_children_.alloc(children);
+        queue_->zero_to_device(split_children_);
+      }
+    }
+  }
   split_left_.free();
   split_log_ = PhotonSplitPassLog();
   path_counts_.free();
