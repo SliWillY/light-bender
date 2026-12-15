@@ -2104,14 +2104,15 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     device_ptr counts = counters_.device_pointer;
     device_ptr out = pass_photons_.device_pointer + out_base * sizeof(KernelPhotonGPU);
     int paths = num_paths;
+    const int room = int(num_batch);
     const DeviceKernelArguments args(
-        &records, &keys, &counts, &num_batch, &offsets, &out, &num_batch, &paths);
+        &records, &keys, &counts, &room, &offsets, &out, &room, &paths);
     queue_->enqueue(DEVICE_KERNEL_PHOTON_PATH_SCATTER, int(num_batch), args);
     if (pass_guide_) {
       device_ptr words = path_words_.device_pointer;
       device_ptr dst = pass_words_.device_pointer + out_base * sizeof(uint);
       const DeviceKernelArguments word_args(
-          &keys, &counts, &num_batch, &words, &offsets, &dst, &num_batch, &paths);
+          &keys, &counts, &room, &words, &offsets, &dst, &room, &paths);
       queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_WORDS, int(num_batch), word_args);
     }
     return split_collect(events, out_base, num_batch, offsets);
@@ -2605,6 +2606,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   int num_growths = 0;
   int path_end = num_paths;
   size_t family_limit = 0;
+  size_t family_room = 0;
   vector<PhotonSplitEvent> fitted;
   if (split) {
     split_.alloc(1);
@@ -2820,6 +2822,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         return true;
       }
       if (family_limit) {
+        if (num_stored > family_limit || num_stored > family_room) {
+          device_->set_error("Caustic photons: split family replay exceeded its reservation");
+          return false;
+        }
         stats.num_dropped += family_limit - num_stored;
       }
       else if (num_stored > limit) {
@@ -2827,6 +2833,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
          * family that cannot fit, reserving room for all earlier children. Where
          * ordinary paths fill the gap, batch_paths_fitting finds their boundary. */
         family_limit = num_stored;
+        family_room = limit;
         size_t reserved = 0;
         size_t j = 0;
         path_end = stats.paths_kept;
@@ -2843,6 +2850,8 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
           reserved += family;
         }
         limit -= reserved;
+        /* Keep the phase-one counters, including the paths later dropped. */
+        split_.data()->left = nullptr;
         fitted = std::move(log.events);
         stats.num_retraced++;
         done = false;
