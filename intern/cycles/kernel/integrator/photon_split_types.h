@@ -123,8 +123,7 @@ ccl_device_inline uint photon_split_child_index(const uint ordinal, const int ch
   return 0x80000000u | (ordinal * PHOTON_SPLIT_N_MAX) | uint(child);
 }
 
-#ifndef __KERNEL_GPU__
-/* The CPU's context of one traced path (PathTraceWorkCPU::trace_photons_split()). */
+/* M3.13.T3-D: one trace, local to the thread on both devices. */
 struct PhotonSplitPath {
   /* Set by the host. -1: a parent, which tests for its event; 0: a replay of the parent's
    * continuation (CYCLES_PHOTON_SPLIT_VERIFY); 1..N-1: a child. */
@@ -169,10 +168,106 @@ struct PhotonSplitPath {
    * still to record. */
   int all_broad = 1;
   int pending = 0;
+
+#ifdef __KERNEL_GPU__
+  /* A child's output slot stays fixed when its random index changes. */
+  uint slot = 0;
+  int skip = 0;
+  float scale = 1.0f;
+  float stored = 0.0f;
+#endif
 };
 
+#ifndef __KERNEL_GPU__
 /* Read only by the split copy of the CPU kernel (kernel_photon_split.cpp). */
 inline thread_local PhotonSplitPath *photon_split_path = nullptr;
 #endif
+
+/* A parent's event (PhotonSplitPath), where its path's records are, and its plan. */
+struct PhotonSplitEvent {
+  int path = 0;
+  int light = -1;
+  int caster = -1;
+  int step = -1;
+  /* The parent path's records: those before the event keep their power, those from
+   * `records_before` on carry 1 / n. `first_record` is the path's first record in the pass's
+   * photons, counted from the pass's first. */
+  int records_before = 0;
+  int num_records = 0;
+  size_t first_record = 0;
+  float h = 0.0f;
+  float rho = 0.0f;
+  float albedo = 0.0f;
+  float t = 0.0f;
+  float weight = 0.0f;
+  /* The cross-pass plan (M3.13.T3-D run 2e): the parent's power after the event's bounce, its
+   * records' power after the event (luminance both, before the split's 1 / N), its s as fixed
+   * point (photon_split_s_fixed()), and the q the plan gave the event (q_neutral: the group had
+   * fewer than PHOTON_SPLIT_Q_MIN_EVENTS earlier events). */
+  float power = 0.0f;
+  float stored_after = 0.0f;
+  uint64_t s_fixed = 0;
+  float q = 1.0f;
+  bool q_neutral = true;
+  /* The trace's N_want, the one the plan used (CYCLES_PHOTON_SPLIT_N may force it), the planned
+   * N, and the family's ordinal among the split events (photon_split_child_index()). */
+  uint n_want = 1;
+  uint n_plan_want = 1;
+  uint n = 1;
+  uint ordinal = 0;
+  /* The family is in the pass's photons (photon_split_fit()). */
+  bool kept = true;
+};
+
+/* A child's (or a verify replay's) trace. */
+struct PhotonSplitChild {
+  int event = 0;
+  int child = 0;
+  int attempts = 0;
+  int fallback = 0;
+  /* The parent's numbers didn't give the event (the kernel's check), or the child's records
+   * before the event aren't as many as the parent's: a prefix mismatch, a defect. */
+  int mismatch = 0;
+  int prefix_count_mismatch = 0;
+  /* A verify replay: its records differ from the parent's (count or bits). */
+  int records_differ = 0;
+  int capped = 0;
+  int num_records = 0;
+  float weight = 0.0f;
+  double time = 0.0;
+};
+
+/* M3.13.T3-D: the split modules share the batch pointer for all launches. The events
+ * come back to the host for the same history and log as on the CPU. */
+enum PhotonSplitLaunch {
+  PHOTON_SPLIT_PARENT,
+  PHOTON_SPLIT_LOCATE,
+  PHOTON_SPLIT_KEYS,
+  PHOTON_SPLIT_PLAN,
+  PHOTON_SPLIT_SCALE,
+  PHOTON_SPLIT_CHILD,
+};
+
+struct KernelPhotonSplit {
+  PhotonSplitLaunch mode;
+  PhotonSplitEvent *events;
+  PhotonSplitChild *children;
+  uint *left;
+  uint *keys;
+  uint *order;
+  uint *words;
+  void *records;
+  uint capacity;
+  uint count;
+  uint base;
+  uint stored;
+  uint budget;
+  bool cross_pass;
+  bool guide_unsplit;
+};
+
+/* Spare batch counters, reset on every retry. */
+#define PHOTON_SPLIT_EVENTS 4
+#define PHOTON_SPLIT_MISMATCH 5
 
 CCL_NAMESPACE_END

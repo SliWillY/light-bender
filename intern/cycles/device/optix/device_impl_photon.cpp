@@ -109,18 +109,17 @@ bool OptiXDevice::photon_modules_read(
     const std::function<bool(const string &, string &)> &load_optional_module,
     PhotonModuleLoad &load)
 {
-  if (use.module &&
-      !load_optional_module(use.split ? "kernel_optix_photon_split" :
-                            use.guide ? "kernel_optix_photon_guide" : "kernel_optix_photon",
-                            load.ptx_data))
+  if (use.module && !load_optional_module(use.split ? "kernel_optix_photon_split" :
+                                          use.guide ? "kernel_optix_photon_guide" :
+                                                      "kernel_optix_photon",
+                                          load.ptx_data))
   {
     return false;
   }
-  if (use.lean_module &&
-      !load_optional_module(use.split ? "kernel_optix_photon_lean_split" :
-                            use.guide ? "kernel_optix_photon_lean_guide" :
-                                        "kernel_optix_photon_lean",
-                            load.lean_ptx_data))
+  if (use.lean_module && !load_optional_module(use.split ? "kernel_optix_photon_lean_split" :
+                                               use.guide ? "kernel_optix_photon_lean_guide" :
+                                                           "kernel_optix_photon_lean",
+                                               load.lean_ptx_data))
   {
     return false;
   }
