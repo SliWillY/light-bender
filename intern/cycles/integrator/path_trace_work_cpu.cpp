@@ -851,6 +851,9 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
     if (event.n_plan_want > PHOTON_SPLIT_N_MAX) {
       log.num_too_heavy++;
     }
+    else if (event.n_plan_want > log.budget) {
+      log.num_over_budget++;
+    }
     else if (event.n > 1) {
       log.num_split++;
     }

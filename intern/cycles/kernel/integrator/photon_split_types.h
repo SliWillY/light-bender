@@ -64,6 +64,13 @@ ccl_device_inline uint64_t photon_split_order_key(const uint n_want, const uint 
   return (uint64_t(0xffffffffu - n_want) << 32) | uint64_t(path);
 }
 
+/* M3.13.T3-D review item 4: a family larger than the whole budget cannot
+ * compete for it. Skip it even if it comes first in priority order. */
+ccl_device_inline bool photon_split_eligible(const uint n, const uint64_t budget)
+{
+  return n <= PHOTON_SPLIT_N_MAX && n <= budget;
+}
+
 /* The rule (the Lead's design check, item 1): a split is full or none. In photon_split_order_key()
  * order, with the inclusive scan of N_want over the events that can split, an event splits into
  * its full N_want while the scan stays within the budget; from the first one that doesn't fit,
@@ -74,7 +81,7 @@ ccl_device_inline uint photon_split_plan_n(const uint n_want,
                                            const uint64_t scan_inclusive,
                                            const uint64_t budget)
 {
-  return (n_want <= PHOTON_SPLIT_N_MAX && scan_inclusive <= budget) ? n_want : 1u;
+  return (photon_split_eligible(n_want, budget) && scan_inclusive <= budget) ? n_want : 1u;
 }
 
 /* M3.13.T3-D run 2e, the cross-pass plan (PhotonSplitHistory, integrator/photon_split.h): the

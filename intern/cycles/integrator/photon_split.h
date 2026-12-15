@@ -102,6 +102,7 @@ struct PhotonSplitPassLog {
   int num_events = 0;
   int num_too_heavy = 0;
   int num_budget_cut = 0;
+  int num_over_budget = 0;
   int num_split = 0;
   int num_families_dropped = 0;
   uint64_t num_children = 0;

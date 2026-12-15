@@ -2297,6 +2297,9 @@ bool PhotonCausticsGPU::split_plan()
     else if (e.n_plan_want > PHOTON_SPLIT_N_MAX) {
       log.num_too_heavy++;
     }
+    else if (e.n_plan_want > log.budget) {
+      log.num_over_budget++;
+    }
     else if (e.n_plan_want > 1) {
       log.num_budget_cut++;
     }

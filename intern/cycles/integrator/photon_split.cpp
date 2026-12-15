@@ -200,7 +200,7 @@ uint64_t photon_split_plan(vector<PhotonSplitEvent> &events,
   uint ordinal = 0;
   for (const std::pair<uint64_t, int> &entry : order) {
     PhotonSplitEvent &event = events[entry.second];
-    if (event.n_plan_want <= PHOTON_SPLIT_N_MAX) {
+    if (photon_split_eligible(event.n_plan_want, budget)) {
       scan += event.n_plan_want;
     }
     event.n = photon_split_plan_n(event.n_plan_want, scan, budget);
@@ -251,11 +251,11 @@ void photon_split_write_log(const string &prefix, const PhotonSplitPassLog &log)
           "events,too_heavy,budget_cut,split,families_dropped,children,mismatch,fallback,verify,"
           "verify_differ,left_inside,left_light,left_later,left_volume,left_translucent,"
           "time_parents,time_children,time_verify,thread_parents,thread_children,c,time_post,"
-          "time_host,time_build,time_log_before,plan_cross_pass,q_neutral,q_groups"))
+          "time_host,time_build,time_log_before,plan_cross_pass,q_neutral,q_groups,over_budget"))
   {
     fprintf(f,
             "%u,%d,%d,%d,%d,%zu,%zu,%llu,%llu,%d,%d,%d,%d,%d,%llu,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
-            "%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.6f,%.6f,%.6f,%.6f,%d,%d,%d\n",
+            "%.6f,%.6f,%.6f,%.6f,%.6f,%.4f,%.6f,%.6f,%.6f,%.6f,%d,%d,%d,%d\n",
             log.seed,
             log.pass,
             log.num_paths,
@@ -292,7 +292,8 @@ void photon_split_write_log(const string &prefix, const PhotonSplitPassLog &log)
             log.time_log_before,
             log.plan_q.enabled ? 1 : 0,
             log.num_q_neutral,
-            int(log.plan_q.groups.size()));
+            int(log.plan_q.groups.size()),
+            log.num_over_budget);
     fclose(f);
   }
   if (FILE *f = photon_split_log_open(prefix,

@@ -66,7 +66,7 @@ ccl_device void photon_split_prepare(KernelPhotonBatch *batch, KernelPhotonSplit
     uint ordinal = 0;
     for (uint j = 0; j < s->count; j++) {
       PhotonSplitEvent &e = s->events[s->order[j]];
-      if (e.n_plan_want <= PHOTON_SPLIT_N_MAX) {
+      if (photon_split_eligible(e.n_plan_want, s->budget)) {
         scan += e.n_plan_want;
       }
       e.n = photon_split_plan_n(e.n_plan_want, scan, s->budget);
