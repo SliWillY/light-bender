@@ -16,8 +16,8 @@
  * throughput on arrival. The path goes on as child 0; children 1..N-1 repeat its prefix and draw
  * their own sample at the event from the same closure sampler, by rejection inside the same cell
  * (the event with the same k), each with its own random numbers from there on. Every member of
- * the family carries 1 / N of the power. N follows from the prefix and k only, so the split is
- * unbiased without multiple importance. */
+ * the family carries 1 / N of the power. The prefix and k, the pass budget, the other events
+ * and earlier passes' sums set N without reading this event's continuation. */
 
 #pragma once
 
@@ -114,8 +114,9 @@ ccl_device_inline uint64_t photon_split_priority_key(const float h, const float 
 #define PHOTON_SPLIT_MAX_FAMILIES (1u << 21)
 
 /* The random index a child draws by after its event: family `ordinal` (its place among the pass's
- * split events in photon_split_order_key() order, from the shared plan) has the aligned block of
- * N_MAX indices at 2^31 + ordinal N_MAX, so that its children are one stratified block, and no
+ * split events in priority order, or by N_want with the cross-pass plan off) has the aligned
+ * block of N_MAX indices at 2^31 + ordinal N_MAX. Child 0 keeps the parent's index, leaving
+ * slot zero unused. Children 1..N-1 use the corresponding slots, and no
  * two families' blocks overlap each other or a parent's index (a path's index is below 2^30,
  * Integrator::get_photon_caustics_params()). */
 ccl_device_inline uint photon_split_child_index(const uint ordinal, const int child)
@@ -216,7 +217,7 @@ struct PhotonSplitEvent {
   uint n_plan_want = 1;
   uint n = 1;
   uint ordinal = 0;
-  /* The family is in the pass's photons (photon_split_fit()). */
+  /* The family fits with its parent in the pass's photons. */
   bool kept = true;
 };
 

@@ -5736,18 +5736,15 @@ ccl_device_inline void photon_split_volume_scatter(ccl_private PhotonSplitPath *
 
 /* Before the closure pick at a child's event step: checks that the parent's numbers give the event
  * (else a prefix mismatch, a defect), then draws the child's own sample in the same cell by
- * rejection with independent hashed numbers (else the parent's sample), and switches the child to
- * its own random numbers: its index for every later draw and, if the path isn't spectral yet, its
- * wavelength. Returns true where the index changed. A replay (child 0) changes nothing. */
+ * rejection with independent hashed numbers (else the parent's sample). Returns true
+ * for a child that needs its own random stream after shading. */
 ccl_device bool photon_split_child_redraw(ccl_private PhotonSplitPath *split,
                                           KernelGlobals kg,
                                           ccl_private ShaderData *sd,
                                           const ccl_private KernelPhotonEmit *emit,
                                           const int step,
-                                          const bool spectral,
-                                          ccl_private uint *photon_index,
-                                          ccl_private float3 *rand_bsdf,
-                                          ccl_private float *rand_wavelength)
+                                          const uint photon_index,
+                                          ccl_private float3 *rand_bsdf)
 {
   if (split == nullptr || split->child < 0 || step != split->event_step) {
     return false;
@@ -5763,7 +5760,7 @@ ccl_device bool photon_split_child_redraw(ccl_private PhotonSplitPath *split,
   if (split->child == 0) {
     return false;
   }
-  const uint key = hash_uint4(emit->seed, emit->pass, *photon_index, uint(split->child));
+  const uint key = hash_uint4(emit->seed, emit->pass, photon_index, uint(split->child));
   split->fallback = 1;
   split->attempts = PHOTON_SPLIT_MAX_ATTEMPTS;
   for (int attempt = 0; attempt < PHOTON_SPLIT_MAX_ATTEMPTS; attempt++) {
@@ -5778,11 +5775,6 @@ ccl_device bool photon_split_child_redraw(ccl_private PhotonSplitPath *split,
       break;
     }
   }
-  const uint index = photon_split_child_index(split->ordinal, split->child);
-  if (!spectral) {
-    *rand_wavelength = photon_rng_1D(emit, index, PHOTON_RNG_WAVELENGTH);
-  }
-  *photon_index = index;
   return true;
 }
 #endif /* __PHOTON_SPLIT__ */
@@ -6574,25 +6566,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Sample the next direction with Cycles' closure sampling, from the photon's side. */
     float3 rand_bsdf = photon_rng_3D(emit, photon_index, photon_rng_bounce(step, PHOTON_RNG_BSDF));
 #ifdef __PHOTON_SPLIT__
-    /* M3.13.T3-D: a child's own sample at its event, and its own random numbers from there. */
-    if (photon_split_child_redraw(photon_split_path,
-                                  kg,
-                                  &sd,
-                                  emit,
-                                  step,
-                                  spectral,
-                                  &photon_index,
-                                  &rand_bsdf,
-                                  &rand_wavelength))
-    {
-      INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = hash_uint2(photon_index, emit->seed);
-#  ifdef __VOLUME__
-      if (use_volumes) {
-        INTEGRATOR_STATE_WRITE(volume_state, shadow_path, rng_pixel) = hash_uint2(photon_index,
-                                                                                  emit->seed);
-      }
-#  endif
-    }
+    const bool switch_stream = photon_split_child_redraw(
+        photon_split_path, kg, &sd, emit, step, photon_index, &rand_bsdf);
 #endif
     const ccl_private ShaderClosure *sc = surface_shader_bsdf_bssrdf_pick(&sd, &rand_bsdf);
     if (!CLOSURE_IS_BSDF(sc->type)) {
@@ -7054,6 +7029,21 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
      * transmission ray, without it (the uncut one). A transparent crossing keeps its ray. */
 #ifdef __PHOTON_SPLIT__
     photon_split_weight(photon_split_path, weight, throughput * power);
+    /* M3.13.T3-D review item 2: both sides of this vertex use the same shading
+     * seed and wavelength. Only the continuation takes the child's stream. */
+    if (switch_stream) {
+      photon_index = photon_split_child_index(photon_split_path->ordinal, photon_split_path->child);
+      if (!spectral) {
+        rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
+      }
+      INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = hash_uint2(photon_index, emit->seed);
+#  ifdef __VOLUME__
+      if (use_volumes) {
+        INTEGRATOR_STATE_WRITE(volume_state, shadow_path, rng_pixel) = hash_uint2(photon_index,
+                                                                                  emit->seed);
+      }
+#  endif
+    }
 #endif
     const Spectrum uncut_before = throughput_uncut;
     if (transparent) {
