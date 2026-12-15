@@ -1298,10 +1298,13 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     return value && atoi(value) != 0;
   }();
   const bool reserve_volume = volume && !reserve_old;
-  size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), size_t(65536)),
+  /* M3.13.T3-D: even the largest first family must fit, as on the CPU. */
+  const size_t minimum = split_settings_.enabled ? PHOTON_SPLIT_N_MAX * PHOTON_GPU_KEY_STRIDE :
+                                                   65536;
+  size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), minimum),
                                  PHOTON_GPU_MAX_STORED);
   if (reserve_volume) {
-    size_t lo = 65536;
+    size_t lo = minimum;
     size_t hi = max(max_capacity, lo);
     while (lo < hi) {
       const size_t mid = lo + (hi - lo + 1) / 2;
@@ -1314,7 +1317,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
     }
     max_capacity = lo;
   }
-  const size_t capacity = std::min(std::max(size_t(num_paths) / 16, size_t(65536)), max_capacity);
+  const size_t capacity = std::min(std::max(size_t(num_paths) / 16, minimum), max_capacity);
   /* With map memory for the maps of one render call of passes of that size. */
   alloc_pass_arrays(capacity);
   if (volume) {
@@ -2635,12 +2638,16 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   };
   size_t num_stored = 0;
   int num_growths = 0;
-  if (split) {
+  if (split && max_stored == 0) {
     limit = std::max(limit, size_t(PHOTON_GPU_KEY_STRIDE));
   }
   int path_end = num_paths;
   size_t family_limit = 0;
   size_t family_room = 0;
+  const auto may_grow = [&]() {
+    return !family_limit && max_stored == 0 && !beam_limited &&
+           num_growths < PHOTON_GPU_MAX_GROWTHS;
+  };
   vector<PhotonSplitEvent> fitted;
   if (split) {
     split_.alloc(1);
@@ -2747,14 +2754,12 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       const double projected = double(num_stored + batch_stored) * double(num_paths) /
                                double(offset + work);
       size_t capacity = std::min(size_t(projected * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
-      const bool may_grow = !family_limit && max_stored == 0 && !beam_limited &&
-                            num_growths < PHOTON_GPU_MAX_GROWTHS;
-      if (may_grow && growth_ceiling_ != 0) {
+      if (may_grow() && growth_ceiling_ != 0) {
         /* The arrays had to shrink back in this render: growing past that again would only take
          * the driver's free memory that came back with the shrink and lose it again. */
         capacity = std::min(capacity, std::max(growth_ceiling_, capacity_));
       }
-      if (may_grow && capacity > capacity_) {
+      if (may_grow() && capacity > capacity_) {
         /* M3.5.T0F-C: with Volume Caustics the arrays leave room for the pass's volume map and its
          * beam, built after the trace (build_map()): by the share of volume photons among the
          * photons stored so far. Without it the growth took the memory first and every pass's
@@ -2771,11 +2776,11 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
           growth_volume_share_ = (counted > 0) ? double(num_volume) / double(counted) : 1.0;
         }
       }
-      if (may_grow && capacity > capacity_ && !device_has_memory(growth_with_volume(capacity))) {
+      if (may_grow() && capacity > capacity_ && !device_has_memory(growth_with_volume(capacity))) {
         const size_t fits = growth_fitting(size_t(projected));
         capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
       }
-      if (may_grow && capacity > capacity_) {
+      if (may_grow() && capacity > capacity_) {
         /* The batch just traced, then the arrays grown: a check between them. */
         if (cancelled("GPU trace chunk")) {
           return !device_->have_error();
@@ -2863,6 +2868,26 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         stats.num_dropped += family_limit - num_stored;
       }
       else if (num_stored > limit) {
+        /* M3.13.T3-D: the complete count includes children beyond the end of the
+         * array. Grow for all of them before falling back to a prefix. */
+        if (may_grow() && num_stored <= PHOTON_GPU_MAX_STORED &&
+            (!growth_ceiling_ || num_stored <= growth_ceiling_))
+        {
+          growth_volume_share_ = use_volume_ ? double(count_volume(limit)) / double(limit) : 0.0;
+          if (device_->have_error()) {
+            return false;
+          }
+          if (device_has_memory(growth_with_volume(num_stored))) {
+            num_growths++;
+            if (!grow_pass_arrays(num_stored, num_stored)) {
+              return false;
+            }
+            limit = capacity_;
+            stats.num_retraced++;
+            done = false;
+            continue;
+          }
+        }
         /* M3.13.T3-D: charge each family to its parent. Stop before the first
          * family that cannot fit, reserving room for all earlier children. Where
          * ordinary paths fill the gap, batch_paths_fitting finds their boundary. */
