@@ -64,7 +64,8 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
    * run 21). PhotonCausticsGPU names the pair before each trace and each render call
    * ("photon_guide_kernels"). Not under CYCLES_PHOTON_GUIDE_MODULES=1, which keeps every pass of
    * every render in the guided pair. */
-  use.plain = use.guide && !guide_only;
+  use.split = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT);
+  use.plain = use.guide && !guide_only && !use.split;
   if (use.photons && !use.guide) {
     use.guide = guide_only;
   }
@@ -109,13 +110,15 @@ bool OptiXDevice::photon_modules_read(
     PhotonModuleLoad &load)
 {
   if (use.module &&
-      !load_optional_module(use.guide ? "kernel_optix_photon_guide" : "kernel_optix_photon",
+      !load_optional_module(use.split ? "kernel_optix_photon_split" :
+                            use.guide ? "kernel_optix_photon_guide" : "kernel_optix_photon",
                             load.ptx_data))
   {
     return false;
   }
   if (use.lean_module &&
-      !load_optional_module(use.guide ? "kernel_optix_photon_lean_guide" :
+      !load_optional_module(use.split ? "kernel_optix_photon_lean_split" :
+                            use.guide ? "kernel_optix_photon_lean_guide" :
                                         "kernel_optix_photon_lean",
                             load.lean_ptx_data))
   {

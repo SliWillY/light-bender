@@ -45,6 +45,8 @@
  * credit kernel adds it to the counters (integrator_photon_guide_credit), and the photon modules
  * loaded are the guided ones (kernel/device/optix/kernel_photon_guide.cu). */
 #define KERNEL_FEATURE_PHOTON_CAUSTICS_GUIDE (1ULL << 36ULL)
+/* M3.13.T3-D: only the split trace modules carry the event and replay code. */
+#define KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT (1ULL << 37ULL)
 /* Closures the lean photon trace's shader data holds (kernel/device/optix/kernel_photon_lean.cu).
  */
 #define PHOTON_GPU_LEAN_MAX_CLOSURE 16

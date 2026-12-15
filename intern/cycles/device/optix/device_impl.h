@@ -242,6 +242,8 @@ class OptiXDevice : public CUDADevice {
     bool full = false;
     /* Guiding: the modules are their guided copies (kernel_photon_guide.cu). */
     bool guide = false;
+    /* Light Bender (D63), M3.13.T3-D: one trace for both kinds of passes. */
+    bool split = false;
     /* Guiding: the modules without its code are loaded too, for the passes emitted without it. */
     bool plain = false;
     /* The photon module, the lean photon module, the volume module (Volume Caustics). */

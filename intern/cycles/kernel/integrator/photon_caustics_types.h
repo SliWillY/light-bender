@@ -831,6 +831,8 @@ struct KernelPhotonBatch {
    * kernels count the emitted paths and give each stored photon its word. Null: the pass isn't
    * counted. */
   uint *guide_words = nullptr;
+  /* M3.13.T3-D: only the split modules read the additional launch parameters. */
+  struct KernelPhotonSplit *split = nullptr;
 };
 
 /* The paths of a batch are ordered in chunks of this many (KernelPhotonBatch::perm): the sort's

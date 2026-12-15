@@ -20,8 +20,10 @@ if(WITH_CYCLES_PHOTON_CAUSTICS_GPU)
   list(APPEND SRC_KERNEL_DEVICE_OPTIX
     kernel_photon.cu
     kernel_photon_guide.cu
+    kernel_photon_split.cu
     kernel_photon_lean.cu
     kernel_photon_lean_guide.cu
+    kernel_photon_lean_split.cu
     kernel_photon_volume.cu
   )
 endif()  # WITH_CYCLES_PHOTON_CAUSTICS_GPU
@@ -154,6 +156,15 @@ if(WITH_CYCLES_CUDA_BINARIES AND WITH_CYCLES_DEVICE_OPTIX)
     ""
     "kernel_photon.cu"
     "kernel_photon_lean.cu")
+  # M3.13.T3-D: only a render with the split loads these copies.
+  cycles_optix_kernel_add(
+    kernel_optix_photon_split
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_split.cu" "" "kernel_photon.cu")
+  cycles_optix_kernel_add(
+    kernel_optix_photon_lean_split
+    "${cuda_nvcc_executable}" "${cuda_version}"
+    "kernel_photon_lean_split.cu" "" "kernel_photon.cu" "kernel_photon_lean.cu")
   # Volume Caustics: the beam estimate and volume shading with it.
   cycles_optix_kernel_add(
     kernel_optix_photon_volume

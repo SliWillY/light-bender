@@ -618,6 +618,11 @@ void Scene::update_kernel_features()
   const bool use_photon_caustics = photon_params.use;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
+    /* Light Bender (D63), M3.13.T3-D: select the split trace only for this test setting. */
+    const char *split = getenv("CYCLES_PHOTON_SPLIT");
+    if (split && atoi(split) != 0) {
+      kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT;
+    }
     /* Volume Caustics: the beam estimate and volume shading with it (kernel_photon_volume.cu). */
     if (photon_params.use_volume) {
       kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_VOLUME;
