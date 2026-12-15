@@ -20,6 +20,9 @@ set(SRC_KERNEL_DEVICE_CPU
   # Light Bender (D63), M3.11.T1: the kernel with the direct caustic's classes.
   kernel_photon_classes.cpp
   kernel_avx2_photon_classes.cpp
+  # Light Bender (D63), M3.13.T3-D: the kernel with the one-class split.
+  kernel_photon_split.cpp
+  kernel_avx2_photon_split.cpp
 )
 
 set(SRC_KERNEL_DEVICE_CPU_HEADERS
@@ -32,6 +35,7 @@ set(SRC_KERNEL_DEVICE_CPU_HEADERS
   # Light Bender: photon caustics.
   kernel_photon_free.h
   kernel_photon_classes.h
+  kernel_photon_split.h
 )
 
 set(LIB
@@ -49,12 +53,14 @@ if(DEFINED CYCLES_KERNEL_FLAGS)
   # Light Bender: photon caustics.
   set_source_files_properties(kernel_photon_free.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
   set_source_files_properties(kernel_photon_classes.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
+  set_source_files_properties(kernel_photon_split.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_KERNEL_FLAGS}")
 endif()
 
 if(CXX_HAS_AVX2 AND CXX_HAS_F16C)
   set_source_files_properties(kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
   set_source_files_properties(kernel_avx2_photon_free.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
   set_source_files_properties(kernel_avx2_photon_classes.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
+  set_source_files_properties(kernel_avx2_photon_split.cpp PROPERTIES COMPILE_FLAGS "${CYCLES_AVX2_F16C_FLAGS}")
 endif()
 
 # Warnings to avoid using doubles in the kernel.

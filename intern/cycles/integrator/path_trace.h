@@ -13,6 +13,7 @@
 #include "integrator/pass_accessor.h"
 #include "integrator/path_trace_work.h"
 #include "integrator/photon_caustics.h"
+#include "integrator/photon_split.h"
 #include "integrator/work_balancer.h"
 
 #include "session/buffers.h"
@@ -289,6 +290,8 @@ class PathTrace {
     float intensity_scale = 1.0f;
     size_t num_volume = 0;
     PhotonCausticsHostMap map;
+    /* Light Bender (D63), M3.13.T3-D run 2e: the split's sums of the pass (PhotonSplitHistory). */
+    vector<PhotonSplitGroupSums> split_sums;
   };
   bool photon_cpu_cache_wants(int pass) const;
   const PhotonCPUCachedMap *photon_cpu_cache_find(const KernelPhotonEmit &emit,
@@ -448,6 +451,9 @@ class PathTrace {
   size_t photon_cpu_cache_used_ = 0;
   KernelPhotonMap photon_cpu_cache_map_;
   size_t photon_last_volume_ = 0;
+  /* Light Bender (D63), M3.13.T3-D run 2e: the split's cross-pass plan, kept and reset with the
+   * kept maps. */
+  PhotonSplitHistory photon_split_history_;
   /* The photon loop's cancel checks in the current work (M3.VPF). */
   PhotonCancelCheck photon_cancel_check_;
   /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;

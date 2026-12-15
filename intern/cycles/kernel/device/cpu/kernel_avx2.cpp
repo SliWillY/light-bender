@@ -30,7 +30,13 @@
 #ifdef __PHOTON_HUNKS__
 /* Light Bender (D63), M3.11.T1: and the copy with the direct caustic's classes
  * (kernel_avx2_photon_classes.cpp), kernel_cpu_avx2_photon_classes_*. */
-#  ifdef __KERNEL_CPU_PHOTON_CLASSES__
+/* Light Bender (D63), M3.13.T3-D: and the copy with the one-class split
+ * (kernel_avx2_photon_split.cpp), kernel_cpu_avx2_photon_split_*, which also defines
+ * __KERNEL_CPU_PHOTON_CLASSES__. */
+#  ifdef __KERNEL_CPU_PHOTON_SPLIT__
+#    include "kernel/device/cpu/kernel_photon_split.h"
+#    define KERNEL_ARCH cpu_avx2_photon_split
+#  elif defined(__KERNEL_CPU_PHOTON_CLASSES__)
 #    include "kernel/device/cpu/kernel_photon_classes.h"
 #    define KERNEL_ARCH cpu_avx2_photon_classes
 #  else

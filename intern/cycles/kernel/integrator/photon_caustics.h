@@ -788,9 +788,13 @@ ccl_photon_outline void photon_guide_credit_add(const ccl_global KernelPhotonMap
   if (emitter >= uint(map->guide_num_emitters)) {
     return;
   }
+  /* A split family's parent record: the credit of its unsplit power (photon_guide_word_split()). */
+  const uint split_log2 = photon_guide_word_split(word);
   int sum;
   uint add;
-  if (!photon_guide_sum_quantize(value, &sum, &add)) {
+  if (!photon_guide_sum_quantize(
+          (split_log2 != 0u) ? value * float(1u << (2u * split_log2)) : value, &sum, &add))
+  {
     return;
   }
   uint64_t *share = map->guide_share +

@@ -1134,6 +1134,19 @@ ccl_device_inline uint photon_guide_word_rho(const uint word)
   return (word >> 23) & 31u;
 }
 
+/* M3.13.T3-D run 2d: a split family's records (PathTraceWorkCPU::trace_photons_split()). The
+ * parent's records after its event carry 1 / N of the power and log2 N in the word's top four
+ * bits, which photon_guide_word() leaves zero; they credit N^2 times their value
+ * (photon_guide_credit_add()). The children's records carry PHOTON_GUIDE_NONE. A credit estimates
+ * the sum of x_i^2, so Guiding learns from the family, in expectation, what it learns from the
+ * parent unsplit. */
+#define PHOTON_GUIDE_SPLIT_SHIFT 28
+
+ccl_device_inline uint photon_guide_word_split(const uint word)
+{
+  return word >> PHOTON_GUIDE_SPLIT_SHIFT;
+}
+
 /* A credited value as fixed point: which of the PHOTON_GUIDE_SUMS sums it adds to, and the
  * integer it adds, 15 to 31 bits in that sum's unit (2^(PHOTON_GUIDE_SUM_LOW +
  * PHOTON_GUIDE_SUM_OCTAVES * sum - 15)). False for a value that adds nothing (zero, not finite,

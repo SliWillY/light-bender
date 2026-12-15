@@ -543,13 +543,21 @@ unique_ptr<DeviceQueue> Device::gpu_queue_create()
 }
 
 /* Light Bender: photon caustics. */
-const CPUKernels &Device::get_cpu_kernels(const bool photon_caustics, const bool photon_classes)
+const CPUKernels &Device::get_cpu_kernels(const bool photon_caustics,
+                                          const bool photon_classes,
+                                          const bool photon_split)
 {
   /* Initialize CPU kernels once and reuse. */
   static const CPUKernels kernels(true);
   static const CPUKernels kernels_photon_free(false);
   /* Light Bender (D63), M3.11.T1: the copy with the direct caustic's classes. */
   static const CPUKernels kernels_photon_classes(true, true);
+  /* Light Bender (D63), M3.13.T3-D: the copy with the one-class split, whose photon trace alone
+   * runs. */
+  static const CPUKernels kernels_photon_split(true, true, true);
+  if (photon_caustics && photon_split) {
+    return kernels_photon_split;
+  }
   if (photon_caustics && photon_classes) {
     return kernels_photon_classes;
   }
