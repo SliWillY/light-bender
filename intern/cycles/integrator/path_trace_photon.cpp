@@ -1011,13 +1011,14 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                       string());
   }
   /* M3.13.T3-D (D130): the one-class split, a test (CYCLES_PHOTON_SPLIT,
-   * integrator/photon_split.h), on the CPU only in this build. */
+   * integrator/photon_split.h). The GPU keeps its own settings and history. */
   const PhotonSplitSettings split_settings = PhotonSplitSettings::from_env();
   const bool use_split = split_settings.enabled && !map_on_device &&
                          path_trace_work->supports_photon_split();
-  if (split_settings.enabled && !use_split) {
-    LOG_WARNING << "Caustic photons: the one-class split (CYCLES_PHOTON_SPLIT) is CPU only in this "
-                   "build: these photons trace without it";
+  if (split_settings.enabled && !use_split && !map_on_device) {
+    LOG_WARNING
+        << "Caustic photons: the one-class split (CYCLES_PHOTON_SPLIT) is unavailable in this "
+           "build: these photons trace without it";
   }
   /* The rate log's own writing time so far (M3.13.T3-D run 2d). */
   double split_log_time = 0.0;

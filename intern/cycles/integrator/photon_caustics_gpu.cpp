@@ -202,6 +202,12 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
                                      const bool launch_room_needed)
     : device_(device),
       queue_(queue),
+      split_settings_(PhotonSplitSettings::from_env()),
+      split_(device, "photon_split", MEM_READ_WRITE),
+      split_events_(device, "photon_split_events", MEM_READ_WRITE),
+      split_children_(device, "photon_split_children", MEM_READ_WRITE),
+      split_left_(device, "photon_split_left", MEM_READ_WRITE),
+      split_sort_(device, "photon_split_sort"),
       emit_(device, "photon_emit", MEM_READ_ONLY),
       light_ids_(device, "photon_light_ids", MEM_READ_ONLY),
       light_cdf_(device, "photon_light_cdf", MEM_READ_ONLY),
@@ -1717,7 +1723,8 @@ void PhotonCausticsGPU::guide_finish_map(KernelPhotonMap &map,
   if (counted) {
     guide.counted = true;
     guide.num_paths = pending_guide_paths_;
-    guide.num_stored = num_photons;
+    /* M3.13.T3-D: Guiding estimates yield from parents alone. */
+    guide.num_stored = split_settings_.enabled ? split_log_.num_parent_records : num_photons;
     guide.emitted = pending_guide_emitted_;
   }
 }
@@ -1835,6 +1842,7 @@ device_ptr PhotonCausticsGPU::sort_batch_paths(const uint path_offset,
     batch.sort_keys = (uint *)path_sort_keys_.device_pointer;
     batch.perm = nullptr;
     batch.guide_words = nullptr;
+    batch.split = nullptr;
     queue_->copy_to_device(batch_);
     {
       device_ptr d_null = 0;
@@ -1917,6 +1925,12 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     return batch_cancelled_;
   };
   KernelPhotonBatch &batch = *batch_.data();
+  const bool split = split_settings_.enabled;
+  const bool parent = split && !split_child_;
+  /* A split pass is a group of one. Use the fast path's scan and scatter where
+   * possible. A short output still needs sorted keys for batch_paths_fitting(). */
+  const bool fast = parent && !getenv("CYCLES_PHOTON_GPU_SYNC") &&
+                    size_t(num_paths) <= path_counts_.data_size;
   uint num_batch = 0;
   device_ptr d_perm = 0;
   for (int attempt = 0;; attempt++) {
@@ -1933,7 +1947,9 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     if (attempt == 0) {
       /* The sorted megakernel: the batch's paths in the order of their emission keys. A batch
        * traced again keeps its order. */
-      d_perm = sort_batch_paths(path_offset, num_paths, 0, 0);
+      if (!split_child_) {
+        d_perm = sort_batch_paths(path_offset, num_paths, 0, 0);
+      }
     }
 
     batch.photons = (KernelPhotonGPU *)batch_photons_.device_pointer;
@@ -1950,6 +1966,21 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     batch.perm = (const uint *)d_perm;
     /* Guiding: a counted pass's paths leave their words (trace_pass()). */
     batch.guide_words = pass_guide_ ? (uint *)path_words_.device_pointer : nullptr;
+    batch.split = nullptr;
+    if (split) {
+      KernelPhotonSplit &s = *split_.data();
+      s.mode = parent ? PHOTON_SPLIT_PARENT : PHOTON_SPLIT_CHILD;
+      s.capacity = uint(split_events_.size());
+      s.events = (PhotonSplitEvent *)split_events_.device_pointer;
+      if (parent && s.left) {
+        queue_->zero_to_device(split_left_);
+      }
+      if (fast) {
+        batch.path_counts = (uint *)path_counts_.device_pointer;
+      }
+      queue_->copy_to_device(split_);
+      batch.split = (KernelPhotonSplit *)split_.device_pointer;
+    }
     queue_->copy_to_device(batch_);
     queue_->zero_to_device(counters_);
 
@@ -2009,6 +2040,24 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       }
       continue;
     }
+    if (split_child_ && counters[PHOTON_SPLIT_MISMATCH]) {
+      device_->set_error("Caustic photons: split prefix mismatch");
+      return false;
+    }
+    if (parent && counters[PHOTON_SPLIT_EVENTS] > split_events_.size()) {
+      const size_t want = counters[PHOTON_SPLIT_EVENTS];
+      if (!device_has_memory((want - split_events_.size()) * sizeof(PhotonSplitEvent))) {
+        r_output_full = true;
+        return true;
+      }
+      split_events_.alloc(want);
+      queue_->zero_to_device(split_events_);
+      stats.num_retraced++;
+      if (retry_cancelled()) {
+        return true;
+      }
+      continue;
+    }
     num_batch = counters[PHOTON_GPU_COUNTER_STORED];
     if (num_batch > batch_capacity_) {
       /* The batch stored more photons than its output holds: grow it and trace the batch again,
@@ -2037,7 +2086,40 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     break;
   }
   r_num_stored = num_batch;
+  const uint events = parent ? counters_.data()[PHOTON_SPLIT_EVENTS] : 0;
+  if (parent && split_.data()->left) {
+    split_left_.copy_from_device();
+    const uint *left = split_left_.data();
+    split_log_.left_inside += left[0];
+    split_log_.left_light += left[1];
+    split_log_.left_later += left[2];
+    split_log_.left_volume += left[3];
+    split_log_.left_translucent += left[4];
+  }
+  if (fast && num_batch && out_base + num_batch <= split_limit_) {
+    device_ptr offsets = path_offsets_.device_pointer;
+    scan(path_counts_.device_pointer, offsets, num_paths);
+    device_ptr records = batch_photons_.device_pointer;
+    device_ptr keys = batch_keys_.device_pointer;
+    device_ptr counts = counters_.device_pointer;
+    device_ptr out = pass_photons_.device_pointer + out_base * sizeof(KernelPhotonGPU);
+    int paths = num_paths;
+    const DeviceKernelArguments args(
+        &records, &keys, &counts, &num_batch, &offsets, &out, &num_batch, &paths);
+    queue_->enqueue(DEVICE_KERNEL_PHOTON_PATH_SCATTER, int(num_batch), args);
+    if (pass_guide_) {
+      device_ptr words = path_words_.device_pointer;
+      device_ptr dst = pass_words_.device_pointer + out_base * sizeof(uint);
+      const DeviceKernelArguments word_args(
+          &keys, &counts, &num_batch, &words, &offsets, &dst, &num_batch, &paths);
+      queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_WORDS, int(num_batch), word_args);
+    }
+    return split_collect(events, out_base, num_batch, offsets);
+  }
   if (num_batch == 0) {
+    if (events) {
+      return split_collect(events, out_base, 0, 0);
+    }
     return !device_->have_error();
   }
 
@@ -2076,6 +2158,9 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       queue_->enqueue(DEVICE_KERNEL_PHOTON_GUIDE_WORDS, num, words_args);
     }
   }
+  if (events) {
+    return split_collect(events, out_base, num_batch, 0);
+  }
   return !device_->have_error();
 }
 
@@ -2097,6 +2182,169 @@ int PhotonCausticsGPU::batch_paths_fitting(const size_t room, size_t &r_num_kept
   }
   r_num_kept = kept;
   return int(path);
+}
+
+/* M3.13.T3-D: use the split raygen for the short event operations too, so the four
+ * original modules and the camera kernels have no split code in their call graphs. */
+void PhotonCausticsGPU::split_launch(const PhotonSplitLaunch mode, const int n)
+{
+  split_.data()->mode = mode;
+  queue_->copy_to_device(split_);
+  device_ptr null_ptr = 0;
+  const DeviceKernelArguments args(&null_ptr);
+  queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, n, args);
+}
+
+bool PhotonCausticsGPU::split_collect(const uint count,
+                                      const size_t base,
+                                      const uint stored,
+                                      const device_ptr offsets)
+{
+  if (count == 0) {
+    return !device_->have_error();
+  }
+  KernelPhotonSplit &s = *split_.data();
+  s.base = uint(base);
+  s.stored = stored;
+  s.order = (uint *)offsets;
+  split_launch(PHOTON_SPLIT_LOCATE, int(count));
+  if (!queue_->synchronize()) {
+    return false;
+  }
+  split_events_.copy_from_device(0, 1, count);
+  auto &events = split_log_.events;
+  events.insert(events.end(), split_events_.data(), split_events_.data() + count);
+  return !device_->have_error();
+}
+
+/* M3.13.T3-D: close the pass before the next pass reads its sums. No lag, even
+ * when several maps are rendered together. The host supplies q, never N. */
+bool PhotonCausticsGPU::split_plan()
+{
+  PhotonSplitPassLog &log = split_log_;
+  auto &events = log.events;
+  std::sort(
+      events.begin(), events.end(), [](const auto &a, const auto &b) { return a.path < b.path; });
+  while (!events.empty() && events.back().path >= log.paths_kept) {
+    events.pop_back();
+  }
+  log.num_events = int(events.size());
+  log.budget = photon_split_budget(split_settings_, log.num_paths);
+  if (events.empty()) {
+    return true;
+  }
+  if (split_settings_.plan_cross_pass) {
+    log.plan_q = split_history_.plan_q(log.pass);
+  }
+  for (PhotonSplitEvent &e : events) {
+    if (log.plan_q.enabled) {
+      e.q = log.plan_q.q(e.light, e.caster, &e.q_neutral);
+      log.num_q_neutral += int(e.q_neutral);
+    }
+    e.n_plan_want = split_settings_.force_n ? split_settings_.force_n : e.n_want;
+  }
+
+  const size_t n = events.size();
+  if (split_events_.size() < n) {
+    split_events_.alloc(n);
+  }
+  std::copy(events.begin(), events.end(), split_events_.data());
+  queue_->copy_to_device(split_events_);
+  split_sort_.alloc_to_device(4 * n, false);
+  const device_ptr keys = split_sort_.device_pointer;
+  const size_t stride = n * sizeof(uint);
+  KernelPhotonSplit &s = *split_.data();
+  s.events = (PhotonSplitEvent *)split_events_.device_pointer;
+  s.count = uint(n);
+  s.keys = (uint *)keys;
+  s.order = (uint *)(keys + stride);
+  s.budget = uint(log.budget);
+  s.cross_pass = log.plan_q.enabled;
+  s.records = (void *)pass_photons_.device_pointer;
+  s.words = pass_guide_ ? (uint *)pass_words_.device_pointer : nullptr;
+  split_launch(PHOTON_SPLIT_KEYS, int(n));
+  sort_pairs(keys, keys + stride, keys + 2 * stride, keys + 3 * stride, int(n), 32);
+  split_launch(PHOTON_SPLIT_PLAN, 1);
+  split_launch(PHOTON_SPLIT_SCALE, int(n));
+  if (!queue_->synchronize()) {
+    return false;
+  }
+  split_events_.copy_from_device(0, 1, n);
+  std::copy_n(split_events_.data(), n, events.begin());
+  for (int i = 0; i < log.num_events; i++) {
+    const PhotonSplitEvent &e = events[i];
+    if (e.n > 1) {
+      log.num_split++;
+      log.planned += e.n;
+      for (uint j = 1; j < e.n; j++) {
+        PhotonSplitChild child;
+        child.event = i;
+        child.child = int(j);
+        log.children.push_back(child);
+      }
+    }
+    else if (e.n_plan_want > PHOTON_SPLIT_N_MAX) {
+      log.num_too_heavy++;
+    }
+    else if (e.n_plan_want > 1) {
+      log.num_budget_cut++;
+    }
+  }
+  return !device_->have_error();
+}
+
+bool PhotonCausticsGPU::split_trace_children(int batch_paths,
+                                             size_t &stored,
+                                             PhotonPassGPUStats &stats)
+{
+  PhotonSplitPassLog &log = split_log_;
+  const int n = int(log.children.size());
+  if (!n) {
+    return true;
+  }
+  const double start = time_dt();
+  if (split_children_.size() < size_t(n)) {
+    split_children_.alloc(n);
+  }
+  std::copy(log.children.begin(), log.children.end(), split_children_.data());
+  queue_->copy_to_device(split_children_);
+  split_.data()->children = (PhotonSplitChild *)split_children_.device_pointer;
+  for (int offset = 0; offset < n;) {
+    if (cancel_check_ && cancel_check_->requested(time_dt(), "GPU split children")) {
+      stats.cancelled = true;
+      return true;
+    }
+    const int work = min(batch_paths, n - offset);
+    bool full = false;
+    size_t records = 0;
+    split_child_ = true;
+    const bool ok = trace_batch(uint(offset), work, stored, stats, records, full);
+    split_child_ = false;
+    if (!ok || batch_cancelled_) {
+      stats.cancelled = batch_cancelled_;
+      return ok;
+    }
+    if (full) {
+      batch_paths = max(batch_paths / 2, PHOTON_GPU_MIN_BATCH_PATHS);
+      stats.num_retraced++;
+      continue;
+    }
+    stored += records;
+    offset += work;
+  }
+  if (!queue_->synchronize()) {
+    return false;
+  }
+  split_children_.copy_from_device(0, 1, n);
+  std::copy_n(split_children_.data(), n, log.children.begin());
+  for (const PhotonSplitChild &child : log.children) {
+    log.num_fallback += child.fallback;
+    log.num_mismatch += child.mismatch || child.prefix_count_mismatch;
+  }
+  log.num_children = n;
+  log.num_child_records = stored - log.num_parent_records;
+  log.time_children = time_dt() - start;
+  return !device_->have_error();
 }
 
 bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
@@ -2305,7 +2553,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     trace_pointers_set_ = true;
   }
 
-  if (max_stored == 0 && !cache && trace_pass_fast(num_paths, max_batch_paths, stats)) {
+  /* M3.13.T3-D: the next plan needs this pass's history. Keep the fast scatter,
+   * but finish the trace of one pass at a time, before the next emission. */
+  const bool split = split_settings_.enabled;
+  if (!split && max_stored == 0 && !cache && trace_pass_fast(num_paths, max_batch_paths, stats)) {
     return !device_->have_error();
   }
   /* A synchronous pass: the deferred passes go first (their grids then don't wait for it). */
@@ -2352,12 +2603,46 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   };
   size_t num_stored = 0;
   int num_growths = 0;
+  int path_end = num_paths;
+  size_t family_limit = 0;
+  vector<PhotonSplitEvent> fitted;
+  if (split) {
+    split_.alloc(1);
+    KernelPhotonSplit &s = *split_.data();
+    s = {};
+    s.guide_unsplit = split_settings_.guide_unsplit;
+    if (!split_settings_.log_prefix.empty()) {
+      split_left_.alloc(5);
+      queue_->zero_to_device(split_left_);
+      s.left = (uint *)split_left_.device_pointer;
+    }
+    if (!split_events_.size()) {
+      split_events_.alloc(std::clamp(size_t(num_paths) / 64, size_t(1024), size_t(65536)));
+      queue_->zero_to_device(split_events_);
+    }
+    const size_t count = std::min(size_t(batch_paths), size_t(PHOTON_GPU_FAST_MAX_PATHS));
+    if (!getenv("CYCLES_PHOTON_GPU_SYNC") && path_counts_.data_size < count &&
+        device_has_memory(2 * count * sizeof(uint)))
+    {
+      path_counts_.alloc_to_device(count, false);
+      path_offsets_.alloc_to_device(count, false);
+    }
+  }
   for (bool done = false; !done;) {
+    if (split) {
+      split_limit_ = limit;
+      if (!family_limit) {
+        split_log_ = PhotonSplitPassLog();
+        split_log_.pass = int(emit.pass);
+        split_log_.seed = emit.seed;
+        split_log_.num_paths = num_paths;
+      }
+    }
     done = true;
     num_stored = 0;
     stats.num_capped = 0;
     stats.num_dropped = 0;
-    stats.paths_kept = num_paths;
+    stats.paths_kept = path_end;
     if (pass_guide_) {
       /* Guiding: the words' arrays follow the pass arrays, which this attempt may have grown; the
        * paths emitted are counted per attempt of the whole pass. */
@@ -2366,7 +2651,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
         queue_->zero_to_device(guide_emitted_sync_);
       }
     }
-    for (int offset = 0; offset < num_paths;) {
+    for (int offset = 0; offset < path_end;) {
       /* A check before each batch, also before one traced again (the photon arrays or the
        * batch output grown). */
       if (cancelled(span_what)) {
@@ -2374,7 +2659,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       }
       span_what = "GPU trace chunk";
       /* The first launch on grown pass arrays traces few paths (PHOTON_GPU_SETTLE_PATHS). */
-      const int work = min(num_paths - offset,
+      const int work = min(path_end - offset,
                            growth_unsettled_ ? min(batch_paths, PHOTON_GPU_SETTLE_PATHS) :
                                                batch_paths);
       size_t batch_stored = 0;
@@ -2426,7 +2711,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       const double projected = double(num_stored + batch_stored) * double(num_paths) /
                                double(offset + work);
       size_t capacity = std::min(size_t(projected * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
-      const bool may_grow = max_stored == 0 && !beam_limited &&
+      const bool may_grow = !family_limit && max_stored == 0 && !beam_limited &&
                             num_growths < PHOTON_GPU_MAX_GROWTHS;
       if (may_grow && growth_ceiling_ != 0) {
         /* The arrays had to shrink back in this render: growing past that again would only take
@@ -2494,6 +2779,74 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       stats.num_dropped += size_t(std::max(projected - double(kept), 0.0));
       num_stored = kept;
       break;
+    }
+    if (split && done) {
+      PhotonSplitPassLog &log = split_log_;
+      log.time_parents = time_dt() - trace_start;
+      log.num_parent_records = num_stored;
+      log.paths_kept = stats.paths_kept;
+      if (!family_limit) {
+        log.num_parent_paths = stats.paths_kept;
+        if (!split_plan()) {
+          return false;
+        }
+      }
+      else {
+        /* The retrace only compacts the chosen prefix. Keep the original N, ordinal
+         * and history, including sums of parents beyond the family boundary. */
+        log.events = std::move(fitted);
+        int n = 0;
+        for (PhotonSplitEvent &e : log.events) {
+          e.kept = e.path < stats.paths_kept;
+          n += int(e.kept);
+          log.num_families_dropped += !e.kept && e.n > 1;
+        }
+        log.children.erase(std::remove_if(log.children.begin(),
+                                          log.children.end(),
+                                          [n](const auto &c) { return c.event >= n; }),
+                           log.children.end());
+        log.num_children = log.num_child_records = log.num_fallback = 0;
+        if (n) {
+          std::copy_n(log.events.data(), n, split_events_.data());
+          queue_->copy_to_device(split_events_);
+          split_launch(PHOTON_SPLIT_SCALE, n);
+        }
+      }
+      if (!split_trace_children(batch_paths, num_stored, stats)) {
+        return false;
+      }
+      if (stats.cancelled) {
+        abandon();
+        return true;
+      }
+      if (family_limit) {
+        stats.num_dropped += family_limit - num_stored;
+      }
+      else if (num_stored > limit) {
+        /* M3.13.T3-D: charge each family to its parent. Stop before the first
+         * family that cannot fit, reserving room for all earlier children. Where
+         * ordinary paths fill the gap, batch_paths_fitting finds their boundary. */
+        family_limit = num_stored;
+        size_t reserved = 0;
+        size_t j = 0;
+        path_end = stats.paths_kept;
+        for (int i = 0; i < log.num_events; i++) {
+          const PhotonSplitEvent &e = log.events[i];
+          size_t family = 0;
+          while (j < log.children.size() && log.children[j].event == i) {
+            family += log.children[j++].num_records;
+          }
+          if (e.first_record + e.num_records + reserved + family > limit) {
+            path_end = e.path;
+            break;
+          }
+          reserved += family;
+        }
+        limit -= reserved;
+        fitted = std::move(log.events);
+        stats.num_retraced++;
+        done = false;
+      }
     }
   }
   if (pass_guide_) {
@@ -2752,6 +3105,7 @@ void PhotonCausticsGPU::flush_group()
   batch.sort_layout = 0;
   batch.sort_keys = nullptr;
   batch.perm = (const uint *)d_perm;
+  batch.split = nullptr;
   batch.guide_words = group_guide_ ? (uint *)path_words_.device_pointer : nullptr;
   queue_->copy_to_device(batch_);
   {
@@ -3051,6 +3405,7 @@ void PhotonCausticsGPU::begin_maps()
 void PhotonCausticsGPU::cache_clear()
 {
   cache_.clear();
+  split_history_.clear();
   cache_max_ = 0;
   cache_photons_used_ = 0;
   cache_cells_used_ = 0;
@@ -3562,6 +3917,9 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   maps_.data()[num_maps_] = map;
   num_maps_++;
   stats.num_paths = 0;
+  if (split_settings_.enabled) {
+    split_history_.set_pass(int(emit.pass), entry->split_sums);
+  }
   stats.num_stored = entry->num_surface + entry->num_volume;
   stats.num_volume = entry->num_volume_stored;
   stats.num_volume_pass = entry->num_volume_pass;
@@ -4533,6 +4891,9 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     entry.num_volume = num_beam;
     entry.num_volume_stored = num_volume;
     entry.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
+    if (split_settings_.enabled) {
+      entry.split_sums = photon_split_pass_sums(split_log_.events);
+    }
     cache_.push_back(entry);
     LOG_DEBUG << "Caustic photons (GPU): pass " << entry.pass << " kept in the map cache ("
               << cache_.size() << " of " << cache_max_ << " maps, " << num_surface
@@ -4548,6 +4909,12 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   stats.num_volume = num_volume;
   /* The volume budget's count: the whole pass's (M3.5.GF, gate review B-m2). */
   stats.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
+  /* Commit history and log only when the map fits. A retrace replaces the attempt. */
+  if (split_settings_.enabled && pending_emit_.num_lights > 0) {
+    split_history_.set_pass(int(pending_emit_.pass), photon_split_pass_sums(split_log_.events));
+    split_log_.time_build = stats.build_time;
+    photon_split_write_log(split_settings_.log_prefix, split_log_);
+  }
   if (num_beam > 0 && getenv("CYCLES_PHOTON_BEAM_CHECK")) {
     check_volume_accel(map);
   }
@@ -4783,7 +5150,9 @@ void PhotonCausticsGPU::pending_surface_positions(const size_t max_surface,
                                                   vector<float3> &r_positions)
 {
   r_positions.clear();
-  const size_t num_records = has_pending_ ? std::min(pending_photons_, max_records) : 0;
+  const size_t parents = split_settings_.enabled ? split_log_.num_parent_records :
+                                                   pending_photons_;
+  const size_t num_records = has_pending_ ? std::min(parents, max_records) : 0;
   if (num_records == 0 || max_surface == 0) {
     return;
   }

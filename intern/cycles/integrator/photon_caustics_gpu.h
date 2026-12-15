@@ -7,6 +7,7 @@
 #include "device/memory.h"
 
 #include "integrator/photon_caustics.h"
+#include "integrator/photon_split.h"
 
 #include "util/unique_ptr.h"
 #include "util/vector.h"
@@ -438,6 +439,23 @@ class PhotonCausticsGPU {
   Device *device_;
   DeviceQueue *queue_;
 
+  /* M3.13.T3-D: only metadata crosses the bus between trace phases. The maps, the
+   * priority sort and scan, and both sets of photon records stay on the device. */
+  PhotonSplitSettings split_settings_;
+  PhotonSplitHistory split_history_;
+  PhotonSplitPassLog split_log_;
+  device_vector<KernelPhotonSplit> split_;
+  device_vector<PhotonSplitEvent> split_events_;
+  device_vector<PhotonSplitChild> split_children_;
+  device_vector<uint> split_left_;
+  device_only_memory<uint> split_sort_;
+  bool split_child_ = false;
+  size_t split_limit_ = 0;
+  void split_launch(PhotonSplitLaunch mode, int n);
+  bool split_collect(uint count, size_t base, uint stored, device_ptr offsets);
+  bool split_plan();
+  bool split_trace_children(int batch_paths, size_t &stored, PhotonPassGPUStats &stats);
+
   /* Emission parameters and the emitter arrays they point to. */
   device_vector<KernelPhotonEmit> emit_;
   device_vector<int> light_ids_;
@@ -777,6 +795,7 @@ class PhotonCausticsGPU {
    * memory, the radius it was built for, its photons, and the volume photons the pass stored (for
    * the volume budget, also when the map has none of them). */
   struct CachedMap {
+    vector<PhotonSplitGroupSums> split_sums;
     uint pass = 0;
     uint seed = 0;
     int num_paths = 0;
