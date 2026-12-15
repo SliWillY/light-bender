@@ -6671,22 +6671,6 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     const bool delta_weight = (label & LABEL_SINGULAR) || sharp;
     /* The sharp lobe's closure index, before sd is shaded again (photon_sharp_camera_weight()). */
     const int sharp_index = sharp ? int(sc - sd.closure) : -1;
-#ifdef __PHOTON_SPLIT__
-    /* M3.13.T3-D: a parent's event, at its first scattering vertex. */
-    photon_split_surface_sample(photon_split_path,
-                                kg,
-                                &sd,
-                                emit,
-                                &light,
-                                light_index,
-                                step,
-                                scattered,
-                                label,
-                                delta_weight,
-                                wo,
-                                throughput,
-                                num_stored);
-#endif
 #ifdef __PHOTON_CLASS_RULE__
     /* M3.11.T1: a broad vertex (KernelPhoton::caustic_direct), by what the photon sampled: a
      * diffuse closure (a subsurface one is diffuse here, photon_bssrdf_to_diffuse()) or a rough
@@ -6761,6 +6745,22 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         power *= light_eval;
       }
     }
+#ifdef __PHOTON_SPLIT__
+    /* M3.13.T3-D review item 5: only connected lights compete for the budget. */
+    photon_split_surface_sample(photon_split_path,
+                                kg,
+                                &sd,
+                                emit,
+                                &light,
+                                light_index,
+                                step,
+                                scattered,
+                                label,
+                                delta_weight,
+                                wo,
+                                throughput,
+                                num_stored);
+#endif
     /* The kinds that can carry the light from here toward wi, and whether some are missing: on
      * the light segment light sampling's shadow ray counts too. A transparent crossing keeps the
      * ray's kind. */
@@ -7032,7 +7032,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* M3.13.T3-D review item 2: both sides of this vertex use the same shading
      * seed and wavelength. Only the continuation takes the child's stream. */
     if (switch_stream) {
-      photon_index = photon_split_child_index(photon_split_path->ordinal, photon_split_path->child);
+      photon_index = photon_split_child_index(photon_split_path->ordinal,
+                                              photon_split_path->child);
       if (!spectral) {
         rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
       }
