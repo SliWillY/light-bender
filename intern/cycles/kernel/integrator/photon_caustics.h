@@ -1518,6 +1518,14 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
     return;
   }
 
+  /* M3.13.T2: a neighbour inside the radius can supply photons even when this object
+   * stores none. Check the camera hit (also a subsurface exit) before either gather. */
+  if ((kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_SELECTED) &&
+      (sd->object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))
+  {
+    return;
+  }
+
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   /* The copy of a camera path that renders the Shadow Catcher pass sees only shadow catcher
    * objects (SHADOW_CATCHER_PATH_VISIBILITY), so in stock it gets no caustics of other objects.
@@ -2058,6 +2066,27 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
 #  endif
 }
 
+/* M3.13.T2: match photon_volume_stack_receives() on the camera stack. A beam can reach
+ * records across a volume boundary. The world has no object to opt out. */
+ccl_device_inline bool photon_camera_volume_stack_receives(KernelGlobals kg,
+                                                           ConstIntegratorState state)
+{
+  if (!(kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_SELECTED)) {
+    return true;
+  }
+  for (int i = 0;; i++) {
+    const VolumeStack entry = integrator_state_read_volume_stack(state, i);
+    if (entry.shader == SHADER_NONE) {
+      return true;
+    }
+    if (entry.object != OBJECT_NONE &&
+        (kernel_data_fetch(object_flag, entry.object) & SD_OBJECT_PHOTON_NO_RECEIVE))
+    {
+      return false;
+    }
+  }
+}
+
 /* The beam estimate on a camera segment through a homogeneous medium that scatters (from
  * volume_integrate_homogeneous(), before the segment is sampled), on paths with no diffuse bounce
  * and no scatter in such a medium before it, written as integrate_surface_photon_gather() writes.
@@ -2100,7 +2129,7 @@ ccl_device_noinline void integrate_volume_photon_gather(KernelGlobals kg,
   /* The path survived Russian roulette to get here; stock divides its throughput by that
    * probability where it scatters next (volume_integrate_event()). */
   const float continuation_probability = INTEGRATOR_STATE(state, path, continuation_probability);
-  if (!(continuation_probability > 0.0f)) {
+  if (!(continuation_probability > 0.0f) || !photon_camera_volume_stack_receives(kg, state)) {
     return;
   }
 

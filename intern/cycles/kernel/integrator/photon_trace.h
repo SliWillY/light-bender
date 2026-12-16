@@ -5213,7 +5213,9 @@ ccl_device_noinline void integrate_volume_photon_gather_heterogeneous(
   }
   /* Volumes that can't scatter (PHOTON_SHADER_VOLUME_SCATTER, told from their shader graphs on the
    * host) scatter no photon light toward the camera: no walk. */
-  if (!photon_camera_volume_stack_can_scatter(kg, state)) {
+  if (!photon_camera_volume_stack_can_scatter(kg, state) ||
+      !photon_camera_volume_stack_receives(kg, state))
+  {
     return;
   }
   /* The part of the segment within r of the volume photons. */
