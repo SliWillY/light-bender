@@ -210,6 +210,13 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 #  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
       break;
     case DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE:
+      /* Light Bender (D63), M3.13.T3-D: the split trace handles both kinds of emission.
+       * After pass eight the original pair can take over, including for grouped passes. */
+      if (optix_device->photon_split_kernel) {
+        pipeline = optix_device->pipelines[PIP_PHOTON_TRACE_SPLIT];
+        sbt_params.raygenRecord = sbt_data_ptr + PG_RGEN_PHOTON_TRACE_SPLIT * sizeof(SbtRecord);
+        break;
+      }
       /* Guiding: a pass emitted without it is traced by the module without its code
        * (OptiXDevice::photon_plain_kernels). */
       if (optix_device->photon_plain_kernels) {

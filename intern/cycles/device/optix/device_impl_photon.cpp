@@ -65,7 +65,7 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
    * ("photon_guide_kernels"). Not under CYCLES_PHOTON_GUIDE_MODULES=1, which keeps every pass of
    * every render in the guided pair. */
   use.split = use.photons && (kernel_features & KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT);
-  use.plain = use.guide && !guide_only && !use.split;
+  use.plain = use.guide && !guide_only;
   if (use.photons && !use.guide) {
     use.guide = guide_only;
   }
@@ -76,6 +76,11 @@ OptiXDevice::PhotonModuleUse OptiXDevice::photon_module_use(const uint64_t kerne
 
 void OptiXDevice::photon_modules_destroy()
 {
+  if (photon_split_module != nullptr) {
+    optixModuleDestroy(photon_split_module);
+    photon_split_module = nullptr;
+  }
+  photon_split_kernel = false;
   if (photon_module != nullptr) {
     optixModuleDestroy(photon_module);
     photon_module = nullptr;
@@ -109,15 +114,21 @@ bool OptiXDevice::photon_modules_read(
     const std::function<bool(const string &, string &)> &load_optional_module,
     PhotonModuleLoad &load)
 {
-  if (use.module && !load_optional_module(use.split ? "kernel_optix_photon_split" :
-                                          use.guide ? "kernel_optix_photon_guide" :
-                                                      "kernel_optix_photon",
-                                          load.ptx_data))
+  /* M3.13.T3-D: once the split stands down even unused replay code costs trace time.
+   * Keep the original modules and add only the split trace the scene needs. */
+  if (use.split && !load_optional_module(use.full ? "kernel_optix_photon_split" :
+                                                    "kernel_optix_photon_lean_split",
+                                         load.split_ptx_data))
   {
     return false;
   }
-  if (use.lean_module && !load_optional_module(use.split ? "kernel_optix_photon_lean_split" :
-                                               use.guide ? "kernel_optix_photon_lean_guide" :
+  if (use.module &&
+      !load_optional_module(use.guide ? "kernel_optix_photon_guide" : "kernel_optix_photon",
+                            load.ptx_data))
+  {
+    return false;
+  }
+  if (use.lean_module && !load_optional_module(use.guide ? "kernel_optix_photon_lean_guide" :
                                                            "kernel_optix_photon_lean",
                                                load.lean_ptx_data))
   {
@@ -155,6 +166,10 @@ void OptiXDevice::photon_modules_create(const PhotonModuleUse &use,
     LOG_INFO << "OptiX: photon modules with at most " << load.module_options.maxRegisterCount
              << " registers (CYCLES_PHOTON_OPTIX_MAX_REGISTERS)";
   }
+  if (use.split) {
+    create_optix_module(
+        pool, load.module_options, load.split_ptx_data, photon_split_module, load.split_result);
+  }
   if (use.module) {
     create_optix_module(pool, load.module_options, load.ptx_data, photon_module, load.result);
   }
@@ -181,6 +196,11 @@ void OptiXDevice::photon_modules_create(const PhotonModuleUse &use,
 
 bool OptiXDevice::photon_modules_created(const PhotonModuleLoad &load)
 {
+  if (load.split_result != OPTIX_SUCCESS) {
+    set_error(string_printf("Failed to load OptiX photon split kernel (%s)",
+                            optixGetErrorName(load.split_result)));
+    return false;
+  }
   if (load.result != OPTIX_SUCCESS || load.lean_result != OPTIX_SUCCESS ||
       load.volume_result != OPTIX_SUCCESS || load.plain_result != OPTIX_SUCCESS ||
       load.lean_plain_result != OPTIX_SUCCESS)
@@ -207,6 +227,10 @@ void OptiXDevice::photon_program_groups(const PhotonModuleUse &use,
                                                                  photon_lean_module;
     group_descs[PG_RGEN_PHOTON_TRACE].raygen.entryFunctionName =
         "__raygen__kernel_optix_integrator_photon_trace";
+    if (use.split) {
+      group_descs[PG_RGEN_PHOTON_TRACE_SPLIT] = group_descs[PG_RGEN_PHOTON_TRACE];
+      group_descs[PG_RGEN_PHOTON_TRACE_SPLIT].raygen.module = photon_split_module;
+    }
     if (use_shader_raytrace) {
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
       group_descs[PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON].raygen.module = photon_module;
@@ -266,17 +290,20 @@ bool OptiXDevice::photon_pipelines_create(
    * that module's direct callables for those nodes; other surface shading with the gather is a
    * CUDA kernel of the photon binary. */
   for (const int pipeline : {int(PIP_PHOTON_TRACE),
+                             int(PIP_PHOTON_TRACE_SPLIT),
                              int(PIP_PHOTON_SHADE),
                              int(PIP_PHOTON_TRACE_PLAIN),
                              int(PIP_PHOTON_SHADE_PLAIN)})
   {
     /* Guiding: the two again from the modules without its code (photon_module_use()). */
     const bool plain = (pipeline == PIP_PHOTON_TRACE_PLAIN || pipeline == PIP_PHOTON_SHADE_PLAIN);
-    const bool trace = (pipeline == PIP_PHOTON_TRACE || pipeline == PIP_PHOTON_TRACE_PLAIN);
-    const int raygen = trace ? (plain ? PG_RGEN_PHOTON_TRACE_PLAIN : PG_RGEN_PHOTON_TRACE) :
+    const bool split = pipeline == PIP_PHOTON_TRACE_SPLIT;
+    const bool trace = split || pipeline == PIP_PHOTON_TRACE || pipeline == PIP_PHOTON_TRACE_PLAIN;
+    const int raygen = split ? PG_RGEN_PHOTON_TRACE_SPLIT :
+                       trace ? (plain ? PG_RGEN_PHOTON_TRACE_PLAIN : PG_RGEN_PHOTON_TRACE) :
                                (plain ? PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN :
                                         PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON);
-    if ((!trace && !use_shader_raytrace) || (plain && !use.plain)) {
+    if ((!trace && !use_shader_raytrace) || (plain && !use.plain) || (split && !use.split)) {
       continue;
     }
     vector<OptixProgramGroup> pipeline_groups;
@@ -309,7 +336,9 @@ bool OptiXDevice::photon_pipelines_create(
                << (use.full ? "full shader data (the scene's shaders have more than " :
                               "lean shader data (the scene's shaders have at most ")
                << PHOTON_GPU_LEAN_MAX_CLOSURE << " closures)"
-               << ((use.guide && !plain) ? ", the guided module" : "")
+               << (split                 ? ", the split module" :
+                   (use.guide && !plain) ? ", the guided module" :
+                                           "")
                << (plain ? ", the module without Guiding for the passes emitted without it" : "")
                << ", continuation stack " << css << " bytes";
     }
@@ -367,6 +396,7 @@ bool OptiXDevice::photon_pipelines_create(
    * the other (photon_const_copy_to()). */
   photon_has_plain_kernels = use.plain;
   photon_plain_kernels = false;
+  photon_split_kernel = use.split;
   /* No photon map, emission or batch until PhotonCausticsGPU sets them, once: they keep their
    * values when the kernels load again (in the viewport). */
   if (!photon_launch_params_set) {
@@ -421,6 +451,12 @@ bool OptiXDevice::photon_const_copy_to(const char *name, void *host, const size_
                            "with Guiding's code from here")
                << ", switched in " << (time_dt() - start) * 1e3 << " ms";
     }
+    return true;
+  }
+  /* M3.13.T3-D: select the trace on the host, leaving launches already queued alone. */
+  if (strcmp(name, "photon_split_kernel") == 0) {
+    photon_split_kernel = photon_split_module && size == sizeof(int) &&
+                          *static_cast<const int *>(host) != 0;
     return true;
   }
   /* Caustic photon pass: device pointers for kernel_photon.cu, the photon maps also for the CUDA

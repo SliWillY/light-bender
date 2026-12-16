@@ -56,6 +56,8 @@ enum {
   /* Guiding: the first two from the modules without its code (PIP_PHOTON_TRACE_PLAIN). */
   PG_RGEN_PHOTON_TRACE_PLAIN,
   PG_RGEN_SHADE_SURFACE_RAYTRACE_PHOTON_PLAIN,
+  /* Light Bender (D63), M3.13.T3-D: a separate trace until the split stands down. */
+  PG_RGEN_PHOTON_TRACE_SPLIT,
 #  endif
 
   /* Miss */
@@ -124,6 +126,7 @@ enum {
   PIP_PHOTON_VOLUME,
   PIP_PHOTON_TRACE_PLAIN,
   PIP_PHOTON_SHADE_PLAIN,
+  PIP_PHOTON_TRACE_SPLIT,
   NUM_PIPELINES
 };
 #  else
@@ -148,6 +151,10 @@ class OptiXDevice : public CUDADevice {
    * (kernel_photon_lean.cu), and whether surface shading runs there (load_kernels()). */
   OptixModule photon_module = nullptr;
   OptixModule photon_lean_module = nullptr;
+  /* Light Bender (D63), M3.13.T3-D: only the trace needs a split copy. Keep the
+   * ordinary trace and camera modules available for the rest of the render. */
+  OptixModule photon_split_module = nullptr;
+  bool photon_split_kernel = false;
   bool use_photon_shading = false;
   /* Time slabs (M3.6.T3 item 7): the render call's camera paths start in the CUDA photon binary's
    * camera kernel (PhotonCausticsGPU::use_maps(), photon_const_copy_to()). */
@@ -258,12 +265,14 @@ class OptiXDevice : public CUDADevice {
     string volume_ptx_data;
     string plain_ptx_data;
     string lean_plain_ptx_data;
+    string split_ptx_data;
     OptixModuleCompileOptions module_options = {};
     OptixResult result = OPTIX_SUCCESS;
     OptixResult lean_result = OPTIX_SUCCESS;
     OptixResult volume_result = OPTIX_SUCCESS;
     OptixResult plain_result = OPTIX_SUCCESS;
     OptixResult lean_plain_result = OPTIX_SUCCESS;
+    OptixResult split_result = OPTIX_SUCCESS;
   };
   static PhotonModuleUse photon_module_use(uint64_t kernel_features,
                                            bool use_osl_shading,

@@ -523,6 +523,7 @@ class PhotonCausticsGPU {
   bool pass_guide_kernels_ = false;
   bool group_guide_kernels_ = false;
   void use_guide_kernels(bool guide);
+  void use_split_kernel(bool split);
   bool pending_guide_ = false;
   int pending_guide_paths_ = 0;
   size_t pending_guide_stored_ = 0;

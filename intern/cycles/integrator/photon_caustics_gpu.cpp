@@ -1064,7 +1064,14 @@ void PhotonCausticsGPU::reserve_launch_memory(const bool shade_raytrace, const b
   if (!trace_pointers_set_) {
     device_ptr d_null = 0;
     const DeviceKernelArguments args(&d_null);
-    const size_t free_trace = free_after_launch(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, args);
+    /* M3.13.T3-D: allow for either trace's stack before allocating the states. */
+    use_split_kernel(false);
+    size_t free_trace = free_after_launch(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, args);
+    if (split_settings_.enabled()) {
+      use_split_kernel(true);
+      free_trace = std::min(free_trace,
+                            free_after_launch(DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE, args));
+    }
     room = (free_cuda > free_trace) ? free_cuda - free_trace : 0;
   }
   else {
@@ -1496,6 +1503,14 @@ void PhotonCausticsGPU::use_guide_kernels(const bool guide)
   }
   int use_guide = int(guide);
   device_->const_copy_to("photon_guide_kernels", &use_guide, sizeof(use_guide));
+}
+
+void PhotonCausticsGPU::use_split_kernel(const bool split)
+{
+  if (split_settings_.enabled()) {
+    int use_split = int(split);
+    device_->const_copy_to("photon_split_kernel", &use_split, sizeof(use_split));
+  }
 }
 
 int PhotonCausticsGPU::guide_counted_maps() const
@@ -1939,6 +1954,7 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
   batch_cancelled_ = false;
   /* Guiding: the pass's key launches and trace run the pair it needs. */
   use_guide_kernels(pass_guide_kernels_);
+  use_split_kernel(pending_split_);
   /* A batch traced again (an image cache miss, a larger output): a cancel check between the two
    * launches (M3.VPF); on a cancel the caller abandons the pass. */
   const auto retry_cancelled = [&]() {
@@ -3142,6 +3158,8 @@ void PhotonCausticsGPU::flush_group()
   const int first_map = group_.front().map_index;
   /* Guiding: the group's key launch and trace run the pair its passes need. */
   use_guide_kernels(group_guide_kernels_);
+  /* M3.13.T3-D: a deferred group always traces without splitting. */
+  use_split_kernel(false);
   if (!call_counters_zeroed_) {
     queue_->zero_to_device(call_counters_);
     call_counters_zeroed_ = true;
