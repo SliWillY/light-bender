@@ -2442,6 +2442,9 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     launch_room_released_ = true;
   }
   if (emit.num_lights == 0 || num_paths <= 0 || max_batch_paths <= 0) {
+    if (split_settings_.enabled) {
+      split_log_ = PhotonSplitPassLog();
+    }
     return !device_->have_error();
   }
   stats.num_paths = num_paths;
@@ -4983,6 +4986,10 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.num_volume_photons = uint(num_beam);
   map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)d_volume_out : nullptr;
   guide_finish_map(map, guide_counted, num_photons, num_surface);
+  /* M3.13.T3-D: commit only the plan whose map fits. A retrace replaces the attempt. */
+  if (split_settings_.enabled) {
+    split_history_.set_pass(int(pending_emit_.pass), split_log_.sums());
+  }
   /* A pass to keep whose beam failed was built again into the call's map memory (above), so a map
    * in the cache's memory is always kept: no cache memory is used by a map that isn't. */
   if (to_cache) {
@@ -5003,7 +5010,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     entry.num_volume_stored = num_volume;
     entry.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
     if (split_settings_.enabled) {
-      entry.split_sums = photon_split_pass_sums(split_log_.events);
+      entry.split_sums = split_history_.pass_sums(int(entry.pass));
     }
     cache_.push_back(entry);
     LOG_DEBUG << "Caustic photons (GPU): pass " << entry.pass << " kept in the map cache ("
@@ -5020,9 +5027,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   stats.num_volume = num_volume;
   /* The volume budget's count: the whole pass's (M3.5.GF, gate review B-m2). */
   stats.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
-  /* Commit history and log only when the map fits. A retrace replaces the attempt. */
   if (split_settings_.enabled && pending_emit_.num_lights > 0) {
-    split_history_.set_pass(int(pending_emit_.pass), photon_split_pass_sums(split_log_.events));
     split_log_.time_build = stats.build_time;
     photon_split_write_log(split_settings_.log_prefix, split_log_);
   }

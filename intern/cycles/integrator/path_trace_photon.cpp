@@ -1200,7 +1200,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     if (use_split) {
       /* M3.13.T3-D run 2e: the pass's sums, for the cross-pass plan of the passes after it. */
-      photon_split_history_.set_pass(pass, photon_split_pass_sums(split_log.events));
+      photon_split_history_.set_pass(pass, split_log.sums());
     }
     if (emit.num_lights > 0) {
       traced_paths += trace_paths;

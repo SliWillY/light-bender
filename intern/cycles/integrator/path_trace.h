@@ -291,7 +291,7 @@ class PathTrace {
     size_t num_volume = 0;
     PhotonCausticsHostMap map;
     /* Light Bender (D63), M3.13.T3-D run 2e: the split's sums of the pass (PhotonSplitHistory). */
-    vector<PhotonSplitGroupSums> split_sums;
+    PhotonSplitPassSums split_sums;
   };
   bool photon_cpu_cache_wants(int pass) const;
   const PhotonCPUCachedMap *photon_cpu_cache_find(const KernelPhotonEmit &emit,

@@ -63,23 +63,29 @@ struct PhotonSplitPlanQ {
   float q(int light, int caster, bool *r_neutral) const;
 };
 
+/* M3.13.T3-D: a kept map must tell us how many events the plan split, even if a
+ * memory limit later dropped some families. An empty plan still counts as a pass. */
+struct PhotonSplitPassSums {
+  vector<PhotonSplitGroupSums> groups;
+  int events = 0;
+  int split = 0;
+  bool enabled = false;
+};
+
 /* The sums of earlier passes in this render. Both devices cache the sums with each kept map
  * and restore them in pass order, so a cached prefix gives the same plan as a fresh trace. */
 class PhotonSplitHistory {
  public:
   void clear();
-  void set_pass(int pass, vector<PhotonSplitGroupSums> sums);
+  void set_pass(int pass, PhotonSplitPassSums sums);
   /* The sums of `pass` (empty where not set). */
-  const vector<PhotonSplitGroupSums> &pass_sums(int pass) const;
+  const PhotonSplitPassSums &pass_sums(int pass) const;
   /* The q of `pass` from the sums of passes 1 .. pass - 1. */
   PhotonSplitPlanQ plan_q(int pass) const;
 
  private:
-  vector<vector<PhotonSplitGroupSums>> passes_;
+  vector<PhotonSplitPassSums> passes_;
 };
-
-/* A pass's sums from its events (sorted by light and caster). */
-vector<PhotonSplitGroupSums> photon_split_pass_sums(const vector<PhotonSplitEvent> &events);
 
 /* One traced pass of the split, for the rate log. */
 struct PhotonSplitPassLog {
@@ -129,6 +135,8 @@ struct PhotonSplitPassLog {
   int num_parent_paths = 0;
   vector<PhotonSplitEvent> events;
   vector<PhotonSplitChild> children;
+
+  PhotonSplitPassSums sums() const;
 };
 
 /* The pass's budget of family members (N_want summed over the split events): BUDGET x paths,

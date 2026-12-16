@@ -795,7 +795,7 @@ class PhotonCausticsGPU {
    * memory, the radius it was built for, its photons, and the volume photons the pass stored (for
    * the volume budget, also when the map has none of them). */
   struct CachedMap {
-    vector<PhotonSplitGroupSums> split_sums;
+    PhotonSplitPassSums split_sums;
     uint pass = 0;
     uint seed = 0;
     int num_paths = 0;

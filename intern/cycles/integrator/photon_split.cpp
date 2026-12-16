@@ -80,7 +80,7 @@ void PhotonSplitHistory::clear()
   passes_.clear();
 }
 
-void PhotonSplitHistory::set_pass(const int pass, vector<PhotonSplitGroupSums> sums)
+void PhotonSplitHistory::set_pass(const int pass, PhotonSplitPassSums sums)
 {
   if (pass < 1) {
     return;
@@ -91,9 +91,9 @@ void PhotonSplitHistory::set_pass(const int pass, vector<PhotonSplitGroupSums> s
   passes_[size_t(pass) - 1] = std::move(sums);
 }
 
-const vector<PhotonSplitGroupSums> &PhotonSplitHistory::pass_sums(const int pass) const
+const PhotonSplitPassSums &PhotonSplitHistory::pass_sums(const int pass) const
 {
-  static const vector<PhotonSplitGroupSums> none;
+  static const PhotonSplitPassSums none;
   return (pass >= 1 && size_t(pass) <= passes_.size()) ? passes_[size_t(pass) - 1] : none;
 }
 
@@ -107,7 +107,7 @@ PhotonSplitPlanQ PhotonSplitHistory::plan_q(const int pass) const
   uint64_t count_all = 0;
   const size_t last = std::min(size_t(std::max(pass - 1, 0)), passes_.size());
   for (size_t p = 0; p < last; p++) {
-    for (const PhotonSplitGroupSums &group : passes_[p]) {
+    for (const PhotonSplitGroupSums &group : passes_[p].groups) {
       merged.push_back(group);
       sum_all += group.sum;
       count_all += group.count;
@@ -139,22 +139,22 @@ PhotonSplitPlanQ PhotonSplitHistory::plan_q(const int pass) const
   return plan_q;
 }
 
-vector<PhotonSplitGroupSums> photon_split_pass_sums(const vector<PhotonSplitEvent> &events)
+PhotonSplitPassSums PhotonSplitPassLog::sums() const
 {
-  vector<PhotonSplitGroupSums> sums;
+  vector<PhotonSplitGroupSums> sorted;
   for (const PhotonSplitEvent &event : events) {
     PhotonSplitGroupSums group;
     group.light = event.light;
     group.caster = event.caster;
     group.sum = event.s_fixed;
     group.count = 1;
-    sums.push_back(group);
+    sorted.push_back(group);
   }
-  std::sort(sums.begin(), sums.end(), [](const auto &a, const auto &b) {
+  std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) {
     return std::make_pair(a.light, a.caster) < std::make_pair(b.light, b.caster);
   });
   vector<PhotonSplitGroupSums> out;
-  for (const PhotonSplitGroupSums &group : sums) {
+  for (const PhotonSplitGroupSums &group : sorted) {
     if (!out.empty() && out.back().light == group.light && out.back().caster == group.caster) {
       out.back().sum += group.sum;
       out.back().count += group.count;
@@ -163,7 +163,7 @@ vector<PhotonSplitGroupSums> photon_split_pass_sums(const vector<PhotonSplitEven
       out.push_back(group);
     }
   }
-  return out;
+  return {std::move(out), num_events, num_split, true};
 }
 
 uint64_t photon_split_budget(const PhotonSplitSettings &settings, const int num_paths)
