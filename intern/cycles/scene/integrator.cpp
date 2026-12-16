@@ -784,8 +784,8 @@ PhotonCausticsParams Integrator::get_photon_caustics_params(const Device *device
   params.use_guiding = photon_caustics_guiding &&
                        !(params.use && device->info.type == DEVICE_OPTIX &&
                          !device->has_photon_guide_kernels());
-  /* The roughness threshold (M3.T8), off while surface Path Guiding is on (M3.T8-B, the Lead's
-   * call): with guiding the threshold counts part of the caustic twice (row t8guide, caustic +5.8%),
+  /* The roughness threshold (M3.T8) stays off with surface Path Guiding (M3.T8-B). Together
+   * they count part of the caustic twice (row t8guide, caustic +5.8%),
    * without it guided renders match path tracing. Decided from the settings that turn guiding on
    * (get_guiding_params()), so the kernel, aiming and the photon-pass skip read the same value. */
   params.rough_threshold = get_guiding_params(device).use_surface_guiding ?

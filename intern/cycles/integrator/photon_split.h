@@ -2,11 +2,9 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-/* M3.13.T3-D (D130): the host side of the one-class split of caustic photons on the CPU
- * (PathTraceWorkCPU::trace_photons_split()): its test settings, the plan that gives each event
- * its number of children by the rule shared with the devices
- * (kernel/integrator/photon_split_types.h), and its rate log. A test build's feature: it runs only
- * with CYCLES_PHOTON_SPLIT=1. */
+/* M3.13.T3-D (D130): settings, history and rate log for the one-class split on CPU and OptiX.
+ * The CPU plans here and OptiX plans on the device. Both use the same budget and family rule
+ * (kernel/integrator/photon_split_types.h) when CYCLES_PHOTON_SPLIT=1. */
 
 #pragma once
 
@@ -22,14 +20,14 @@ CCL_NAMESPACE_BEGIN
 /* Read once per render from the environment (PhotonSplitSettings::from_env()):
  * - CYCLES_PHOTON_SPLIT: 1 traces with the split, else without it (the default kernel's copy).
  * - CYCLES_PHOTON_SPLIT_N: every event's N_want forced to this power of two (1: no event splits).
- * - CYCLES_PHOTON_SPLIT_BUDGET: the children of a pass as a share of its paths (default 0.01).
- * - CYCLES_PHOTON_SPLIT_VERIFY: 1 traces every event's continuation again with the parent's own
+ * - CYCLES_PHOTON_SPLIT_BUDGET: family members as a share of the pass's paths (default 0.01).
+ * - CYCLES_PHOTON_SPLIT_VERIFY: on the CPU, 1 retraces each event with the parent's own
  *   numbers (child 0) and compares its records with the parent's, bit for bit.
  * - CYCLES_PHOTON_SPLIT_LOG: PREFIX of the rate log, PREFIX_passes.csv, PREFIX_events.csv and
  *   PREFIX_children.csv, appended to.
  * - CYCLES_PHOTON_SPLIT_GUIDE: 1 (the default) lets Guiding learn from a split family as from its
- *   parent unsplit (PathTraceWorkCPU::trace_photons_split(), photon_guide_word_split()); 0 lets
- *   every record credit its own power, as M3.13.T3-D run 2b did.
+ *   parent unsplit on both devices. Only the parent credits Guiding, at full power.
+ *   With 0 each record credits its own share instead.
  * - CYCLES_PHOTON_SPLIT_PLAN: 1 (the default) orders the events by the cross-pass plan
  *   (PhotonSplitHistory, M3.13.T3-D run 2e); 0 by N_want alone, as before. */
 struct PhotonSplitSettings {
@@ -65,11 +63,8 @@ struct PhotonSplitPlanQ {
   float q(int light, int caster, bool *r_neutral) const;
 };
 
-/* The cross-pass plan's sums of every pass of the render (pass 1 first). A pass's are set when it
- * is traced and, for a kept map, from the trace that made it (PathTrace::PhotonCPUCachedMap), so
- * that a render continued from kept maps plans as a fresh one. Kept and reset with the kept maps.
- * A render traces its passes in order, so every pass before the one planned has its sums set by
- * the same render. */
+/* The sums of earlier passes in this render. Both devices cache the sums with each kept map
+ * and restore them in pass order, so a cached prefix gives the same plan as a fresh trace. */
 class PhotonSplitHistory {
  public:
   void clear();
@@ -88,7 +83,7 @@ vector<PhotonSplitGroupSums> photon_split_pass_sums(const vector<PhotonSplitEven
 
 /* One traced pass of the split, for the rate log. */
 struct PhotonSplitPassLog {
-  /* Set by the caller before the trace: the cross-pass plan's q of the pass. */
+  /* The host supplies q from earlier passes for both the CPU and OptiX plans. */
   PhotonSplitPlanQ plan_q;
   int num_q_neutral = 0;
   int pass = 0;

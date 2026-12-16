@@ -124,12 +124,9 @@
 #    define __PHOTON_CLASS_RULE__
 #  endif
 
-/* M3.13.T3-D (D130): the one-class split of caustic photons (kernel/integrator/photon_split_types.h)
- * in the photon trace. On the CPU in a copy of the kernel of its own (kernel_photon_split.cpp,
- * kernel_avx2_photon_split.cpp, which define __KERNEL_CPU_PHOTON_SPLIT__ and, for the records'
- * classes, __KERNEL_CPU_PHOTON_CLASSES__), whose trace alone runs, and only with
- * CYCLES_PHOTON_SPLIT on (PathTraceWorkCPU::trace_photons_split()), by the classes' rule above:
- * every other copy compiles the trace's text of before the split. */
+/* M3.13.T3-D (D130): only the split copies compile the split trace. The CPU copies also
+ * classify records. The full and lean OptiX split modules define __PHOTON_SPLIT__ themselves
+ * before including the trace, with Guiding compiled in for both. */
 #  if defined(__PHOTON_CAUSTICS__) && !defined(__KERNEL_GPU__) && \
       defined(__KERNEL_CPU_PHOTON_SPLIT__)
 #    define __PHOTON_SPLIT__

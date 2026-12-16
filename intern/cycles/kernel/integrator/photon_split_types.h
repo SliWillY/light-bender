@@ -4,9 +4,9 @@
 
 /* M3.13.T3-D (D130): the one-class split of caustic photons, its constants, the rule that gives
  * each event its number of children (compiled for the host and the devices, so that the CPU and
- * OptiX get the same integers from the same inputs) and, on the CPU, the context through which
- * the host tells the trace which path it traces (kernel/integrator/photon_trace.h, under
- * __PHOTON_SPLIT__; integrator/photon_split.cpp).
+ * OptiX get the same integers from the same inputs) and the trace's per-path context. The CPU
+ * uses a thread-local pointer and the OptiX ray generation program passes its own local context
+ * to the trace (kernel/integrator/photon_trace.h, under __PHOTON_SPLIT__).
  *
  * The event: at a photon's first scattering vertex the trace's own closure sample is a broad
  * (not delta-weighted) reflection whose direction falls in the cone of caster k, from outside its
@@ -71,12 +71,9 @@ ccl_device_inline bool photon_split_eligible(const uint n, const uint64_t budget
   return n <= PHOTON_SPLIT_N_MAX && n <= budget;
 }
 
-/* The rule (the Lead's design check, item 1): a split is full or none. In photon_split_order_key()
- * order, with the inclusive scan of N_want over the events that can split, an event splits into
- * its full N_want while the scan stays within the budget; from the first one that doesn't fit,
- * every later event keeps N = 1, as does every event beyond N_MAX. Integers only, so both devices
- * agree; nothing of the event's own sample enters, so N stays fixed given the prefix, k and the
- * other photons. */
+/* M3.13.T3-D review item 4: skip families larger than N_MAX or the whole budget. In priority
+ * order, split each remaining family in full until the first that would overrun the budget.
+ * That family and all later ones keep N = 1. Both devices scan the same integer counts. */
 ccl_device_inline uint photon_split_plan_n(const uint n_want,
                                            const uint64_t scan_inclusive,
                                            const uint64_t budget)

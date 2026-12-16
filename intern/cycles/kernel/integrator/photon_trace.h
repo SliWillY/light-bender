@@ -5803,8 +5803,8 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        ccl_private uint *r_guide_word)
 {
 #ifdef __PHOTON_SPLIT__
-  /* M3.13.T3-D: the index the path's random numbers are drawn by, a child's own after its event
-   * (photon_split_child_redraw()). */
+  /* M3.13.T3-D: keep the parent's stream through shading the event. Only the continuation
+   * switches to the child's index (switch_stream below). */
   uint photon_index = path_index;
 #endif
   if (emit->num_lights == 0) {
@@ -6055,7 +6055,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
   bool caustic_direct = true;
 #endif
 #ifdef __PHOTON_SPLIT__
-  /* A child's own after its event (photon_split_child_redraw()). */
+  /* After shading the event, a child draws its own wavelength only if still unsampled. */
   float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);
 #else
   const float rand_wavelength = photon_rng_1D(emit, photon_index, PHOTON_RNG_WAVELENGTH);

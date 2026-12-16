@@ -194,7 +194,7 @@ uint64_t photon_split_plan(vector<PhotonSplitEvent> &events,
     }
   }
   std::sort(order.begin(), order.end());
-  /* The inclusive scan of N_want over the events that can split (not those beyond N_MAX). */
+  /* Only families within both N_MAX and the whole pass budget enter the scan, as on OptiX. */
   uint64_t scan = 0;
   uint64_t planned = 0;
   uint ordinal = 0;
