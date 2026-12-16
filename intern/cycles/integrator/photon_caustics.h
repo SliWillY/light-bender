@@ -401,7 +401,9 @@ class PhotonCausticsPass {
   /* Choose the emitters (lights and mesh emitters), their probabilities and how often each aims
    * at the casters, and take what emission and the gather need from params (scene data, Casters,
    * Intensity). */
-  void update_lights(const DeviceScene *device_scene, const PhotonCausticsParams &params);
+  void update_lights(const DeviceScene *device_scene,
+                     const PhotonCausticsParams &params,
+                     uint fixed_slabs);
   /* M3.13.T1: true when the previous maps shaded a different footprint. */
   bool update_footprint(const KernelCamera &cam, float custom_angle);
   const KernelPhotonFootprint &footprint() const
@@ -652,6 +654,9 @@ class PhotonCausticsPass {
    * (the film has PASS_PHOTON_NT), for time_slab(). */
   bool time_slabs_ = false;
   bool nt_probes_ = false;
+  /* M3.13.T2: equal slabs for a known non-power-of-two pass count, zero otherwise. */
+  uint fixed_slabs_ = 0;
+  uint slab_step_ = 0;
   /* Intensity (PhotonCausticsParams), before a pass's scale (build()). */
   float intensity_ = 1.0f;
   /* PhotonCausticsParams::interactive: the gather cap of the maps build() builds. */

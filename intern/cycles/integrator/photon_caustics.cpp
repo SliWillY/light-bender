@@ -4,6 +4,8 @@
 
 #include "integrator/photon_caustics.h"
 
+#include <numeric>
+
 #include "kernel/camera/projection.h"
 
 #include "scene/background.h"
@@ -1161,7 +1163,8 @@ PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
 }
 
 void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
-                                       const PhotonCausticsParams &params)
+                                       const PhotonCausticsParams &params,
+                                       const uint fixed_slabs)
 {
   light_ids_.clear();
   light_cdf_.clear();
@@ -1170,6 +1173,17 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   casters_selected_ = params.casters_selected;
   time_slabs_ = params.time_slabs;
   nt_probes_ = device_scene->data.film.pass_photon_nt != PASS_UNUSED;
+  /* M3.13.T2: a step near the golden ratio's reciprocal spreads consecutive passes out.
+   * Coprime to the count, it visits each slab exactly once. */
+  if (fixed_slabs_ != fixed_slabs) {
+    fixed_slabs_ = fixed_slabs;
+    if (fixed_slabs_ != 0) {
+      slab_step_ = uint(0.6180339887498948 * fixed_slabs_ + 0.5);
+      while (std::gcd(slab_step_, fixed_slabs_) != 1) {
+        slab_step_++;
+      }
+    }
+  }
   intensity_ = params.intensity;
   interactive_ = params.interactive;
   kernel_map_.intensity = params.intensity;
@@ -2008,6 +2022,14 @@ void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_widt
   r_start = 0.0f;
   r_width = 0.0f;
   if (!time_slabs_ || pass < 1) {
+    return;
+  }
+  /* M3.13.T2: avoid a partly filled last level. Round the start just once, independently
+   * of the rounded width, and keep the last slab inside the shutter. */
+  if (fixed_slabs_ != 0) {
+    const uint slab = uint((uint64_t(pass - 1) * slab_step_) % fixed_slabs_);
+    r_width = 1.0f / float(fixed_slabs_);
+    r_start = min(float(double(slab) / fixed_slabs_), 1.0f - r_width);
     return;
   }
   /* The slab index of the pass: its number from 0. With Noise Threshold's probe test the samples
