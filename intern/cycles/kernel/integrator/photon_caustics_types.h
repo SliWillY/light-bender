@@ -26,8 +26,6 @@ enum PhotonCausticsKernelFlag {
   /* Volume Caustics: photons scatter in homogeneous volumes and are stored there, and camera rays
    * gather them (photon_trace.h). */
   PHOTON_CAUSTICS_KERNEL_USE_VOLUME = (1 << 1),
-  /* M3.13.T2: check Receive at camera vertices in Casters: Selected. */
-  PHOTON_CAUSTICS_KERNEL_SELECTED = (1 << 2),
 };
 
 /* KernelPhoton::light_flags: the light's index in the kernel's light array in the low bits, or for

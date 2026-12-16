@@ -400,8 +400,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   const bool use_photons = photon_params.use;
   kintegrator->use_photon_caustics =
       use_photons ? (PHOTON_CAUSTICS_KERNEL_USE |
-                     (photon_params.use_volume ? PHOTON_CAUSTICS_KERNEL_USE_VOLUME : 0) |
-                     (photon_params.casters_selected ? PHOTON_CAUSTICS_KERNEL_SELECTED : 0)) :
+                     (photon_params.use_volume ? PHOTON_CAUSTICS_KERNEL_USE_VOLUME : 0)) :
                     0;
   /* Reflection lobes this rough act as diffuse closures for the photon pass (M3.T8), unless Path
    * Guiding is on (get_photon_caustics_params()). */

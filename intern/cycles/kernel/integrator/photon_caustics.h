@@ -1520,9 +1520,7 @@ ccl_device_noinline void integrate_surface_photon_gather(KernelGlobals kg,
 
   /* M3.13.T2: a neighbour inside the radius can supply photons even when this object
    * stores none. Check the camera hit (also a subsurface exit) before either gather. */
-  if ((kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_SELECTED) &&
-      (sd->object_flag & SD_OBJECT_PHOTON_NO_RECEIVE))
-  {
+  if (sd->object_flag & SD_OBJECT_PHOTON_NO_RECEIVE) {
     return;
   }
 
@@ -2071,9 +2069,6 @@ ccl_device Spectrum photon_volume_gather(KernelGlobals kg,
 ccl_device_inline bool photon_camera_volume_stack_receives(KernelGlobals kg,
                                                            ConstIntegratorState state)
 {
-  if (!(kernel_data.integrator.use_photon_caustics & PHOTON_CAUSTICS_KERNEL_SELECTED)) {
-    return true;
-  }
   for (int i = 0;; i++) {
     const VolumeStack entry = integrator_state_read_volume_stack(state, i);
     if (entry.shader == SHADER_NONE) {
