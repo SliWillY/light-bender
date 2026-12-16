@@ -454,6 +454,7 @@ class PathTrace {
   /* Light Bender (D63), M3.13.T3-D run 2e: the split's cross-pass plan, kept and reset with the
    * kept maps. */
   PhotonSplitHistory photon_split_history_;
+  PhotonSplitSettings photon_split_settings_;
   /* The photon loop's cancel checks in the current work (M3.VPF). */
   PhotonCancelCheck photon_cancel_check_;
   /* The photon budget under Noise Threshold (photon_pass_paths()): the adaptive sampling settings;

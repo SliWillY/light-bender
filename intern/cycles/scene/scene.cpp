@@ -8,6 +8,9 @@
 
 #include "device/device.h"
 
+/* Light Bender (D63), M3.13.T3-D: the host and module loader share the split switch. */
+#include "integrator/photon_split.h"
+
 #include "scene/background.h"
 #include "scene/bake.h"
 #include "scene/camera.h"
@@ -618,9 +621,8 @@ void Scene::update_kernel_features()
   const bool use_photon_caustics = photon_params.use;
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
-    /* Light Bender (D63), M3.13.T3-D: select the split trace only for this test setting. */
-    const char *split = getenv("CYCLES_PHOTON_SPLIT");
-    if (split && atoi(split) != 0) {
+    /* Light Bender (D63), M3.13.T3-D: automatic renders start with the split trace. */
+    if (PhotonSplitSettings::mode_from_env() != PhotonSplitPolicy::OFF) {
       kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT;
     }
     /* Volume Caustics: the beam estimate and volume shading with it (kernel_photon_volume.cu). */

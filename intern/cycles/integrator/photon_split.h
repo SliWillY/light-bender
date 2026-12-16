@@ -4,7 +4,7 @@
 
 /* M3.13.T3-D (D130): settings, history and rate log for the one-class split on CPU and OptiX.
  * The CPU plans here and OptiX plans on the device. Both use the same budget and family rule
- * (kernel/integrator/photon_split_types.h) when CYCLES_PHOTON_SPLIT=1. */
+ * (kernel/integrator/photon_split_types.h). */
 
 #pragma once
 
@@ -17,8 +17,11 @@
 
 CCL_NAMESPACE_BEGIN
 
-/* Read once per render from the environment (PhotonSplitSettings::from_env()):
- * - CYCLES_PHOTON_SPLIT: 1 traces with the split, else without it (the default kernel's copy).
+enum class PhotonSplitPolicy { OFF, AUTO, ALWAYS };
+
+/* Read from the environment (PhotonSplitSettings::from_env()):
+ * - CYCLES_PHOTON_SPLIT: 0 never splits, 1 always splits. Otherwise let the first eight
+ *   passes decide whether later passes split (M3.13.T3-D, D132).
  * - CYCLES_PHOTON_SPLIT_N: every event's N_want forced to this power of two (1: no event splits).
  * - CYCLES_PHOTON_SPLIT_BUDGET: family members as a share of the pass's paths (default 0.01).
  * - CYCLES_PHOTON_SPLIT_VERIFY: on the CPU, 1 retraces each event with the parent's own
@@ -31,7 +34,7 @@ CCL_NAMESPACE_BEGIN
  * - CYCLES_PHOTON_SPLIT_PLAN: 1 (the default) orders the events by the cross-pass plan
  *   (PhotonSplitHistory, M3.13.T3-D run 2e); 0 by N_want alone, as before. */
 struct PhotonSplitSettings {
-  bool enabled = false;
+  PhotonSplitPolicy mode = PhotonSplitPolicy::OFF;
   uint force_n = 0;
   double budget = PHOTON_SPLIT_BUDGET_DEFAULT;
   bool verify = false;
@@ -39,6 +42,11 @@ struct PhotonSplitSettings {
   bool plan_cross_pass = true;
   string log_prefix;
 
+  bool enabled() const
+  {
+    return mode != PhotonSplitPolicy::OFF;
+  }
+  static PhotonSplitPolicy mode_from_env();
   static PhotonSplitSettings from_env();
 };
 
@@ -77,13 +85,17 @@ struct PhotonSplitPassSums {
 class PhotonSplitHistory {
  public:
   void clear();
-  void set_pass(int pass, PhotonSplitPassSums sums);
+  bool active(int pass, const PhotonSplitSettings &settings) const;
+  void set_pass(int pass, PhotonSplitPassSums sums, const PhotonSplitSettings &settings);
   /* The sums of `pass` (empty where not set). */
   const PhotonSplitPassSums &pass_sums(int pass) const;
   /* The q of `pass` from the sums of passes 1 .. pass - 1. */
   PhotonSplitPlanQ plan_q(int pass) const;
 
  private:
+  static constexpr int decision_pass = 8;
+  bool decided_ = false;
+  bool stand_down_ = false;
   vector<PhotonSplitPassSums> passes_;
 };
 

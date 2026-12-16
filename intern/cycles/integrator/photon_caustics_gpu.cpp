@@ -1219,7 +1219,8 @@ bool PhotonCausticsGPU::reservation_holds(const int num_paths,
    * Guiding turned off in a viewport session kept the guided reservation's capacity and arrays). */
   return int64_t(num_paths) <= 2 * int64_t(reserved_paths_) &&
          (!shade_raytrace || reserved_raytrace_) && (!volume || reserved_volume_) &&
-         full == reserved_full_ && guiding == reserved_guiding_;
+         full == reserved_full_ && guiding == reserved_guiding_ &&
+         split_settings_.mode == PhotonSplitSettings::mode_from_env();
 }
 
 void PhotonCausticsGPU::reserve(const int num_paths,
@@ -1269,7 +1270,7 @@ void PhotonCausticsGPU::reserve(const int num_paths,
       std::max(batch_paths / 16, size_t(PHOTON_GPU_MIN_BATCH_PATHS) * PHOTON_GPU_KEY_STRIDE));
   /* M3.13.T3-D: reserve a batch of events and the pass's child metadata before
    * the integrator states take their share. Overflow retries can use smaller batches. */
-  if (split_settings_.enabled) {
+  if (split_settings_.enabled()) {
     const size_t events = std::clamp(batch_paths / 64, size_t(1024), size_t(65536));
     split_events_.alloc(events);
     queue_->zero_to_device(split_events_);
@@ -1299,8 +1300,8 @@ void PhotonCausticsGPU::reserve(const int num_paths,
   }();
   const bool reserve_volume = volume && !reserve_old;
   /* M3.13.T3-D: even the largest first family must fit, as on the CPU. */
-  const size_t minimum = split_settings_.enabled ? PHOTON_SPLIT_N_MAX * PHOTON_GPU_KEY_STRIDE :
-                                                   65536;
+  const size_t minimum = split_settings_.enabled() ? PHOTON_SPLIT_N_MAX * PHOTON_GPU_KEY_STRIDE :
+                                                     65536;
   size_t max_capacity = std::min(std::max(room / pass_bytes_per_photon(), minimum),
                                  PHOTON_GPU_MAX_STORED);
   if (reserve_volume) {
@@ -1745,7 +1746,7 @@ void PhotonCausticsGPU::guide_finish_map(KernelPhotonMap &map,
     guide.counted = true;
     guide.num_paths = pending_guide_paths_;
     /* M3.13.T3-D: Guiding estimates yield from parents alone. */
-    guide.num_stored = split_settings_.enabled ? split_log_.num_parent_records : num_photons;
+    guide.num_stored = pending_split_ ? split_log_.num_parent_records : num_photons;
     guide.emitted = pending_guide_emitted_;
   }
 }
@@ -1946,7 +1947,7 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
     return batch_cancelled_;
   };
   KernelPhotonBatch &batch = *batch_.data();
-  const bool split = split_settings_.enabled;
+  const bool split = pending_split_;
   const bool parent = split && !split_child_;
   /* A split pass is a group of one. Use the fast path's scan and scatter where
    * possible. A short output still needs sorted keys for batch_paths_fitting(). */
@@ -2419,6 +2420,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
   pending_counted_ = false;
   pending_map_ = map;
   pending_emit_ = emit;
+  pending_split_ = split_history_.active(int(emit.pass), split_settings_);
   pending_num_paths_ = num_paths;
   pending_max_batch_paths_ = max_batch_paths;
   pending_map_params_ = map;
@@ -2442,7 +2444,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
     launch_room_released_ = true;
   }
   if (emit.num_lights == 0 || num_paths <= 0 || max_batch_paths <= 0) {
-    if (split_settings_.enabled) {
+    if (pending_split_) {
       split_log_ = PhotonSplitPassLog();
     }
     return !device_->have_error();
@@ -2612,7 +2614,7 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
 
   /* M3.13.T3-D: the next plan needs this pass's history. Keep the fast scatter,
    * but finish the trace of one pass at a time, before the next emission. */
-  const bool split = split_settings_.enabled;
+  const bool split = pending_split_;
   if (!split && max_stored == 0 && !cache && trace_pass_fast(num_paths, max_batch_paths, stats)) {
     return !device_->have_error();
   }
@@ -3600,7 +3602,7 @@ void PhotonCausticsGPU::free_growth()
   /* Scratch allocated where a pass needs it. */
   split_.free();
   /* M3.13.T3-D: keep the plan space claimed before the integrator states. */
-  if (split_settings_.enabled) {
+  if (split_settings_.enabled()) {
     const size_t paths = std::min(size_t(max(reserved_paths_, 1)),
                                   size_t(PHOTON_GPU_MAX_BATCH_PATHS));
     const size_t events = std::clamp(paths / 64, size_t(1024), size_t(65536));
@@ -3740,6 +3742,7 @@ const PhotonCausticsGPU::CachedMap *PhotonCausticsGPU::find_cached(const KernelP
 {
   for (const CachedMap &entry : cache_) {
     if (entry.pass == emit.pass && entry.seed == emit.seed && entry.num_paths == num_paths &&
+        entry.split_sums.enabled == split_history_.active(int(emit.pass), split_settings_) &&
         entry.volume_store_probability == emit.volume_store_probability)
     {
       return &entry;
@@ -4031,8 +4034,8 @@ int PhotonCausticsGPU::add_cached_map(const KernelPhotonEmit &emit,
   maps_.data()[num_maps_] = map;
   num_maps_++;
   stats.num_paths = 0;
-  if (split_settings_.enabled) {
-    split_history_.set_pass(int(emit.pass), entry->split_sums);
+  if (entry->split_sums.enabled) {
+    split_history_.set_pass(int(emit.pass), entry->split_sums, split_settings_);
   }
   stats.num_stored = entry->num_surface + entry->num_volume;
   stats.num_volume = entry->num_volume_stored;
@@ -4987,8 +4990,8 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   map.gpu_volume_photons = (num_beam > 0) ? (const KernelPhotonGPU *)d_volume_out : nullptr;
   guide_finish_map(map, guide_counted, num_photons, num_surface);
   /* M3.13.T3-D: commit only the plan whose map fits. A retrace replaces the attempt. */
-  if (split_settings_.enabled) {
-    split_history_.set_pass(int(pending_emit_.pass), split_log_.sums());
+  if (pending_split_) {
+    split_history_.set_pass(int(pending_emit_.pass), split_log_.sums(), split_settings_);
   }
   /* A pass to keep whose beam failed was built again into the call's map memory (above), so a map
    * in the cache's memory is always kept: no cache memory is used by a map that isn't. */
@@ -5009,7 +5012,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
     entry.num_volume = num_beam;
     entry.num_volume_stored = num_volume;
     entry.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
-    if (split_settings_.enabled) {
+    if (pending_split_) {
       entry.split_sums = split_history_.pass_sums(int(entry.pass));
     }
     cache_.push_back(entry);
@@ -5027,7 +5030,7 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   stats.num_volume = num_volume;
   /* The volume budget's count: the whole pass's (M3.5.GF, gate review B-m2). */
   stats.num_volume_pass = photon_pass_volume_count(num_volume, stats.num_paths, stats.paths_kept);
-  if (split_settings_.enabled && pending_emit_.num_lights > 0) {
+  if (pending_split_ && pending_emit_.num_lights > 0) {
     split_log_.time_build = stats.build_time;
     photon_split_write_log(split_settings_.log_prefix, split_log_);
   }
@@ -5266,8 +5269,7 @@ void PhotonCausticsGPU::pending_surface_positions(const size_t max_surface,
                                                   vector<float3> &r_positions)
 {
   r_positions.clear();
-  const size_t parents = split_settings_.enabled ? split_log_.num_parent_records :
-                                                   pending_photons_;
+  const size_t parents = pending_split_ ? split_log_.num_parent_records : pending_photons_;
   const size_t num_records = has_pending_ ? std::min(parents, max_records) : 0;
   if (num_records == 0 || max_surface == 0) {
     return;

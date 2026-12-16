@@ -14,12 +14,20 @@
 
 CCL_NAMESPACE_BEGIN
 
+PhotonSplitPolicy PhotonSplitSettings::mode_from_env()
+{
+  const char *split = getenv("CYCLES_PHOTON_SPLIT");
+  if (!split || !*split) {
+    return PhotonSplitPolicy::AUTO;
+  }
+  return atoi(split) ? PhotonSplitPolicy::ALWAYS : PhotonSplitPolicy::OFF;
+}
+
 PhotonSplitSettings PhotonSplitSettings::from_env()
 {
   PhotonSplitSettings settings;
-  const char *split = getenv("CYCLES_PHOTON_SPLIT");
-  settings.enabled = (split != nullptr && atoi(split) != 0);
-  if (!settings.enabled) {
+  settings.mode = mode_from_env();
+  if (!settings.enabled()) {
     return settings;
   }
   if (const char *n = getenv("CYCLES_PHOTON_SPLIT_N")) {
@@ -35,7 +43,13 @@ PhotonSplitSettings PhotonSplitSettings::from_env()
     }
   }
   if (const char *budget = getenv("CYCLES_PHOTON_SPLIT_BUDGET")) {
-    settings.budget = std::max(atof(budget), 0.0);
+    const double value = atof(budget);
+    if (std::isfinite(value)) {
+      settings.budget = std::max(value, 0.0);
+    }
+    else {
+      LOG_WARNING << "Caustic photons: ignoring non-finite CYCLES_PHOTON_SPLIT_BUDGET";
+    }
   }
   if (const char *verify = getenv("CYCLES_PHOTON_SPLIT_VERIFY")) {
     settings.verify = atoi(verify) != 0;
@@ -78,17 +92,45 @@ float PhotonSplitPlanQ::q(const int light, const int caster, bool *r_neutral) co
 void PhotonSplitHistory::clear()
 {
   passes_.clear();
+  decided_ = false;
+  stand_down_ = false;
 }
 
-void PhotonSplitHistory::set_pass(const int pass, PhotonSplitPassSums sums)
+bool PhotonSplitHistory::active(const int pass, const PhotonSplitSettings &settings) const
+{
+  return settings.enabled() && (pass <= decision_pass || !stand_down_);
+}
+
+void PhotonSplitHistory::set_pass(const int pass,
+                                  PhotonSplitPassSums sums,
+                                  const PhotonSplitSettings &settings)
 {
   if (pass < 1) {
     return;
+  }
+  if (pass == 1) {
+    /* M3.13.T3-D: a reset can reuse maps. Replay their plans from the start. */
+    clear();
   }
   if (passes_.size() < size_t(pass)) {
     passes_.resize(size_t(pass));
   }
   passes_[size_t(pass) - 1] = std::move(sums);
+  if (settings.mode == PhotonSplitPolicy::AUTO && pass == decision_pass && !decided_) {
+    /* Decide once, from completed passes only. With no events, keep looking for
+     * rare heavy photons. A plan right on the quarter also keeps the split. */
+    int64_t events = 0;
+    int64_t split = 0;
+    for (int i = 0; i < decision_pass; i++) {
+      events += passes_[i].events;
+      split += passes_[i].split;
+    }
+    stand_down_ = 4 * split < events;
+    decided_ = true;
+    LOG_INFO << "Caustic photons: automatic split after pass " << decision_pass << ": " << events
+             << " events, " << split << " split, "
+             << (stand_down_ ? "standing down" : "staying on");
+  }
 }
 
 const PhotonSplitPassSums &PhotonSplitHistory::pass_sums(const int pass) const

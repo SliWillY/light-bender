@@ -444,6 +444,8 @@ class PhotonCausticsGPU {
   PhotonSplitSettings split_settings_;
   PhotonSplitHistory split_history_;
   PhotonSplitPassLog split_log_;
+  /* M3.13.T3-D: the reservation lasts for the session, the plan for one pass. */
+  bool pending_split_ = false;
   device_vector<KernelPhotonSplit> split_;
   device_vector<PhotonSplitEvent> split_events_;
   device_vector<PhotonSplitChild> split_children_;

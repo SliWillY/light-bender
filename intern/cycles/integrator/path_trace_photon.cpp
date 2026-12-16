@@ -516,6 +516,8 @@ const PathTrace::PhotonCPUCachedMap *PathTrace::photon_cpu_cache_find(const Kern
 {
   for (const unique_ptr<PhotonCPUCachedMap> &entry : photon_cpu_cache_) {
     if (entry->pass == emit.pass && entry->seed == emit.seed && entry->num_paths == num_paths &&
+        entry->split_sums.enabled ==
+            photon_split_history_.active(int(emit.pass), photon_split_settings_) &&
         entry->volume_store_probability == emit.volume_store_probability)
     {
       return entry.get();
@@ -597,7 +599,9 @@ void PathTrace::photon_cpu_cache_store(const KernelPhotonEmit &emit,
                           map->num_volume_photons;
   photon_caustics_pass_.copy_map(entry->map);
   /* M3.13.T3-D run 2e: the split's sums of the pass, set after its trace (empty without it). */
-  entry->split_sums = photon_split_history_.pass_sums(int(emit.pass));
+  if (photon_split_history_.active(int(emit.pass), photon_split_settings_)) {
+    entry->split_sums = photon_split_history_.pass_sums(int(emit.pass));
+  }
   photon_cpu_cache_.push_back(std::move(entry));
   photon_cpu_cache_used_ += map_bytes;
   LOG_DEBUG << "Caustic photons: pass " << emit.pass << " kept in the map cache ("
@@ -1029,16 +1033,16 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
                           " in a pass that counts Guiding's emission" :
                       string());
   }
-  /* M3.13.T3-D (D130): the one-class split, a test (CYCLES_PHOTON_SPLIT,
-   * integrator/photon_split.h). The GPU keeps its own settings and history. */
-  const PhotonSplitSettings split_settings = PhotonSplitSettings::from_env();
-  const bool use_split = split_settings.enabled && !map_on_device &&
-                         path_trace_work->supports_photon_split();
-  if (split_settings.enabled && !use_split && !map_on_device) {
-    LOG_WARNING
-        << "Caustic photons: the one-class split (CYCLES_PHOTON_SPLIT) is unavailable in this "
-           "build: these photons trace without it";
+  /* M3.13.T3-D: a work can span the decision or start after it. The GPU keeps its own
+   * settings and history. */
+  if (!map_on_device && first_pass == 1) {
+    photon_split_settings_ = PhotonSplitSettings::from_env();
+    if (photon_split_settings_.enabled() && !path_trace_work->supports_photon_split()) {
+      LOG_WARNING << "Caustic photons: the one-class split is unavailable in this build";
+      photon_split_settings_.mode = PhotonSplitPolicy::OFF;
+    }
   }
+  const PhotonSplitSettings &split_settings = photon_split_settings_;
   /* The rate log's own writing time so far (M3.13.T3-D run 2d). */
   double split_log_time = 0.0;
   for (int i = 0; !map_on_device && i < num_samples; i++) {
@@ -1051,6 +1055,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     const int sample = start_sample + i;
     const int pass = sample - sample_offset + 1;
+    const bool use_split = photon_split_history_.active(pass, split_settings);
 
     const double photon_start_time = time_dt();
     const int pass_paths = photon_pass_paths(pass);
@@ -1123,7 +1128,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
       photon_last_volume_ = kept->num_volume;
       if (use_split) {
         /* M3.13.T3-D run 2e: the kept map's sums, from the trace that made it. */
-        photon_split_history_.set_pass(pass, kept->split_sums);
+        photon_split_history_.set_pass(pass, kept->split_sums, split_settings);
       }
       min_volume_store_probability = min(min_volume_store_probability,
                                          emit.volume_store_probability);
@@ -1200,7 +1205,7 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     if (use_split) {
       /* M3.13.T3-D run 2e: the pass's sums, for the cross-pass plan of the passes after it. */
-      photon_split_history_.set_pass(pass, split_log.sums());
+      photon_split_history_.set_pass(pass, split_log.sums(), split_settings);
     }
     if (emit.num_lights > 0) {
       traced_paths += trace_paths;
