@@ -640,12 +640,21 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   path_trace_work->photon_set_denoiser_room(photon_caustics_denoiser_room());
   /* M3.13.T2: pass numbers start at one after the sample offset, on every tile. The scheduler
    * already clipped this layer's count to the subset. A GPU work may cover only part of it. */
-  const int samples = render_scheduler_.get_num_samples();
-  const bool fixed = photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive &&
-                     !render_scheduler_.is_adaptive_sampling_used() &&
-                     render_scheduler_.get_time_limit() == 0.0;
-  const uint slabs = fixed && !is_power_of_two(samples) ? uint(samples) : 0u;
-  photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_, slabs);
+  uint slabs = 0;
+  uint first_level = 0;
+  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive) {
+    /* M3.13.T2 (D133): even with a time limit, Noise Threshold gives us a minimum
+     * to size the first slabs by. The viewport keeps the progressive sequence. */
+    if (render_scheduler_.is_adaptive_sampling_used()) {
+      while (first_level < 10 && (2 << first_level) <= photon_budget_adaptive_.min_samples) {
+        first_level++;
+      }
+    }
+    else if (render_scheduler_.get_time_limit() == 0.0) {
+      slabs = uint(render_scheduler_.get_num_samples());
+    }
+  }
+  photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_, slabs, first_level);
   /* The first radius, for a render from its first pass (also after a reset): with Radius Mode
    * Auto from pass 1's photons, below. A render without pass 1 takes the auto radius's fallbacks.
    */
@@ -703,9 +712,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * while the viewport starts again after a change (navigation), with fewer paths then. Above the
    * final divider a pass that isn't kept traces Photons / divider^2 paths, the same per divided
    * pixel, and isn't kept. */
-  /* M3.13.T2: maps from a different partition have different photon times. The non-power-of-two
-   * counts fit below 2^24 (Integrator::MAX_SAMPLES). Zero denotes the original sequence. */
-  photon_cache_begin((photon_caustics_params_.cache_generation << 24) | slabs);
+  /* M3.13.T2: maps from a different partition have different photon times. Allow 25 bits
+   * for up to 2^24 fixed slabs and four for Noise Threshold's first level. */
+  photon_cache_begin((photon_caustics_params_.cache_generation << 29) | (first_level << 25) |
+                     slabs);
   /* Guiding (M3.7.T3): the passes that may be kept are emitted without it
    * (PhotonCausticsPass::guide_begin_pass()). */
   const int guide_kept_passes = photon_caustics_params_.use_cache ?

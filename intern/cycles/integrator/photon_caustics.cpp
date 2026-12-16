@@ -1164,7 +1164,8 @@ PhotonCausticsAutoRadius photon_caustics_auto_radius(const KernelCamera &cam,
 
 void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
                                        const PhotonCausticsParams &params,
-                                       const uint fixed_slabs)
+                                       const uint fixed_slabs,
+                                       const uint first_level)
 {
   light_ids_.clear();
   light_cdf_.clear();
@@ -1172,6 +1173,7 @@ void PhotonCausticsPass::update_lights(const DeviceScene *device_scene,
   scene_ = params.scene;
   casters_selected_ = params.casters_selected;
   time_slabs_ = params.time_slabs;
+  first_level_ = first_level;
   nt_probes_ = device_scene->data.film.pass_photon_nt != PASS_UNUSED;
   /* M3.13.T2: a step near the golden ratio's reciprocal spreads consecutive passes out.
    * Coprime to the count, it visits each slab exactly once. */
@@ -2040,9 +2042,21 @@ void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_widt
    * sequence, to show that failing. */
   const bool one_sequence = photon_caustics_time_slabs_setting() == 2;
   uint index = uint(pass - 1);
-  if (nt_probes_ && !one_sequence) {
-    index = photon_nt_is_probe(index) ? index / PHOTON_NT_PERIOD :
-                                        index - photon_nt_probe_count(index);
+  const bool separate = nt_probes_ && !one_sequence;
+  if (separate && photon_nt_is_probe(index)) {
+    index /= PHOTON_NT_PERIOD;
+  }
+  else {
+    if (separate) {
+      index -= photon_nt_probe_count(index);
+    }
+    /* M3.13.T2 (D133): wide early slabs lose photons on moving receivers. Repeat the
+     * first narrow level in place of the wider ones. Both cover the whole shutter
+     * after this many kept passes, so all later ranks keep their original slabs. */
+    const uint count = 1u << first_level_;
+    if (first_level_ != 0 && index < count) {
+      index += count;
+    }
   }
   photon_time_slab_of_index(index, &r_start, &r_width);
 }
