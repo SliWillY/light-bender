@@ -28,6 +28,12 @@ namespace blender {
 /** Blender release type suffix. LTS or blank. */
 #define BLENDER_VERSION_SUFFIX
 
+/* Light Bender (D127): keep the product separate from Blender's API and file versions. */
+#define LIGHT_BENDER_NAME "Light Bender"
+#define LIGHT_BENDER_VERSION "1.0"
+#define LIGHT_BENDER_URL ""
+#define LIGHT_BENDER_TITLE LIGHT_BENDER_NAME " " LIGHT_BENDER_VERSION
+
 /* Blender file format version. */
 #define BLENDER_FILE_VERSION BLENDER_VERSION
 #define BLENDER_FILE_SUBVERSION 31

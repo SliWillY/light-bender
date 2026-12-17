@@ -822,6 +822,9 @@ void BPy_init_modules(bContext *C)
   PyModule_AddObject(mod, "props", BPY_rna_props());
   PyModule_AddObject(mod, "ops", BPY_operator_module());
   PyModule_AddObject(mod, "app", BPY_app_struct());
+  /* Light Bender (D127): private UI constants leave bpy.app unchanged. */
+  PyModule_AddStringConstant(mod, "_light_bender_name", LIGHT_BENDER_NAME);
+  PyModule_AddStringConstant(mod, "_light_bender_url", LIGHT_BENDER_URL);
   PyModule_AddObject(mod, "_utils_units", BPY_utils_units());
   PyModule_AddObject(mod, "_utils_previews", BPY_utils_previews_module());
   PyModule_AddObject(mod, "msgbus", BPY_msgbus_module());

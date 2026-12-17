@@ -163,6 +163,15 @@ endif()
 
 get_blender_version()
 
+# Light Bender (D127): share the version header with packaging and Windows resources.
+foreach(_key NAME VERSION URL)
+  file(STRINGS "${CMAKE_SOURCE_DIR}/source/blender/blenkernel/BKE_blender_version.h"
+    _define REGEX "^#define LIGHT_BENDER_${_key} "
+  )
+  string(REGEX REPLACE "^#define LIGHT_BENDER_[A-Z]+ \"(.*)\"$" "\\1" LIGHT_BENDER_${_key} "${_define}")
+endforeach()
+unset(_define)
+
 if(WIN32)
   add_definitions(
     # This is the app ID used for file registration, given it's used from several modules
