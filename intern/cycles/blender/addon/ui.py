@@ -866,6 +866,10 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
 
         photons_device, photons_off_gpu, _ = photon_caustics_render_state(context)
         col = layout.column()
+        # Light Bender (D63), M3.13: pixels that stop early can miss caustic light.
+        if cscene.use_adaptive_sampling:
+            col.label_multiline(text="Caustics the main subject? Turn off Noise Threshold",
+                                icon='STATUS_INFO')
         if not photons_device:
             col.label_multiline(text=photon_caustics_device_note(context), icon='STATUS_INFO')
             return
