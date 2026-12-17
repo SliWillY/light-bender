@@ -22,22 +22,25 @@ def url_from_blender() -> str:
     import urllib.parse
     from pathlib import Path
 
+    # Light Bender (D127): this also runs from isolated Python without bpy.
+    try:
+        report_url = Path(__file__).with_name("report_url.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if not report_url:
+        return ""
+
     print("Collecting system information...")
 
-    query_params = {"type": "bug_report", "project": "blender"}
+    query_params = {"type": "bug_report", "project": "light-bender"}
 
     query_params["os"] = "{:s} {:d} Bits".format(
         platform.platform(),
         struct.calcsize("P") * 8,
     )
 
-    # There doesn't appear to be a easy way to collect GPU information in Python
-    # if Blender isn't opening and we can't import the GPU module.
-    # So just tell users to follow a written guide.
-    query_params["gpu"] = (
-        "Follow our guide to collect this information:\n"
-        "https://developer.blender.org/docs/handbook/bug_reports/making_good_bug_reports/collect_system_information/"
-    )
+    # Light Bender (D127): avoid sending users to Blender's bug reporting guide.
+    query_params["gpu"] = "Please include your graphics card and driver version."
 
     os_type = platform.system()
     script_directory = Path(__file__).parent.resolve()
@@ -89,7 +92,8 @@ def url_from_blender() -> str:
         )
     )
 
-    return "https://redirect.blender.org/?{:s}".format(urllib.parse.urlencode(query_params))
+    # Light Bender (D127): use the installed address even when startup fails.
+    return report_url + "?" + urllib.parse.urlencode(query_params)
 
 
 def main() -> int:

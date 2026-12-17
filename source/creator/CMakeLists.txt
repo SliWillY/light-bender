@@ -463,6 +463,13 @@ endif()
 if(WITH_PYTHON)
   # install(CODE "message(\"copying blender scripts...\")")
 
+  # Light Bender (D127): the standalone system info helper runs without bpy.
+  file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/report_url.txt" CONTENT "@LIGHT_BENDER_URL@" @ONLY)
+  install(
+    FILES "${CMAKE_CURRENT_BINARY_DIR}/report_url.txt"
+    DESTINATION ${TARGETDIR_VER}/scripts/modules/_bpy_internal/system_info
+  )
+
   # do not install freestyle dir if disabled
   if(NOT WITH_FREESTYLE)
     set(FREESTYLE_EXCLUDE_CONDITIONAL "freestyle/*")

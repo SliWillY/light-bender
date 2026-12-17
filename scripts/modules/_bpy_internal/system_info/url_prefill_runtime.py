@@ -10,6 +10,11 @@ __all__ = (
 
 
 def url_from_blender():
+    # Light Bender (D127): check before collecting system information.
+    from _bpy import _light_bender_url
+    if not _light_bender_url:
+        return ""
+
     import bpy
     import gpu
     import struct
@@ -18,7 +23,7 @@ def url_from_blender():
 
     query_params = {
         "type": "bug_report",
-        "project": "blender",
+        "project": "light-bender",
     }
 
     query_params["os"] = "{:s} {:d} Bits".format(
@@ -53,4 +58,5 @@ def url_from_blender():
     )
 
     query_str = urllib.parse.urlencode(query_params)
-    return "https://redirect.blender.org/?" + query_str
+    # Light Bender (D127): only the product's own form can receive these details.
+    return _light_bender_url + "?" + query_str

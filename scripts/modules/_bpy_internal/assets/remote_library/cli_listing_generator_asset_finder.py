@@ -293,7 +293,8 @@ def _get_custom_properties(container: bpy.types.AssetMetaData |
         if is_array:
             if value_type == api_models.CustomPropertyTypeV1.IDP_GROUP:
                 log.error(
-                    "found array of IDP_GROUP properties, did not expect to see this. Please file a bug report (Blender > Help > Report a Bug...)")
+                    # Light Bender (D127): the upstream reporting menu is unavailable.
+                    "found array of IDP_GROUP properties, did not expect to see this.")
                 continue
 
             # The values can go into the array directly. They just need conversion

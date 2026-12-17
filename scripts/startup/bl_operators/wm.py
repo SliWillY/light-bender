@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import bpy
+# Light Bender (D127): do not offer a report until we have a destination.
+from _bpy import _light_bender_url
 from bpy.types import (
     Menu,
     Operator,
@@ -1128,9 +1130,6 @@ class WM_OT_url_open_preset(Operator):
     # Allow dynamically extending.
     preset_items = [
         # Dynamic URL's.
-        (('BUG', iface_("Bug"),
-          tip_("Report a bug with pre-filled version information")),
-         _url_from_bug),
         (('RELEASE_NOTES', iface_("Release Notes"),
           tip_("Read about what's new in this version of Blender")),
          _url_from_release_notes),
@@ -1155,6 +1154,13 @@ class WM_OT_url_open_preset(Operator):
           tip_("Online directory of free and open source extensions")),
          "https://extensions.blender.org/"),
     ]
+
+    # Light Bender (D127): hide the preset itself, including in operator search.
+    if _light_bender_url:
+        preset_items.insert(0, (
+            ('BUG', iface_("Bug"), tip_("Report a bug with pre-filled version information")),
+            _url_from_bug,
+        ))
 
     @staticmethod
     def lookup_url_from_type(ty):

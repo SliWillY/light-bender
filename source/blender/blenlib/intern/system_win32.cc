@@ -608,29 +608,28 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
                                          alloc_utf16_from_8(filepath_relaunch, 0) :
                                          nullptr;
 
+  /* Light Bender (D127): only offer reporting when our own form is available. */
   std::wstring full_message_16 =
-      L"A problem has caused the program to stop functioning correctly. If you know the steps to "
-      L"reproduce this issue, please submit a bug report.\n"
-      "\n"
+      L"A problem has caused the program to stop functioning correctly.\n\n"
       L"The crash log can be found at:\n" +
       std::wstring(filepath_crashlog_utf16);
 
   TASKDIALOGCONFIG config = {0};
   const TASKDIALOG_BUTTON buttons[] = {{IDRETRY, L"Restart"},
-                                       {IDOK, L"Report a Bug"},
                                        {IDHELP, L"View Crash Log"},
-                                       {IDCLOSE, L"Close"}};
+                                       {IDCLOSE, L"Close"},
+                                       {IDOK, L"Report a Bug"}};
 
   config.cbSize = sizeof(config);
   config.hwndParent = GetActiveWindow();
   config.hInstance = 0;
   config.dwCommonButtons = 0;
   config.pszMainIcon = TD_ERROR_ICON;
-  config.pszWindowTitle = L"Blender";
-  config.pszMainInstruction = L"Blender has stopped working";
+  config.pszWindowTitle = L"" LB_CRASH_NAME;
+  config.pszMainInstruction = L"" LB_CRASH_NAME " has stopped working";
   config.pszContent = full_message_16.c_str();
   config.pButtons = buttons;
-  config.cButtons = ARRAY_SIZE(buttons);
+  config.cButtons = ARRAY_SIZE(buttons) - (LB_CRASH_URL[0] == 0);
 
   /* Data passed to the callback function for handling button events. */
   const struct Data {
@@ -679,12 +678,15 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
             nullptr, L"open", data_ptr->filepath_crashlog_utf16, nullptr, nullptr, SW_SHOWNORMAL);
         return S_FALSE;
       case IDOK: {
-        /* Open the bug report form with pre-filled data. */
+        /* Light Bender (D127): ignore even a synthesized click without a destination. */
+        if (!LB_CRASH_URL[0]) {
+          return S_FALSE;
+        }
         /* clang-format off */
         std::wstring link =
-            L"https://redirect.blender.org/"
+            L"" LB_CRASH_URL
             L"?type=bug_report"
-            L"&project=blender"
+            L"&project=light-bender"
             L"&os=" + url_encode_wstring(get_os_info()) +
             L"&gpu=" + url_encode_wstring(data_ptr->gpu_name) +
             L"&broken_version=" + url_encode_wstring(data_ptr->build_version) +

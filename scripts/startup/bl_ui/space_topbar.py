@@ -733,7 +733,10 @@ class TOPBAR_MT_help(Menu):
 
         layout.separator()
 
-        layout.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
+        # Light Bender (D127): never direct this build's reports to Blender.
+        from _bpy import _light_bender_url
+        if _light_bender_url:
+            layout.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
         layout.operator("wm.sysinfo")
 
 

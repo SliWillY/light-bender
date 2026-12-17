@@ -2970,7 +2970,7 @@ class USERPREF_PT_studiolight_light_editor(StudioLightPanel, Panel):
 # Experimental Panels
 
 # Also used for "Developer Tools" which are stored in `preferences.experimental` too.
-def _draw_experimental_items(layout, preferences, items, url_prefix="https://projects.blender.org/"):
+def _draw_experimental_items(layout, preferences, items):
     experimental = preferences.experimental
 
     layout.use_property_split = False
@@ -2981,16 +2981,10 @@ def _draw_experimental_items(layout, preferences, items, url_prefix="https://pro
         col = split.split()
         col.prop(experimental, **prop_keywords)
 
+        # Light Bender (D127): keep upstream issue numbers without linking to the tracker.
         if reference:
-            if type(reference) is tuple:
-                url_ext = reference[0]
-                text = reference[1]
-            else:
-                url_ext = reference
-                text = reference
-
-            col = split.split()
-            col.operator("wm.url_open", text=text, icon='URL').url = url_prefix + url_ext
+            text = reference[1] if type(reference) is tuple else reference
+            split.label(text=text, translate=False)
 
 
 class USERPREF_PT_developer_tools(Panel):

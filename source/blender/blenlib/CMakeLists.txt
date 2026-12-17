@@ -453,6 +453,10 @@ if(WITH_MEM_VALGRIND)
 endif()
 
 if(WIN32)
+  # Light Bender (D127): the crash dialog must also work without Python.
+  set_property(SOURCE intern/system_win32.cc APPEND PROPERTY COMPILE_DEFINITIONS
+    "LB_CRASH_URL=\"${LIGHT_BENDER_URL}\"" "LB_CRASH_NAME=\"${LIGHT_BENDER_NAME}\""
+  )
   if(WITH_BLENDER_THUMBNAILER)
     # Needed for querying the `thumbnailer .dll` in `winstuff.c`.
     add_definitions(-DWITH_BLENDER_THUMBNAILER)
