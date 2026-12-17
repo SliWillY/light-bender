@@ -242,7 +242,8 @@ static ImBuf *wm_block_splash_image(const Main *bmain, int width, int *r_height)
   ImBuf *ibuf = nullptr;
   int height = 0;
 #ifndef WITH_HEADLESS
-  ibuf = WM_project_splash_image_load(WM_project_splash_image_filepath(bmain), width, true);
+  /* Light Bender (D127): leave project artwork unbranded too. */
+  ibuf = WM_project_splash_image_load(WM_project_splash_image_filepath(bmain), width, false);
 
   if (ibuf == nullptr && U.app_template[0] != '\0') {
     char splash_filepath[FILE_MAX];
@@ -416,8 +417,11 @@ static ui::Block *wm_block_splash_create(bContext *C, ARegion *region, void * /*
 
     button_func_set(but, [block](bContext &C) { wm_block_splash_close(&C, block); });
 
+    /* Light Bender (D127): keep the version legible on replacement artwork. */
+    const std::string version = LIGHT_BENDER_TITLE ", based on Blender " +
+                                std::string(BKE_blender_version_string());
     wm_block_splash_add_label(block,
-                              BKE_blender_version_string(),
+                              version.c_str(),
                               splash_width - 8.0 * UI_SCALE_FAC,
                               splash_height - 13.0 * UI_SCALE_FAC);
   }
@@ -583,32 +587,9 @@ static ui::Block *wm_block_about_create(bContext *C, ARegion *region, void * /*a
                                         0,
                                         style);
 
-/* Blender logo. */
-#ifndef WITH_HEADLESS
-  constexpr bool show_color = false;
-  const float size = 0.2f * dialog_width;
-
-  ImBuf *ibuf = ui::svg_icon_bitmap(ICON_BLENDER_LOGO_LARGE, size, show_color);
-
-  if (ibuf) {
-    const bTheme *btheme = ui::theme::theme_get();
-    const uchar *color = btheme->tui.wcol_menu_back.text_sel;
-
-    /* The top margin. */
-    layout.row(false).separator(0.2f);
-
-    /* The logo image. */
-    layout.row(false).alignment_set(ui::LayoutAlign::Left);
-    uiDefButImage(block, ibuf, 0, U.widget_unit, ibuf->x, ibuf->y, show_color ? nullptr : color);
-
-    /* Padding below the logo. */
-    layout.row(false).separator(2.7f);
-  }
-#endif /* !WITH_HEADLESS */
-
+  /* Light Bender (D127): the product title replaces Blender's logo. */
   ui::Layout &col = layout.column(true);
-
-  uiItemL_ex(&col, IFACE_("Blender"), ICON_NONE, true, false);
+  uiItemL_ex(&col, LIGHT_BENDER_TITLE, ICON_NONE, true, false);
 
   MenuType *mt = WM_menutype_find("WM_MT_splash_about", true);
   if (mt) {
@@ -631,9 +612,10 @@ static wmOperatorStatus wm_splash_about_invoke(bContext *C,
 
 void WM_OT_splash_about(wmOperatorType *ot)
 {
-  ot->name = "About Blender";
+  /* Light Bender (D127): name the application in the menu and search. */
+  ot->name = "About " LIGHT_BENDER_NAME;
   ot->idname = "WM_OT_splash_about";
-  ot->description = "Open a window with information about Blender";
+  ot->description = "Open a window with information about " LIGHT_BENDER_NAME;
 
   ot->invoke = wm_splash_about_invoke;
   ot->poll = WM_operator_winactive;
