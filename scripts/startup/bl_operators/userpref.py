@@ -102,6 +102,11 @@ class PREFERENCES_OT_copy_prev(Operator):
 
     @classmethod
     def _old_version_path(cls, version):
+        # Light Bender (D127): on Windows, only read the original Blender profile.
+        import os
+        if os.name == 'nt':
+            return os.path.join(os.environ["APPDATA"], "Blender Foundation", "Blender",
+                                "{:d}.{:d}".format(*version))
         return bpy.utils.resource_path('USER', major=version[0], minor=version[1])
 
     @classmethod
@@ -117,11 +122,22 @@ class PREFERENCES_OT_copy_prev(Operator):
         MAX_MINOR_VERSION_FOR_PREVIOUS_MAJOR_LOOKUP = 10
 
         version_new = bpy.app.version[:2]
-        version_old = [version_new[0], version_new[1] - 1]
+        # Light Bender (D127): stock Blender of the same version is also a source.
+        version_old = list(version_new)
+        if os.name == 'nt':
+            if not os.environ.get("APPDATA"):
+                return None
+        else:
+            version_old[1] -= 1
 
         while True:
             while version_old[1] >= 0:
-                if os.path.isdir(cls._old_version_path(version_old)):
+                path = cls._old_version_path(version_old)
+                if os.name == 'nt':
+                    found = os.path.isfile(os.path.join(path, "config", "userpref.blend"))
+                else:
+                    found = os.path.isdir(path)
+                if found:
                     return tuple(version_old)
                 version_old[1] -= 1
             if version_new[0] == version_old[0]:
@@ -158,6 +174,14 @@ class PREFERENCES_OT_copy_prev(Operator):
         if userconfig_path != new_userconfig_path:
             return False
 
+        # Light Bender (D127): a custom resource directory must never copy into Blender.
+        if os.name == 'nt':
+            from pathlib import Path
+            stock = Path(old).resolve().parent
+            target = Path(new).resolve()
+            if target.is_relative_to(stock) or stock.is_relative_to(target):
+                return False
+
         # Enable operator if new config path does not exist yet.
         if os.path.isdir(old) and not os.path.isdir(new):
             return True
@@ -168,8 +192,22 @@ class PREFERENCES_OT_copy_prev(Operator):
         return os.path.isfile(old_userpref) and not os.path.isfile(new_userpref)
 
     def execute(self, _context):
+        import os
         import shutil
-        shutil.copytree(self._old_path(), self._new_path(), dirs_exist_ok=True, symlinks=True)
+
+        # Light Bender (D127): never copy or write through a link back to the original profile.
+        old, new = self._old_path(), self._new_path()
+
+        def skip_links(directory, names):
+            from pathlib import Path
+            src = Path(directory)
+            dst = Path(new) / src.relative_to(old)
+            return [
+                name for name in names
+                if any(path.is_symlink() or path.is_junction() for path in (src / name, dst / name))
+            ]
+
+        shutil.copytree(old, new, dirs_exist_ok=True, symlinks=True, ignore=skip_links if os.name == 'nt' else None)
 
         # Reload preferences and `recent-files.txt`.
         bpy.ops.wm.read_userpref()

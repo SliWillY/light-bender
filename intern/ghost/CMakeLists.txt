@@ -455,6 +455,10 @@ elseif(WITH_GHOST_X11 OR WITH_GHOST_WAYLAND)
   endif()
 
 elseif(WIN32)
+  # Light Bender (D127): use the product directory without a version suffix.
+  set_property(SOURCE intern/GHOST_SystemPathsWin32.cc APPEND PROPERTY COMPILE_DEFINITIONS
+    "LB_SETTINGS_DIR=\"${LIGHT_BENDER_NAME}\""
+  )
   # # Warnings as errors, this is too strict!
   # if(MSVC)
   #   string(APPEND CMAKE_CXX_FLAGS " /WX")
