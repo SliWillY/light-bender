@@ -597,7 +597,10 @@ static void wm_window_title_text(wmWindowManager *wm,
       }
     }
     else {
-      win_title.append(StringRef("Blender"));
+      /* Light Bender (D127): unnamed secondary windows use the same product title. */
+      fmt::format_to(std::back_inserter(win_title),
+                     LIGHT_BENDER_TITLE " (based on Blender {})",
+                     BKE_blender_version_string());
     }
     return;
   }
@@ -691,8 +694,10 @@ static void wm_window_title_text(wmWindowManager *wm,
   /* If a project is active, display its name. */
   wm_window_title_project_append(win_title);
 
-  win_title.append(StringRef(" — Blender "));
-  win_title.append(StringRef(BKE_blender_version_string()));
+  /* Light Bender (D127): keep the file and project first. */
+  fmt::format_to(std::back_inserter(win_title),
+                 " — " LIGHT_BENDER_TITLE " (based on Blender {})",
+                 BKE_blender_version_string());
 }
 
 static void wm_window_title_state_refresh(wmWindowManager *wm, wmWindow *win)
