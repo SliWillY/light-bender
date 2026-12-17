@@ -20,8 +20,9 @@ CCL_NAMESPACE_BEGIN
 enum class PhotonSplitPolicy { OFF, AUTO, ALWAYS };
 
 /* Read from the environment (PhotonSplitSettings::from_env()):
- * - CYCLES_PHOTON_SPLIT: 0 never splits, 1 always splits. Otherwise let the first eight
- *   passes decide whether later passes split (M3.13.T3-D, D132).
+ * - CYCLES_PHOTON_SPLIT: 0 never splits, 1 always splits. By default, keep splitting after
+ *   eight passes only if the plan split at least one event and at least a quarter of all
+ *   events in those passes (M3.13.T3-D, D132).
  * - CYCLES_PHOTON_SPLIT_N: every event's N_want forced to this power of two (1: no event splits).
  * - CYCLES_PHOTON_SPLIT_BUDGET: family members as a share of the pass's paths (default 0.01).
  * - CYCLES_PHOTON_SPLIT_VERIFY: on the CPU, 1 retraces each event with the parent's own

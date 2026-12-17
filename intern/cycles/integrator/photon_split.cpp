@@ -117,15 +117,15 @@ void PhotonSplitHistory::set_pass(const int pass,
   }
   passes_[size_t(pass) - 1] = std::move(sums);
   if (settings.mode == PhotonSplitPolicy::AUTO && pass == decision_pass && !decided_) {
-    /* Decide once, from completed passes only. With no events, keep looking for
-     * rare heavy photons. A plan right on the quarter also keeps the split. */
+    /* M3.13.T3-D: decide once, from completed passes only. With no events, spare
+     * later passes the cost of looking for rare heavy photons. */
     int64_t events = 0;
     int64_t split = 0;
     for (int i = 0; i < decision_pass; i++) {
       events += passes_[i].events;
       split += passes_[i].split;
     }
-    stand_down_ = 4 * split < events;
+    stand_down_ = split == 0 || 4 * split < events;
     decided_ = true;
     LOG_INFO << "Caustic photons: automatic split after pass " << decision_pass << ": " << events
              << " events, " << split << " split, "
