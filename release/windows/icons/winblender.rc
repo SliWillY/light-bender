@@ -23,12 +23,13 @@ BEGIN
     BLOCK "04090000"
     BEGIN
       VALUE "FileVersion", BLEN_VER_RC_STR
-      VALUE "ProductVersion", BLEN_VER_RC_STR
-      VALUE "CompanyName", "Blender Foundation"
-      VALUE "FileDescription", "Blender"
+      // Light Bender (D127): distinguish this application in Explorer.
+      VALUE "ProductVersion", LB_PRODUCT_VERSION
+      VALUE "CompanyName", LB_PRODUCT_NAME
+      VALUE "FileDescription", LB_PRODUCT_NAME
       VALUE "LegalCopyright", "GPLv3 (Blender Foundation)"
       VALUE "OriginalFilename", "blender.exe"
-      VALUE "ProductName", "Blender"
+      VALUE "ProductName", LB_PRODUCT_NAME
     END
   END
   BLOCK "VarFileInfo"

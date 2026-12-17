@@ -163,6 +163,9 @@ endif()
 # MSVC 2010 gives linking errors with the manifest.
 if(WIN32 AND NOT UNIX)
   add_definitions(
+    # Light Bender (D127): preserve the file version and identify the product separately.
+    -DLB_PRODUCT_NAME="${LIGHT_BENDER_NAME}"
+    -DLB_PRODUCT_VERSION="${LIGHT_BENDER_VERSION}"
     -DBLEN_VER_RC_STR="${BLENDER_VERSION}"
     -DBLEN_VER_RC_1=${BLENDER_VERSION_MAJOR}
     -DBLEN_VER_RC_2=${BLENDER_VERSION_MINOR}
