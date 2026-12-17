@@ -889,11 +889,13 @@ ccl_device int integrate_surface(KernelGlobals kg,
     else
 #endif
     {
-#ifdef __PHOTON_CLASS_RULE__
-#  ifdef __PATH_GUIDING__
+#ifdef __PHOTON_HUNKS__
+#  ifdef __PHOTON_CLASS_RULE__
+#    ifdef __PATH_GUIDING__
       /* Light Bender (D63), M3.11.T1F: the class rule's reflection classes under Path Guiding,
        * before Filter Glossy can raise the alphas (no-op while the cut's threshold is on). */
       photon_closures_freeze_class(kg, &sd);
+#    endif
 #  endif
 #endif
       /* Filter closures. */
