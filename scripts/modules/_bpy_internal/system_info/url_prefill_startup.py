@@ -26,8 +26,10 @@ def url_from_blender() -> str:
     try:
         report_url = Path(__file__).with_name("report_url.txt").read_text(encoding="utf-8").strip()
     except OSError:
-        return ""
+        report_url = ""
     if not report_url:
+        # Light Bender (D127): explain the empty address before the console closes.
+        print("Bug reports are not set up in this build.")
         return ""
 
     print("Collecting system information...")

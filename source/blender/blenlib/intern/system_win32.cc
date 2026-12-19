@@ -615,6 +615,7 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
       std::wstring(filepath_crashlog_utf16);
 
   TASKDIALOGCONFIG config = {0};
+  /* Light Bender (D127): keep the optional report button last. */
   const TASKDIALOG_BUTTON buttons[] = {{IDRETRY, L"Restart"},
                                        {IDHELP, L"View Crash Log"},
                                        {IDCLOSE, L"Close"},
@@ -625,6 +626,7 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
   config.hInstance = 0;
   config.dwCommonButtons = 0;
   config.pszMainIcon = TD_ERROR_ICON;
+  /* Light Bender (D127): use our title and omit reporting without a URL. */
   config.pszWindowTitle = L"" LB_CRASH_NAME;
   config.pszMainInstruction = L"" LB_CRASH_NAME " has stopped working";
   config.pszContent = full_message_16.c_str();

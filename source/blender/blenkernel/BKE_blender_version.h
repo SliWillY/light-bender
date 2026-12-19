@@ -31,6 +31,7 @@ namespace blender {
 /* Light Bender (D127): keep the product separate from Blender's API and file versions. */
 #define LIGHT_BENDER_NAME "Light Bender"
 #define LIGHT_BENDER_VERSION "1.0"
+/* Light Bender (D127): no query string here. The reporting helpers append their own. */
 #define LIGHT_BENDER_URL ""
 #define LIGHT_BENDER_TITLE LIGHT_BENDER_NAME " " LIGHT_BENDER_VERSION
 

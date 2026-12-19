@@ -2970,6 +2970,7 @@ class USERPREF_PT_studiolight_light_editor(StudioLightPanel, Panel):
 # Experimental Panels
 
 # Also used for "Developer Tools" which are stored in `preferences.experimental` too.
+# Light Bender (D127): no tracker URL prefix for experimental features.
 def _draw_experimental_items(layout, preferences, items):
     experimental = preferences.experimental
 

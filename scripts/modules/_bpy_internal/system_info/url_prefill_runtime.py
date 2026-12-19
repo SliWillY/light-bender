@@ -23,6 +23,7 @@ def url_from_blender():
 
     query_params = {
         "type": "bug_report",
+        # Light Bender (D127): identify this build to the issue tracker.
         "project": "light-bender",
     }
 
