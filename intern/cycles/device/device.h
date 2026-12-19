@@ -224,6 +224,12 @@ class Device {
     return false;
   }
 
+  /* Light Bender (D63), B9: optional split modules, as for Guiding. */
+  virtual bool has_photon_split_kernels() const
+  {
+    return false;
+  }
+
   /* Guiding of the caustic photon pass on this GPU (M3.7.T3F): whether the build also has its
    * kernels (OptiXDevice: the guided CUDA binary and OptiX modules). Without them photons render
    * unguided there. Logs the reason once if not. */

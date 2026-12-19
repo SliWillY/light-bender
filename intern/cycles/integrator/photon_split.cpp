@@ -4,6 +4,7 @@
 
 #include "integrator/photon_split.h"
 
+#include "device/device.h"
 #include "util/log.h"
 
 #include <algorithm>
@@ -14,19 +15,22 @@
 
 CCL_NAMESPACE_BEGIN
 
-PhotonSplitPolicy PhotonSplitSettings::mode_from_env()
+PhotonSplitPolicy PhotonSplitSettings::mode_from_env(const Device *device)
 {
   const char *split = getenv("CYCLES_PHOTON_SPLIT");
+  if (device && !device->has_photon_split_kernels()) {
+    return PhotonSplitPolicy::OFF;
+  }
   if (!split || !*split) {
     return PhotonSplitPolicy::AUTO;
   }
   return atoi(split) ? PhotonSplitPolicy::ALWAYS : PhotonSplitPolicy::OFF;
 }
 
-PhotonSplitSettings PhotonSplitSettings::from_env()
+PhotonSplitSettings PhotonSplitSettings::from_env(const Device *device)
 {
   PhotonSplitSettings settings;
-  settings.mode = mode_from_env();
+  settings.mode = mode_from_env(device);
   if (!settings.enabled()) {
     return settings;
   }
@@ -94,6 +98,15 @@ void PhotonSplitHistory::clear()
   passes_.clear();
   decided_ = false;
   stand_down_ = false;
+}
+
+/* B9 R-1: a bad replay loses only its own records. Warn once across tiles. */
+void PhotonSplitHistory::warn_mismatch()
+{
+  if (!warned_) {
+    LOG_WARNING << "Caustic photons: split prefix mismatch, dropping affected children";
+    warned_ = true;
+  }
 }
 
 bool PhotonSplitHistory::active(const int pass, const PhotonSplitSettings &settings) const
@@ -205,7 +218,9 @@ PhotonSplitPassSums PhotonSplitPassLog::sums() const
       out.push_back(group);
     }
   }
-  return {std::move(out), num_events, num_split, true};
+  /* B9 R-1: a forced unsplit pass tells us nothing about the fraction the plan
+   * would split. Keep its group data for q, but omit it from the decision. */
+  return {std::move(out), memory_limited ? 0 : num_events, memory_limited ? 0 : num_split, true};
 }
 
 uint64_t photon_split_budget(const PhotonSplitSettings &settings, const int num_paths)

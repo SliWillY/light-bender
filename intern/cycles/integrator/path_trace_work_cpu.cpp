@@ -721,6 +721,8 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
           uint guide_word = PHOTON_GUIDE_NONE;
           /* The trace notes the path's event and left-out candidates here (a parent). */
           PhotonSplitPath context;
+          /* B9 R-1: a nested task must return the outer trace its context. */
+          PhotonSplitPath *previous = photon_split_path;
           photon_split_path = &context;
           const int num = kernels_.integrator_photon_trace(kernel_globals,
                                                            &state,
@@ -730,7 +732,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
                                                            max_photons_per_path,
                                                            &capped,
                                                            &guide_word);
-          photon_split_path = nullptr;
+          photon_split_path = previous;
           if (i < chunk_size) {
             first_records[i] = size_t(num);
           }
@@ -902,7 +904,9 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
       context.event_step = event.step;
       context.event_caster = event.caster;
       context.ordinal = event.ordinal;
+      context.mismatch = 1;
       const double start = time_dt();
+      PhotonSplitPath *previous = photon_split_path;
       photon_split_path = &context;
       const int num = kernels_.integrator_photon_trace(kernel_globals,
                                                        &state,
@@ -912,7 +916,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
                                                        max_photons_per_path,
                                                        &capped,
                                                        &guide_word);
-      photon_split_path = nullptr;
+      photon_split_path = previous;
       child.time = time_dt() - start;
       child.attempts = context.attempts;
       child.fallback = context.fallback;
@@ -933,6 +937,10 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
         }
         child.records_differ = differ ? 1 : 0;
         child.num_records = num;
+        return;
+      }
+      if (child.mismatch || child.prefix_count_mismatch) {
+        child.num_records = 0;
         return;
       }
       /* A child: its records from the parent's `records_before` on (those before are the

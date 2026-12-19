@@ -202,7 +202,7 @@ PhotonCausticsGPU::PhotonCausticsGPU(Device *device,
                                      const bool launch_room_needed)
     : device_(device),
       queue_(queue),
-      split_settings_(PhotonSplitSettings::from_env()),
+      split_settings_(PhotonSplitSettings::from_env(device)),
       split_(device, "photon_split", MEM_READ_ONLY, MEM_FLAG_NO_HOST_FALLBACK),
       split_events_(device, "photon_split_events", MEM_READ_WRITE),
       split_children_(device, "photon_split_children", MEM_READ_WRITE),
@@ -1227,7 +1227,7 @@ bool PhotonCausticsGPU::reservation_holds(const int num_paths,
   return int64_t(num_paths) <= 2 * int64_t(reserved_paths_) &&
          (!shade_raytrace || reserved_raytrace_) && (!volume || reserved_volume_) &&
          full == reserved_full_ && guiding == reserved_guiding_ &&
-         split_settings_.mode == PhotonSplitSettings::mode_from_env();
+         split_settings_.mode == PhotonSplitSettings::mode_from_env(device_);
 }
 
 void PhotonCausticsGPU::reserve(const int num_paths,
@@ -2079,7 +2079,12 @@ bool PhotonCausticsGPU::trace_batch(const uint path_offset,
       }
       continue;
     }
-    if (split_child_ && counters[PHOTON_SPLIT_MISMATCH]) {
+    if (parent && counters[PHOTON_GPU_COUNTER_CACHE_MISS]) {
+      /* B9 R-1: after the last retry a replay might see different tiles.
+       * Leave every parent in this batch at full power. */
+      counters_.data()[PHOTON_SPLIT_EVENTS] = 0;
+    }
+    if (split_child_ && counters[PHOTON_SPLIT_MISMATCH] && split_settings_.verify) {
       device_->set_error("Caustic photons: split prefix mismatch");
       return false;
     }
@@ -2304,6 +2309,7 @@ bool PhotonCausticsGPU::split_plan()
                         extra(4 * n, split_sort_.data_size) * sizeof(uint) +
                         extra(children, split_children_.size()) * sizeof(PhotonSplitChild);
   if (growth && !device_has_memory(growth)) {
+    log.memory_limited = true;
     LOG_INFO << "Caustic photons (GPU): pass " << log.pass
              << " has no room for the split plan, keeping N = 1";
     for (PhotonSplitEvent &e : events) {
@@ -2411,6 +2417,9 @@ bool PhotonCausticsGPU::split_trace_children(int batch_paths,
   for (const PhotonSplitChild &child : log.children) {
     log.num_fallback += child.fallback;
     log.num_mismatch += child.mismatch || child.prefix_count_mismatch;
+  }
+  if (log.num_mismatch) {
+    split_history_.warn_mismatch();
   }
   log.num_children = n;
   log.num_child_records = stored - log.num_parent_records;
@@ -2910,16 +2919,25 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
       else if (num_stored > limit) {
         /* M3.13.T3-D: the complete count includes children beyond the end of the
          * array. Grow for all of them before falling back to a prefix. */
-        if (may_grow() && num_stored <= PHOTON_GPU_MAX_STORED &&
-            (!growth_ceiling_ || num_stored <= growth_ceiling_))
-        {
+        if (may_grow()) {
+          /* B9: leave room for variation between passes, as for the parents. */
+          size_t capacity = std::min(size_t(num_stored * 1.25) + 65536, PHOTON_GPU_MAX_STORED);
+          if (growth_ceiling_) {
+            capacity = std::min(capacity, std::max(growth_ceiling_, capacity_));
+          }
           growth_volume_share_ = use_volume_ ? double(count_volume(limit)) / double(limit) : 0.0;
           if (device_->have_error()) {
             return false;
           }
-          if (device_has_memory(growth_with_volume(num_stored))) {
+          if (capacity > capacity_ && !device_has_memory(growth_with_volume(capacity))) {
+            const size_t fits = growth_fitting(num_stored);
+            capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
+          }
+          if (capacity > capacity_) {
+            LOG_INFO << "Caustic photons (GPU): pass " << emit.pass << " stores " << num_stored
+                     << " photons with children, growing to " << capacity << " and tracing again";
             num_growths++;
-            if (!grow_pass_arrays(num_stored, num_stored)) {
+            if (!grow_pass_arrays(capacity, num_stored)) {
               return false;
             }
             limit = capacity_;
@@ -3596,28 +3614,9 @@ void PhotonCausticsGPU::free_volume_memory()
   }
 }
 
-void PhotonCausticsGPU::free_growth()
+/* B9: the split can finish long before the renderer gives the other arrays back. */
+void PhotonCausticsGPU::free_split_growth()
 {
-  if (capacity_ == 0) {
-    return;
-  }
-  const size_t before = memory_size();
-  /* The render call's maps, and a pass traced but not built yet (its photons are in the pass
-   * arrays). */
-  clear_map();
-  has_pending_ = false;
-  pending_photons_ = 0;
-  pending_volume_ = 0;
-  pending_counted_ = false;
-  /* The map cache holds the maps of one scene state; what follows is another (a view layer) or
-   * nothing (device_free()). */
-  cache_clear();
-  cache_photons_.free();
-  cache_cells_.free();
-  cache_volume_photons_.free();
-  cache_accel_.free();
-  free_volume_memory();
-  /* Scratch allocated where a pass needs it. */
   split_.free();
   /* M3.13.T3-D: keep the plan space claimed before the integrator states. */
   if (split_settings_.enabled()) {
@@ -3642,6 +3641,31 @@ void PhotonCausticsGPU::free_growth()
   }
   split_left_.free();
   split_log_ = PhotonSplitPassLog();
+}
+
+void PhotonCausticsGPU::free_growth()
+{
+  if (capacity_ == 0) {
+    return;
+  }
+  const size_t before = memory_size();
+  /* The render call's maps, and a pass traced but not built yet (its photons are in the pass
+   * arrays). */
+  clear_map();
+  has_pending_ = false;
+  pending_photons_ = 0;
+  pending_volume_ = 0;
+  pending_counted_ = false;
+  /* The map cache holds the maps of one scene state; what follows is another (a view layer) or
+   * nothing (device_free()). */
+  cache_clear();
+  cache_photons_.free();
+  cache_cells_.free();
+  cache_volume_photons_.free();
+  cache_accel_.free();
+  free_volume_memory();
+  /* Scratch allocated where a pass needs it. */
+  free_split_growth();
   path_counts_.free();
   path_offsets_.free();
   /* Guiding's words (guide_ensure_arrays()). */
@@ -5051,6 +5075,13 @@ bool PhotonCausticsGPU::build_map(PhotonPassGPUStats &stats)
   if (pending_split_ && pending_emit_.num_lights > 0) {
     split_log_.time_build = stats.build_time;
     photon_split_write_log(split_settings_.log_prefix, split_log_);
+  }
+  if (pending_split_ && !split_history_.active(int(pending_emit_.pass) + 1, split_settings_)) {
+    const size_t before = memory_size();
+    free_split_growth();
+    LOG_INFO << "Caustic photons (GPU): split back to its reservation after pass "
+             << pending_emit_.pass << ", photon memory " << before << " -> " << memory_size()
+             << " bytes";
   }
   if (num_beam > 0 && getenv("CYCLES_PHOTON_BEAM_CHECK")) {
     check_volume_accel(map);

@@ -862,7 +862,8 @@ ccl_device_inline bool photon_split_store(PhotonSplitPath *split,
 {
   if (split->child >= 0) {
     photon.power = float3(photon.power) * split->scale;
-    return k >= split->skip;
+    /* B9 R-1: reject a bad prefix before reserving a surface or volume record. */
+    return !split->mismatch && split->records_before == split->skip && k >= split->skip;
   }
   if (split->event) {
     const float3 p = float3(photon.power);
@@ -5751,10 +5752,8 @@ ccl_device bool photon_split_child_redraw(ccl_private PhotonSplitPath *split,
   if (split == nullptr || split->child < 0 || step != split->event_step) {
     return false;
   }
-#  ifdef __KERNEL_GPU__
   /* A child starts with mismatch set, so a prefix ending before this step fails too. */
   split->mismatch = 0;
-#  endif
   const int k = split->event_caster;
   if (photon_split_sample_cell(kg, sd, emit, *rand_bsdf) != k) {
     split->mismatch = 1;

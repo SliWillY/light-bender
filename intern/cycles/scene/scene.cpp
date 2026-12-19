@@ -622,7 +622,7 @@ void Scene::update_kernel_features()
   if (use_photon_caustics && device->info.type == DEVICE_OPTIX) {
     kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS;
     /* Light Bender (D63), M3.13.T3-D: automatic renders start with the split trace. */
-    if (PhotonSplitSettings::mode_from_env() != PhotonSplitPolicy::OFF) {
+    if (PhotonSplitSettings::mode_from_env(device) != PhotonSplitPolicy::OFF) {
       kernel_features |= KERNEL_FEATURE_PHOTON_CAUSTICS_SPLIT;
     }
     /* Volume Caustics: the beam estimate and volume shading with it (kernel_photon_volume.cu). */

@@ -215,6 +215,9 @@ class OptiXDevice : public CUDADevice {
   /* The same for Guiding's binary and modules (has_photon_guide_kernels()). */
   mutable std::once_flag photon_guide_kernels_once_;
   mutable bool photon_guide_kernels_available_ = false;
+  /* Light Bender (D63), B9: the two split modules. */
+  mutable std::once_flag photon_split_kernels_once_;
+  mutable bool photon_split_kernels_available_ = false;
   /* The same for the classed copies of the photon binaries (has_photon_classes_kernels()). */
   mutable std::once_flag photon_classes_kernels_once_;
   mutable bool photon_classes_kernels_available_ = false;
@@ -312,6 +315,8 @@ class OptiXDevice : public CUDADevice {
   bool has_photon_caustics_kernels() const override;
   bool has_photon_volume_kernels() const override;
   bool has_photon_guide_kernels() const override;
+  /* Light Bender (D63), B9. */
+  bool has_photon_split_kernels() const override;
   bool has_photon_classes_kernels() const override;
   bool has_photon_camera_kernel() const override;
 

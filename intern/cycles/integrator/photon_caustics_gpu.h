@@ -230,6 +230,7 @@ class PhotonCausticsGPU {
    * (free_volume_memory()) are freed, the render call's maps and a pass not yet built dropped. The
    * next passes grow them again where the memory allows (M3.GF, gate review B-m2). */
   void free_growth();
+  void free_split_growth();
   /* Whether a photon trace launch took its stack's memory anew (launch_room_seen()). */
   bool launch_room_needed() const
   {

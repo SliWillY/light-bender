@@ -1207,6 +1207,13 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
     }
     if (use_split) {
       /* M3.13.T3-D run 2e: the pass's sums, for the cross-pass plan of the passes after it. */
+      if (split_log.num_mismatch) {
+        photon_split_history_.warn_mismatch();
+        if (split_settings.verify) {
+          device_->set_error("Caustic photons: split prefix mismatch");
+          break;
+        }
+      }
       photon_split_history_.set_pass(pass, split_log.sums(), split_settings);
     }
     if (emit.num_lights > 0) {

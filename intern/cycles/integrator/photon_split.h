@@ -17,6 +17,8 @@
 
 CCL_NAMESPACE_BEGIN
 
+class Device;
+
 enum class PhotonSplitPolicy { OFF, AUTO, ALWAYS };
 
 /* Read from the environment (PhotonSplitSettings::from_env()):
@@ -47,8 +49,8 @@ struct PhotonSplitSettings {
   {
     return mode != PhotonSplitPolicy::OFF;
   }
-  static PhotonSplitPolicy mode_from_env();
-  static PhotonSplitSettings from_env();
+  static PhotonSplitPolicy mode_from_env(const Device *device = nullptr);
+  static PhotonSplitSettings from_env(const Device *device = nullptr);
 };
 
 /* M3.13.T3-D run 2e: one group's (an event's light and caster) sum of s, as fixed point, and its
@@ -86,6 +88,7 @@ struct PhotonSplitPassSums {
 class PhotonSplitHistory {
  public:
   void clear();
+  void warn_mismatch();
   bool active(int pass, const PhotonSplitSettings &settings) const;
   void set_pass(int pass, PhotonSplitPassSums sums, const PhotonSplitSettings &settings);
   /* The sums of `pass` (empty where not set). */
@@ -95,6 +98,7 @@ class PhotonSplitHistory {
 
  private:
   static constexpr int decision_pass = 8;
+  bool warned_ = false;
   bool decided_ = false;
   bool stand_down_ = false;
   vector<PhotonSplitPassSums> passes_;
@@ -120,6 +124,7 @@ struct PhotonSplitPassLog {
   int num_split = 0;
   int num_families_dropped = 0;
   uint64_t num_children = 0;
+  bool memory_limited = false;
   int num_mismatch = 0;
   int num_fallback = 0;
   int num_verify = 0;

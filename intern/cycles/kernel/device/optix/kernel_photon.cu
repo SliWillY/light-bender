@@ -137,6 +137,7 @@ ccl_device void photon_split_finish(KernelPhotonBatch *batch,
     c.mismatch = p.mismatch;
     c.prefix_count_mismatch = p.records_before != p.skip;
     if (c.mismatch || c.prefix_count_mismatch) {
+      c.num_records = 0;
       atomicAdd(&batch->counters[PHOTON_SPLIT_MISMATCH], 1u);
     }
     return;
