@@ -1128,6 +1128,7 @@ class WM_OT_url_open_preset(Operator):
 
     # This list is: (enum_item, url) pairs.
     # Allow dynamically extending.
+    # Light Bender (D127): no upstream bug-report preset.
     preset_items = [
         # Dynamic URL's.
         (('RELEASE_NOTES', iface_("Release Notes"),
@@ -3473,8 +3474,9 @@ class WM_MT_splash_quick_setup(Menu):
 
         layout.operator_context = 'EXEC_DEFAULT'
 
-        old_version = bpy.types.PREFERENCES_OT_copy_prev.previous_version()
-        can_import = bpy.types.PREFERENCES_OT_copy_prev.poll(context) and old_version
+        # Light Bender (D127): name the profile that will actually be imported.
+        profile = bpy.types.PREFERENCES_OT_copy_prev._previous_profile()
+        can_import = profile and bpy.types.PREFERENCES_OT_copy_prev.poll(context)
 
         if can_import:
             layout.label(text="Import Preferences From Previous Version")
@@ -3485,7 +3487,7 @@ class WM_MT_splash_quick_setup(Menu):
             col = split.column()
             col.operator(
                 "preferences.copy_prev",
-                text=iface_("Import Blender {:d}.{:d} Preferences", "Operator").format(*old_version),
+                text=iface_("Import {:s} {:d}.{:d} Preferences", "Operator").format(profile[0], *profile[1]),
                 icon='NONE',
                 translate=False,
             )

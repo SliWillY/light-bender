@@ -101,58 +101,41 @@ class PREFERENCES_OT_copy_prev(Operator):
     bl_label = "Copy Previous Settings"
 
     @classmethod
-    def _old_version_path(cls, version):
-        # Light Bender (D127): on Windows, only read the original Blender profile.
+    def _previous_profile(cls):
         import os
-        if os.name == 'nt':
-            return os.path.join(os.environ["APPDATA"], "Blender Foundation", "Blender",
-                                "{:d}.{:d}".format(*version))
-        return bpy.utils.resource_path('USER', major=version[0], minor=version[1])
 
-    @classmethod
-    def previous_version(cls):
-        import os
-        # Find config folder from previous version.
-        #
-        # Always allow to load startup data from any release from current major release cycle, and the previous one.
-
-        # NOTE: This value may need to be updated when the release cycle system is modified.
-        # Here could be `6` in theory (Blender 3.6 LTS), just give it a bit of extra room, such that it does not have to
-        # be updated if there ever exist a 3.7 release e.g.
-        MAX_MINOR_VERSION_FOR_PREVIOUS_MAJOR_LOOKUP = 10
-
-        version_new = bpy.app.version[:2]
-        # Light Bender (D127): stock Blender of the same version is also a source.
-        version_old = list(version_new)
-        if os.name == 'nt':
-            if not os.environ.get("APPDATA"):
-                return None
-        else:
-            version_old[1] -= 1
-
-        while True:
-            while version_old[1] >= 0:
-                path = cls._old_version_path(version_old)
-                if os.name == 'nt':
-                    found = os.path.isfile(os.path.join(path, "config", "userpref.blend"))
-                else:
-                    found = os.path.isdir(path)
-                if found:
-                    return tuple(version_old)
-                version_old[1] -= 1
-            if version_new[0] == version_old[0]:
-                # Retry with older major version.
-                version_old[0] -= 1
-                version_old[1] = MAX_MINOR_VERSION_FOR_PREVIOUS_MAJOR_LOOKUP
-            else:
-                break
-
+        # Light Bender (D127): try our own older releases before any Blender profile.
+        # Stock Blender of the current version is also a source on Windows.
+        major, minor = bpy.app.version[:2]
+        windows = os.name == 'nt'
+        if windows and not os.environ.get("APPDATA"):
+            return None
+        for product in (("Light Bender", "Blender") if windows else ("Blender",)):
+            first = minor if windows and product == "Blender" else minor - 1
+            # Include the previous major release, with room for up to ten minor versions.
+            for m, last in ((major, first), (major - 1, 10)):
+                for n in range(last, -1, -1):
+                    if windows:
+                        folder = "Light Bender" if product == "Light Bender" else os.path.join(
+                            "Blender Foundation", "Blender")
+                        path = os.path.join(os.environ["APPDATA"], folder, f"{m}.{n}")
+                        if os.path.isfile(os.path.join(path, "config", "userpref.blend")):
+                            return product, (m, n), path
+                    else:
+                        path = bpy.utils.resource_path('USER', major=m, minor=n)
+                        if os.path.isdir(path):
+                            return product, (m, n), path
         return None
 
     @classmethod
+    def previous_version(cls):
+        profile = cls._previous_profile()
+        return profile[1] if profile else None
+
+    @classmethod
     def _old_path(cls):
-        version_old = cls.previous_version()
-        return cls._old_version_path(version_old) if version_old else None
+        profile = cls._previous_profile()
+        return profile[2] if profile else None
 
     @classmethod
     def _new_path(cls):
@@ -177,9 +160,10 @@ class PREFERENCES_OT_copy_prev(Operator):
         # Light Bender (D127): a custom resource directory must never copy into Blender.
         if os.name == 'nt':
             from pathlib import Path
-            stock = Path(old).resolve().parent
+            stock = (Path(os.environ["APPDATA"]) / "Blender Foundation" / "Blender").resolve()
             target = Path(new).resolve()
-            if target.is_relative_to(stock) or stock.is_relative_to(target):
+            source = Path(old).resolve()
+            if any(target.is_relative_to(p) or p.is_relative_to(target) for p in (stock, source)):
                 return False
 
         # Enable operator if new config path does not exist yet.

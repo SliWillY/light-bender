@@ -178,6 +178,38 @@ static bool register_blender_prog_id(const char *prog_id,
   return true;
 }
 
+#  ifdef WITH_BLENDER_THUMBNAILER
+/* Light Bender (D127), B9: BlendThumb shares its class ID with Blender. Never replace
+ * another installation's server, or unregister a handler we do not own. */
+static bool thumbnail_handler_allowed(const char *server, const char *ours, bool installing)
+{
+  return server ? _stricmp(server, ours) == 0 : installing;
+}
+
+static void update_thumbnail_handler(const bool installing)
+{
+  const char *key = "CLSID\\{D45F043D-F17F-4e8a-8435-70971D9FA46D}\\InProcServer32";
+  char server[FILE_MAX];
+  DWORD size = sizeof(server);
+  const LSTATUS result = RegGetValueA(
+      HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, server, &size);
+  if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND)
+  {
+    return;
+  }
+  char install_dir[FILE_MAXDIR], dll[FILE_MAX];
+  BLI_windows_get_executable_dir(install_dir);
+  SNPRINTF(dll, "%s\\BlendThumb.dll", install_dir);
+  if (!thumbnail_handler_allowed(result == ERROR_SUCCESS ? server : nullptr, dll, installing)) {
+    return;
+  }
+  char system_dir[FILE_MAXDIR], reg_cmd[FILE_MAX * 2];
+  GetSystemDirectory(system_dir, sizeof(system_dir));
+  SNPRINTF(reg_cmd, "%s\\regsvr32 %s/s \"%s\"", system_dir, installing ? "" : "/u ", dll);
+  system(reg_cmd);
+}
+#  endif
+
 bool BLI_windows_register_blend_extension(const bool all_users)
 {
   if (BLI_windows_is_store_install()) {
@@ -260,16 +292,8 @@ bool BLI_windows_register_blend_extension(const bool all_users)
   }
 
 #  ifdef WITH_BLENDER_THUMBNAILER
-  {
-    char reg_cmd[MAX_PATH * 2];
-    char install_dir[FILE_MAXDIR];
-    char system_dir[FILE_MAXDIR];
-    BLI_windows_get_executable_dir(install_dir);
-    GetSystemDirectory(system_dir, sizeof(system_dir));
-    const char *thumbnail_handler = "BlendThumb.dll";
-    SNPRINTF(reg_cmd, "%s\\regsvr32 /s \"%s\\%s\"", system_dir, install_dir, thumbnail_handler);
-    system(reg_cmd);
-  }
+  /* Light Bender (D127). */
+  update_thumbnail_handler(true);
 #  endif
 
   RegCloseKey(root);
@@ -312,16 +336,8 @@ bool BLI_windows_unregister_blend_extension(const bool all_users)
   }
 
 #  ifdef WITH_BLENDER_THUMBNAILER
-  {
-    char reg_cmd[MAX_PATH * 2];
-    char install_dir[FILE_MAXDIR];
-    char system_dir[FILE_MAXDIR];
-    BLI_windows_get_executable_dir(install_dir);
-    GetSystemDirectory(system_dir, sizeof(system_dir));
-    const char *thumbnail_handler = "BlendThumb.dll";
-    SNPRINTF(reg_cmd, "%s\\regsvr32 /u /s \"%s\\%s\"", system_dir, install_dir, thumbnail_handler);
-    system(reg_cmd);
-  }
+  /* Light Bender (D127). */
+  update_thumbnail_handler(false);
 #  endif
 
   lresult = RegOpenKeyEx(hkey, "OpenWithProgids", 0, KEY_ALL_ACCESS, &hkey);

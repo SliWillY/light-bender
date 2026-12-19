@@ -58,7 +58,7 @@ bool BKE_appdir_folder_documents(char *dir) ATTR_NONNULL(1) ATTR_WARN_UNUSED_RES
 /**
  * Get the user's cache directory, i.e.
  * - Linux: `$HOME/.cache/blender/`
- * - Windows: `%USERPROFILE%\AppData\Local\Blender Foundation\Blender\Cache\`
+ * - Windows: `%USERPROFILE%\AppData\Local\Light Bender\Cache\`
  * - MacOS: `$HOME/Library/Caches/Blender/`
  *
  * \note In rare cases when the cache directory is inaccessible,
@@ -195,7 +195,8 @@ enum {
 
 #define BLENDER_STARTUP_FILE "startup.blend"
 #define BLENDER_USERPREF_FILE "userpref.blend"
-#define BLENDER_QUIT_FILE "quit.blend"
+/* Light Bender (D127): both products can use the same temporary directory. */
+#define BLENDER_QUIT_FILE "light-bender-quit.blend"
 #define BLENDER_BOOKMARK_FILE "bookmarks.txt"
 #define BLENDER_HISTORY_FILE "recent-files.txt"
 #define BLENDER_RECENT_SEARCHES_FILE "recent-searches.txt"
