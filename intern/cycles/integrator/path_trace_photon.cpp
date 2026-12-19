@@ -119,7 +119,7 @@ void PathTrace::photon_caustics_set_first_radius(const vector<float3> &positions
   }
   const KernelCamera &cam = device_scene_->data.cam;
   const float custom_angle = (cam.type == CAMERA_CUSTOM) ?
-                                 path_trace_works_[0]->photon_custom_camera_angle() :
+                                 path_trace_works_[0]->photon_custom_camera_angle(nullptr) :
                                  0.0f;
   const PhotonCausticsAutoRadius result = photon_caustics_auto_radius(
       cam, params, positions, custom_angle);
@@ -646,16 +646,19 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * already clipped this layer's count to the subset. A GPU work may cover only part of it. */
   uint slabs = 0;
   uint first_level = 0;
-  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive) {
-    /* M3.13.T2 (D133): even with a time limit, Noise Threshold gives us a minimum
-     * to size the first slabs by. The viewport keeps the progressive sequence. */
+  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive &&
+      render_scheduler_.get_time_limit() == 0.0)
+  {
+    /* B9: a pixel may stop at the first filter or run out of samples first.
+     * With a time limit even the first pass is not guaranteed. */
+    const uint samples = uint(render_scheduler_.get_num_samples());
     if (render_scheduler_.is_adaptive_sampling_used()) {
-      while (first_level < 10 && (2 << first_level) <= photon_budget_adaptive_.min_samples) {
-        first_level++;
-      }
+      const uint passes = std::min(samples,
+                                   uint(photon_budget_first_filter(photon_budget_adaptive_) + 1));
+      first_level = photon_caustics_first_level(device_scene_, passes);
     }
-    else if (render_scheduler_.get_time_limit() == 0.0) {
-      slabs = uint(render_scheduler_.get_num_samples());
+    else {
+      slabs = samples;
     }
   }
   photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_, slabs, first_level);
@@ -716,10 +719,9 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * while the viewport starts again after a change (navigation), with fewer paths then. Above the
    * final divider a pass that isn't kept traces Photons / divider^2 paths, the same per divided
    * pixel, and isn't kept. */
-  /* M3.13.T2: maps from a different partition have different photon times. Allow 25 bits
-   * for up to 2^24 fixed slabs and four for Noise Threshold's first level. */
-  photon_cache_begin((photon_caustics_params_.cache_generation << 29) | (first_level << 25) |
-                     slabs);
+  /* B9: fixed slabs use up to 2^24. Keep adaptive levels in a disjoint range. */
+  const uint partition = first_level ? (1u << 25) | first_level : slabs;
+  photon_cache_begin((photon_caustics_params_.cache_generation << 29) | partition);
   /* Guiding (M3.7.T3): the passes that may be kept are emitted without it
    * (PhotonCausticsPass::guide_begin_pass()). */
   const int guide_kept_passes = photon_caustics_params_.use_cache ?

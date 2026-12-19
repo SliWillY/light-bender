@@ -350,6 +350,8 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
  * baking, whose samples can't follow a slab. Call after the scene's device update. */
 bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params);
 
+uint photon_caustics_first_level(const DeviceScene *device_scene, const uint passes);
+
 /* The seed of the gather's dither far from the origin (KernelPhotonMap::dither_seed) for the pass
  * whose emission seed is `pass_seed`: a new dither per pass and per seed (M3.6.T3F item 5). */
 uint photon_caustics_dither_seed(const uint pass_seed);

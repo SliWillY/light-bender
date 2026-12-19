@@ -895,6 +895,19 @@ static int photon_caustics_time_slabs_setting()
   return setting;
 }
 
+uint photon_caustics_first_level(const DeviceScene *device_scene, const uint passes)
+{
+  /* B9: probe passes have their own sequence and cannot fill a kept slab. */
+  const bool separate = device_scene->data.film.pass_photon_nt != PASS_UNUSED &&
+                        photon_caustics_time_slabs_setting() != 2;
+  const uint kept = separate ? passes - photon_nt_probe_count(passes) : passes;
+  uint level = 0;
+  while ((2u << level) <= kept) {
+    level++;
+  }
+  return level;
+}
+
 bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params)
 {
   const int forced = photon_caustics_time_slabs_setting();
