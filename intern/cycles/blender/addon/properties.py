@@ -1768,7 +1768,9 @@ class CyclesObjectSettings(bpy.types.PropertyGroup):
 
     photon_caustics_receive: BoolProperty(
         name="Receive",
-        description="Receive photon caustics on this object",
+        # Light Bender (D63), B9.
+        description="Receive photon caustics on this object. "
+        "When off, this object receives no caustic light at all, direct or bounced",
         update=update_photon_caustics_tick,
         default=True,
     )

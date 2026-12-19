@@ -866,10 +866,6 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
 
         photons_device, photons_off_gpu, _ = photon_caustics_render_state(context)
         col = layout.column()
-        # Light Bender (D63), M3.13: pixels that stop early can miss caustic light.
-        if cscene.use_adaptive_sampling:
-            col.label_multiline(text="Caustics the main subject? Turn off Noise Threshold",
-                                icon='STATUS_INFO')
         if not photons_device:
             col.label_multiline(text=photon_caustics_device_note(context), icon='STATUS_INFO')
             return
@@ -881,6 +877,10 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         if cscene.photon_caustics_casters == 'SELECTED' and photon_caustics_selected_ticked(context) is False:
             col.label_multiline(text="No caster or light has Cast enabled, so no caustics will render",
                                 icon='STATUS_WARNING')
+        # Light Bender (D63), M3.13: pixels that stop early can miss caustic light.
+        if cscene.use_adaptive_sampling:
+            col.label_multiline(text="Caustics the main subject? Turn off Noise Threshold",
+                                icon='STATUS_INFO')
         # Photons and Shadow Caustics (MNEE) render the same refractive caustics, so MNEE is off with
         # photons, for all lights.
         if photon_caustics_shadow_caustics_on(context):

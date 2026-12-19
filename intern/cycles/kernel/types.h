@@ -1142,7 +1142,7 @@ enum ShaderDataObjectFlag : uint {
 #ifdef __PHOTON_LAYOUT__
   /* Caustic photon pass: object is a photon caster (Cast). */
   SD_OBJECT_PHOTON_CASTER = (1u << 13),
-  /* Caustic photon pass: object doesn't receive photons with Casters: Selected (Receive off). */
+  /* Light Bender (D63): Receive controls both gathers in both Casters modes. */
   SD_OBJECT_PHOTON_NO_RECEIVE = (1u << 14),
 #endif
 
