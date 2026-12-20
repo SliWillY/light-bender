@@ -181,32 +181,74 @@ static bool register_blender_prog_id(const char *prog_id,
 #  ifdef WITH_BLENDER_THUMBNAILER
 /* Light Bender (D127), B9: BlendThumb shares its class ID with Blender. Never replace
  * another installation's server, or unregister a handler we do not own. */
-static bool thumbnail_handler_allowed(const char *server, const char *ours, bool installing)
+static bool thumbnail_handler_allowed(const wchar_t *server,
+                                      const wchar_t *ours,
+                                      const bool installing)
 {
-  return server ? _stricmp(server, ours) == 0 : installing;
+  if (!server) {
+    return installing;
+  }
+  if (CompareStringOrdinal(server, -1, ours, -1, TRUE) == CSTR_EQUAL) {
+    return true;
+  }
+  /* B11 R-3 N6: a stale registration need not block installation. Leave an unreadable
+   * server alone, and only ever remove our own registration. */
+  if (installing && *server && GetFileAttributesW(server) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+  }
+  return false;
 }
 
 static void update_thumbnail_handler(const bool installing)
 {
-  const char *key = "CLSID\\{D45F043D-F17F-4e8a-8435-70971D9FA46D}\\InProcServer32";
-  char server[FILE_MAX];
+  const wchar_t *key = L"CLSID\\{D45F043D-F17F-4e8a-8435-70971D9FA46D}\\InProcServer32";
+  wchar_t server[FILE_MAX];
   DWORD size = sizeof(server);
-  const LSTATUS result = RegGetValueA(
+  const LSTATUS result = RegGetValueW(
       HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, server, &size);
   if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND && result != ERROR_PATH_NOT_FOUND)
   {
     return;
   }
-  char install_dir[FILE_MAXDIR], dll[FILE_MAX];
-  BLI_windows_get_executable_dir(install_dir);
-  SNPRINTF(dll, "%s\\BlendThumb.dll", install_dir);
+  wchar_t dll[FILE_MAX];
+  const DWORD length = GetModuleFileNameW(nullptr, dll, ARRAY_SIZE(dll));
+  if (!length || length >= ARRAY_SIZE(dll)) {
+    return;
+  }
+  wchar_t *name = wcsrchr(dll, L'\\');
+  if (!name || size_t(name + 1 - dll) + ARRAY_SIZE(L"BlendThumb.dll") > ARRAY_SIZE(dll)) {
+    return;
+  }
+  wcscpy_s(name + 1, FILE_MAX - (name + 1 - dll), L"BlendThumb.dll");
   if (!thumbnail_handler_allowed(result == ERROR_SUCCESS ? server : nullptr, dll, installing)) {
     return;
   }
-  char system_dir[FILE_MAXDIR], reg_cmd[FILE_MAX * 2];
-  GetSystemDirectory(system_dir, sizeof(system_dir));
-  SNPRINTF(reg_cmd, "%s\\regsvr32 %s/s \"%s\"", system_dir, installing ? "" : "/u ", dll);
-  system(reg_cmd);
+  wchar_t system_dir[FILE_MAXDIR], reg_cmd[FILE_MAX * 2];
+  const UINT size_dir = GetSystemDirectoryW(system_dir, ARRAY_SIZE(system_dir));
+  if (!size_dir || size_dir >= ARRAY_SIZE(system_dir)) {
+    return;
+  }
+  swprintf_s(
+      reg_cmd, L"\"%ls\\regsvr32.exe\" %ls/s \"%ls\"", system_dir, installing ? L"" : L"/u ", dll);
+  STARTUPINFOW startup = {};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process = {};
+  if (CreateProcessW(nullptr,
+                     reg_cmd,
+                     nullptr,
+                     nullptr,
+                     FALSE,
+                     CREATE_NO_WINDOW,
+                     nullptr,
+                     nullptr,
+                     &startup,
+                     &process))
+  {
+    WaitForSingleObject(process.hProcess, INFINITE);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+  }
 }
 #  endif
 
