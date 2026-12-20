@@ -17,7 +17,10 @@ def require(condition, message):
 
 def version(program, option, expected):
     run = subprocess.run([program, option], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, check=True)
+                         stderr=subprocess.STDOUT)
+    # The Microsoft linker returns 1100 after printing its help and version banner.
+    if not (Path(program).name.lower() == "link.exe" and option == "/?" and run.returncode == 1100):
+        run.check_returncode()
     output = run.stdout.decode(errors="replace")
     found = re.search(r"\b(?:Version\s+|V)(\d+(?:\.\d+)+)\b", output)
     require(found and found[1] == expected, f"Expected {program} {expected}, got {output[:240]}")
