@@ -721,7 +721,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
           uint guide_word = PHOTON_GUIDE_NONE;
           /* The trace notes the path's event and left-out candidates here (a parent). */
           PhotonSplitPath context;
-          /* B9 R-1: a nested task must return the outer trace its context. */
+          /* Light Bender (D63), B9 R-1: a nested task must restore the outer trace's context. */
           PhotonSplitPath *previous = photon_split_path;
           photon_split_path = &context;
           const int num = kernels_.integrator_photon_trace(kernel_globals,
@@ -732,7 +732,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
                                                            max_photons_per_path,
                                                            &capped,
                                                            &guide_word);
-          photon_split_path = previous;
+          photon_split_path = previous; /* Light Bender (D63). */
           if (i < chunk_size) {
             first_records[i] = size_t(num);
           }
@@ -904,6 +904,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
       context.event_step = event.step;
       context.event_caster = event.caster;
       context.ordinal = event.ordinal;
+      /* Light Bender (D63), B9 R-1: a child must reach its event to clear the mismatch. */
       context.mismatch = 1;
       const double start = time_dt();
       PhotonSplitPath *previous = photon_split_path;
@@ -916,7 +917,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
                                                        max_photons_per_path,
                                                        &capped,
                                                        &guide_word);
-      photon_split_path = previous;
+      photon_split_path = previous; /* Light Bender (D63). */
       child.time = time_dt() - start;
       child.attempts = context.attempts;
       child.fallback = context.fallback;
@@ -939,6 +940,7 @@ int PathTraceWorkCPU::trace_photons_split(const KernelPhotonEmit &emit,
         child.num_records = num;
         return;
       }
+      /* Light Bender (D63): discard a child that replayed a different prefix. */
       if (child.mismatch || child.prefix_count_mismatch) {
         child.num_records = 0;
         return;

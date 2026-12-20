@@ -484,6 +484,9 @@ void PathTrace::photon_cache_begin(const uint64_t generation)
     photon_cpu_cache_used_ = 0;
     photon_cache_positions_.clear();
     photon_cache_positions_valid_ = false;
+    if (generation != photon_cache_generation_) {
+      photon_split_history_.reset_warning();
+    }
     photon_cache_generation_ = generation;
     /* M3.13.T3-D run 2e: the split's sums go with the kept maps. */
     photon_split_history_.clear();

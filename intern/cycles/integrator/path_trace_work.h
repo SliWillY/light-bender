@@ -358,7 +358,7 @@ class PathTraceWork {
   {
     return 0;
   }
-  /* For a custom camera: the angle between the rays through the image centre and its neighbouring
+  /* Light Bender (D63): for a custom camera, the angle between the centre ray and neighbouring
    * pixels; 0 where the camera can't be evaluated here. */
   virtual float photon_custom_camera_angle(const KernelCamera * /*cam*/)
   {

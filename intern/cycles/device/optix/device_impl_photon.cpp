@@ -644,11 +644,15 @@ bool OptiXDevice::has_photon_volume_kernels() const
 
 bool OptiXDevice::has_photon_split_kernels() const
 {
-  /* B9: both scene variants must be available before reserving the split arrays. */
+  if (!has_photon_caustics_kernels()) {
+    return false;
+  }
+  /* B11 R-3 N10: as for Guiding, only a precompiled build needs both modules on disk. */
   std::call_once(photon_split_kernels_once_, [this]() {
     photon_split_kernels_available_ =
-        path_file_size(path_get("lib/kernel_optix_photon_split.ptx.zst")) != -1 &&
-        path_file_size(path_get("lib/kernel_optix_photon_lean_split.ptx.zst")) != -1;
+        DebugFlags().cuda.adaptive_compile || !have_precompiled_kernels() ||
+        (path_file_size(path_get("lib/kernel_optix_photon_split.ptx.zst")) != -1 &&
+         path_file_size(path_get("lib/kernel_optix_photon_lean_split.ptx.zst")) != -1);
     if (!photon_split_kernels_available_) {
       LOG_WARNING << "Caustic photons: missing OptiX split module on " << info.description
                   << ", rendering unsplit";

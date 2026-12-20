@@ -2934,6 +2934,10 @@ bool PhotonCausticsGPU::trace_pass(const KernelPhotonEmit &emit,
             capacity = (fits >= capacity_ + capacity_ / 4) ? std::min(fits, capacity) : capacity_;
           }
           if (capacity > capacity_) {
+            /* B11 R-3 N9: as for parents, check before growing and replaying the batch. */
+            if (cancelled("GPU trace chunk")) {
+              return !device_->have_error();
+            }
             LOG_INFO << "Caustic photons (GPU): pass " << emit.pass << " stores " << num_stored
                      << " photons with children, growing to " << capacity << " and tracing again";
             num_growths++;
@@ -3769,6 +3773,7 @@ void PhotonCausticsGPU::cache_begin(const uint64_t generation)
     if (cache_generation_ != ~uint64_t(0)) {
       forget_render_limits("the scene changed", true);
     }
+    split_history_.reset_warning();
     cache_generation_ = generation;
   }
 }

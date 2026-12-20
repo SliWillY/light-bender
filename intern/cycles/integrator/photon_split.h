@@ -88,6 +88,11 @@ struct PhotonSplitPassSums {
 class PhotonSplitHistory {
  public:
   void clear();
+  /* B11 R-3 N1: a tile can replay pass one without starting a new render. */
+  void reset_warning()
+  {
+    warned_ = false;
+  }
   void warn_mismatch();
   bool active(int pass, const PhotonSplitSettings &settings) const;
   void set_pass(int pass, PhotonSplitPassSums sums, const PhotonSplitSettings &settings);
