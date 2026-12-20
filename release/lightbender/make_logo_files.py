@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 """B8: generate the application and document icons from one square mark."""
@@ -9,6 +11,7 @@ from pathlib import Path
 import platform
 import struct
 import subprocess
+import warnings
 
 from PIL import Image, ImageDraw
 
@@ -44,6 +47,9 @@ def read_mark(path):
         mask = mark.convert("L")
         if mask.getpixel((0, 0)) > 127:
             mask = mask.point(lambda v: 255 - v)
+        # Light Bender (D127), B11 R-3 N7: luminance alone cannot separate a gradient.
+        warnings.warn("Opaque icon. Check the monochrome icons for background gradients "
+                      "that cross the luminance threshold. Use transparency to exclude them.")
     else:
         mask = alpha
     mask = mask.point(lambda v: 255 if v >= 128 else 0)
@@ -160,7 +166,7 @@ def generate(mark, white, root):
         is_target = "targetsize-" in path.name
         variant = path.parent.name
         glyph = {"contrast-black": white, "contrast-white": black}.get(variant, mark)
-        background = variant.removeprefix("contrast-") if is_target and glyph is not mark else None
+        background = variant.removeprefix("contrast-") if is_target and glyph is not mark else (0, 0, 0, 0)
         tile = Image.new("RGBA", (w, h), background)
         side = h if is_target or h <= 64 else round(h * 0.66)
         tile.alpha_composite(glyph.resize((side, side), Image.Resampling.LANCZOS),

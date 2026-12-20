@@ -58,7 +58,7 @@ bool BKE_appdir_folder_documents(char *dir) ATTR_NONNULL(1) ATTR_WARN_UNUSED_RES
 /**
  * Get the user's cache directory, i.e.
  * - Linux: `$HOME/.cache/blender/`
- * - Windows: `%USERPROFILE%\AppData\Local\Light Bender\Cache\`
+ * - Windows: `%USERPROFILE%\AppData\Local\Light Bender\Cache\` (Light Bender (D127))
  * - MacOS: `$HOME/Library/Caches/Blender/`
  *
  * \note In rare cases when the cache directory is inaccessible,

@@ -3487,7 +3487,8 @@ class WM_MT_splash_quick_setup(Menu):
             col = split.column()
             col.operator(
                 "preferences.copy_prev",
-                text=iface_("Import {:s} {:d}.{:d} Preferences", "Operator").format(profile[0], *profile[1]),
+                text=(iface_("Import Blender {:d}.{:d} Preferences", "Operator").format(*profile[1])
+                      if profile[0] == "Blender" else iface_("Import Light Bender Preferences", "Operator")),
                 icon='NONE',
                 translate=False,
             )
