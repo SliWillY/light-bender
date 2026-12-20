@@ -732,8 +732,10 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
   const uint partition = (first_level ? (1u << 25) | first_level : slabs) |
                          (passes != kept_passes ? (1u << 26) : 0u);
   const uint64_t generation = (photon_caustics_params_.cache_generation << 29) | partition;
+  /* B11 R-3 M5: motion updates can advance the generation again after the first pass.
+   * Report the schedule only at the first sample of the first tile. */
   if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive &&
-      generation != photon_cache_generation_)
+      start_sample == sample_offset && !tile_manager_.has_written_tiles())
   {
     LOG_INFO << "Caustic photons: time slabs " << (slabs ? "comb " : "level ")
              << (slabs ? slabs : first_level) << ", guaranteed passes: " << kept_passes
