@@ -895,12 +895,16 @@ static int photon_caustics_time_slabs_setting()
   return setting;
 }
 
-uint photon_caustics_first_level(const DeviceScene *device_scene, const uint passes)
+uint photon_caustics_kept_passes(const DeviceScene *device_scene, const uint passes)
 {
   /* B9: probe passes have their own sequence and cannot fill a kept slab. */
   const bool separate = device_scene->data.film.pass_photon_nt != PASS_UNUSED &&
                         photon_caustics_time_slabs_setting() != 2;
-  const uint kept = separate ? passes - photon_nt_probe_count(passes) : passes;
+  return separate ? passes - photon_nt_probe_count(passes) : passes;
+}
+
+uint photon_caustics_first_level(const uint kept)
+{
   uint level = 0;
   while ((2u << level) <= kept) {
     level++;
@@ -2039,14 +2043,6 @@ void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_widt
   if (!time_slabs_ || pass < 1) {
     return;
   }
-  /* M3.13.T2: avoid a partly filled last level. Round the start just once, independently
-   * of the rounded width, and keep the last slab inside the shutter. */
-  if (fixed_slabs_ != 0) {
-    const uint slab = uint((uint64_t(pass - 1) * slab_step_) % fixed_slabs_);
-    r_width = 1.0f / float(fixed_slabs_);
-    r_start = min(float(double(slab) / fixed_slabs_), 1.0f - r_width);
-    return;
-  }
   /* The slab index of the pass: its number from 0. With Noise Threshold's probe test the samples
    * of every PHOTON_NT_PERIOD-th pass are probes, whose photon light only the stop test reads: in
    * one sequence they would all lie in one sixteenth of the shutter (the bit reversal of indices
@@ -2062,6 +2058,14 @@ void PhotonCausticsPass::time_slab(const int pass, float &r_start, float &r_widt
   else {
     if (separate) {
       index -= photon_nt_probe_count(index);
+    }
+    /* B11 R-3 M5: only kept ranks fill the comb. Round the start independently of
+     * the rounded width and keep the last slab inside the shutter. */
+    if (fixed_slabs_ != 0) {
+      const uint slab = uint((uint64_t(index) * slab_step_) % fixed_slabs_);
+      r_width = 1.0f / float(fixed_slabs_);
+      r_start = min(float(double(slab) / fixed_slabs_), 1.0f - r_width);
+      return;
     }
     /* M3.13.T2 (D133): wide early slabs lose photons on moving receivers. Repeat the
      * first narrow level in place of the wider ones. Both cover the whole shutter

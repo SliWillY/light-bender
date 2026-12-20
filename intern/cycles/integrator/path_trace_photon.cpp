@@ -646,19 +646,24 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * already clipped this layer's count to the subset. A GPU work may cover only part of it. */
   uint slabs = 0;
   uint first_level = 0;
-  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive &&
-      render_scheduler_.get_time_limit() == 0.0)
-  {
-    /* B9: a pixel may stop at the first filter or run out of samples first.
-     * With a time limit even the first pass is not guaranteed. */
+  uint passes = 0;
+  uint kept_passes = 0;
+  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive) {
+    /* B11 R-3 M5: the first filter can only skip later passes. If every pixel finishes
+     * first, give its kept passes equal slabs. A time limit guarantees no passes. */
     const uint samples = uint(render_scheduler_.get_num_samples());
-    if (render_scheduler_.is_adaptive_sampling_used()) {
-      const uint passes = std::min(samples,
-                                   uint(photon_budget_first_filter(photon_budget_adaptive_) + 1));
-      first_level = photon_caustics_first_level(device_scene_, passes);
-    }
-    else {
-      slabs = samples;
+    if (render_scheduler_.get_time_limit() == 0.0) {
+      passes = render_scheduler_.is_adaptive_sampling_used() ?
+                   std::min(samples,
+                            uint(photon_budget_first_filter(photon_budget_adaptive_) + 1)) :
+                   samples;
+      kept_passes = photon_caustics_kept_passes(device_scene_, passes);
+      if (passes == samples) {
+        slabs = kept_passes;
+      }
+      else {
+        first_level = photon_caustics_first_level(kept_passes);
+      }
     }
   }
   photon_caustics_pass_.update_lights(device_scene_, photon_caustics_params_, slabs, first_level);
@@ -719,9 +724,19 @@ void PathTrace::path_trace_photon_caustics(RenderWork &render_work)
    * while the viewport starts again after a change (navigation), with fewer paths then. Above the
    * final divider a pass that isn't kept traces Photons / divider^2 paths, the same per divided
    * pixel, and isn't kept. */
-  /* B9: fixed slabs use up to 2^24. Keep adaptive levels in a disjoint range. */
-  const uint partition = first_level ? (1u << 25) | first_level : slabs;
-  photon_cache_begin((photon_caustics_params_.cache_generation << 29) | partition);
+  /* B11 R-3 M5: the same comb count with and without probes gives different pass ranks.
+   * Counts use up to 2^24. Keep levels and separate probes in their own ranges. */
+  const uint partition = (first_level ? (1u << 25) | first_level : slabs) |
+                         (passes != kept_passes ? (1u << 26) : 0u);
+  const uint64_t generation = (photon_caustics_params_.cache_generation << 29) | partition;
+  if (photon_caustics_params_.time_slabs && !photon_caustics_params_.interactive &&
+      generation != photon_cache_generation_)
+  {
+    LOG_INFO << "Caustic photons: time slabs " << (slabs ? "comb " : "level ")
+             << (slabs ? slabs : first_level) << ", guaranteed passes: " << kept_passes
+             << " kept, " << passes - kept_passes << " probes";
+  }
+  photon_cache_begin(generation);
   /* Guiding (M3.7.T3): the passes that may be kept are emitted without it
    * (PhotonCausticsPass::guide_begin_pass()). */
   const int guide_kept_passes = photon_caustics_params_.use_cache ?

@@ -350,7 +350,11 @@ void photon_caustics_scene_update(const Scene *scene, PhotonCausticsParams &para
  * baking, whose samples can't follow a slab. Call after the scene's device update. */
 bool photon_caustics_time_slabs(const Scene *scene, const PhotonCausticsParams &params);
 
-uint photon_caustics_first_level(const DeviceScene *device_scene, const uint passes);
+/* B11 R-3 M5: count only passes that fill the kept sequence, excluding separate probes. */
+uint photon_caustics_kept_passes(const DeviceScene *device_scene, uint passes);
+
+/* The finest complete power-of-two level before a pixel can stop. */
+uint photon_caustics_first_level(uint kept);
 
 /* The seed of the gather's dither far from the origin (KernelPhotonMap::dither_seed) for the pass
  * whose emission seed is `pass_seed`: a new dither per pass and per seed (M3.6.T3F item 5). */
@@ -465,8 +469,9 @@ class PhotonCausticsPass {
   /* Time slabs: the slab of the shutter of pass `pass` (starting at 1) as its start and width in
    * the shutter's random number, width 0 in a frame without slabs (KernelPhotonEmit and
    * KernelPhotonMap::time_slab_start, time_slab_width; emit_params() sets the emission's). With
-   * Noise Threshold's probe test the kept passes and the probe passes each take the slab sequence
-   * by their own rank (photon_time_slab_of_index()). */
+   * Noise Threshold, probes take the progressive sequence by probe rank. Kept ranks visit
+   * equal slabs once if all passes are guaranteed. Otherwise the first complete level replaces
+   * the wider early slabs, then the progressive sequence continues (B11 R-3 M5). */
   void time_slab(int pass, float &r_start, float &r_width) const;
 
   /* Radius of pass `pass`, with Radius Mode Fixed; with a first radius `first_radius`. */

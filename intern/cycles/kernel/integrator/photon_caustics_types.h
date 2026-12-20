@@ -526,13 +526,13 @@ struct KernelPhotonMap {
  * the camera samples that gather from its map draw their times in one slab of the shutter: the
  * random number that reads the shutter table is start + rand x width instead of rand.
  *
- * The slabs halve as the passes double: slab index 0 and 1 are the whole shutter, indices
- * 2^l .. 2^(l + 1) - 1 are the 2^l slabs of width 1 / 2^l, each once, in bit-reversed order, so
- * any number of passes covers the shutter about evenly, and exactly at powers of two. A pass's
- * slab index is its number from 0. With Noise Threshold's probe test (PHOTON_NT_*) the kept
- * passes and the probe passes each take their own sequence, by their rank among the kept passes
- * and among the probes: in one sequence the probes, every 16th index, would all fall in one
- * sixteenth of the shutter, which no kept sample would then ever see.
+ * B11 R-3 M5: when all passes are guaranteed, the host visits one equal slab per kept rank
+ * in a coprime stride. Otherwise it uses this progressive sequence. Indices 0 and 1 span
+ * the shutter, indices 2^l .. 2^(l + 1) - 1 visit the 2^l slabs in bit-reversed order.
+ * The host can start at the finest guaranteed complete level by repeating that level in
+ * place of all wider ones. Noise Threshold probes take the progressive sequence by their
+ * own rank. In a shared sequence every 16th index would take the same sixteenth of the
+ * shutter away from the kept passes.
  *
  * The host decides per frame whether slabs are on (photon_caustics_time_slabs()) and sets each
  * pass's slab in its KernelPhotonEmit and KernelPhotonMap (PhotonCausticsPass::time_slab()), so
