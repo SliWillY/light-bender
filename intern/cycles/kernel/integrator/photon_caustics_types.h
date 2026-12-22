@@ -1008,6 +1008,8 @@ struct KernelPhotonEmit {
   uint *guide_emitted = nullptr;
   KernelPhotonCaster casters[PHOTON_MAX_CASTERS];
   KernelPhotonFootprint footprint;
+  /* B13 item 5: casters too small to aim at from the scene's distant disk. */
+  uint precise_start[(PHOTON_MAX_CASTERS + 31) / 32] = {};
 };
 
 /* -------------------------------------------------------------------- */

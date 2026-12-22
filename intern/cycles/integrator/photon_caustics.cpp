@@ -2025,6 +2025,11 @@ KernelPhotonEmit PhotonCausticsPass::emit_params(const int pass,
   emit.num_casters = scene_.num_casters;
   for (int i = 0; i < scene_.num_casters; i++) {
     emit.casters[i] = scene_.casters[i];
+    /* B13 item 5: at 16384 radii a step on the distant disk is already about
+     * 1/512 of the caster radius. Keep ordinary scenes on the original path. */
+    if (emit.casters[i].radius > 0.0f && emit.bounds_radius > 16384.0f * emit.casters[i].radius) {
+      emit.precise_start[i / 32] |= 1u << (i % 32);
+    }
   }
   emit.casters_selected = casters_selected_;
   emit.cut_keeps_glossy = scene_.cut_keeps_glossy;

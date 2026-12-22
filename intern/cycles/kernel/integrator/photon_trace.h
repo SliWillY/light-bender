@@ -1098,6 +1098,8 @@ struct PhotonLight {
   bool is_delta;
   /* A sun: camera paths see it at distance FLT_MAX. */
   bool is_distant;
+  /* B13 item 5: P temporarily holds the near start until the skipped segment is checked. */
+  bool precise_start;
   /* A point or spot light with Soft Falloff (see photon_emit_point_light()). */
   bool soft_falloff;
   /* The light's shader isn't constant, so it can depend on the distance from which camera paths
@@ -1458,6 +1460,27 @@ ccl_device_inline float photon_emit_direction_pdf(const PhotonEmitDirection type
   return (one_minus_cos > 0.0f && dot(D, N) >= cos_cone) ? M_1_2PI_F / one_minus_cos : 0.0f;
 }
 
+/* B13 item 5: keep the original start for emission and for lines with an upstream
+ * hit. Construct the same line again on a nearby plane before rounding the far
+ * point. Use that plane for overlaps and Guiding too, so a small disk's cells
+ * survive even when the scene radius is millions of times larger. */
+template<bool extended>
+ccl_device_inline float3 photon_sun_disk_point(const ccl_private KernelPhotonEmit *emit,
+                                               ccl_private PhotonLight *light,
+                                               const int k,
+                                               const float3 offset,
+                                               const float3 D,
+                                               const float3 O)
+{
+  const float3 center = float3(emit->casters[k].center);
+  const float r = emit->casters[k].radius;
+  if (extended && (emit->precise_start[k / 32] & (1u << (k % 32)))) {
+    light->precise_start = true;
+    light->P = center - D * r + offset * r;
+  }
+  return center - D * dot(center - O, D) + offset * r;
+}
+
 #ifdef __PHOTON_GUIDE__
 /* Guiding (photon_caustics_types.h). The point of the unit square that the concentric map
  * (sample_uniform_disk()) sends to the disk point of radius r in direction (x, y). */
@@ -1742,6 +1765,7 @@ ccl_photon_guide_helper void photon_guide_sun_word(const ccl_private KernelPhoto
  *            + a [beta sum_k w_k g_k(x) / (W pi r_k^2) + (1 - beta) N(x) / sum_k (pi r_k^2)],
  *
  * the sums over the disks that contain x. */
+template<bool extended>
 ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhotonEmit *emit,
                                                     ccl_private PhotonLight *light,
                                                     const uint photon_index,
@@ -1785,9 +1809,7 @@ ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhot
     }
     float2 rand = rand_position;
     learned_cell = photon_guide_table_sample(&tables[learned], &rand);
-    const float3 center = float3(emit->casters[learned].center);
-    *P = center - D * dot(center - O, D) +
-         disk_light_sample(D, rand) * emit->casters[learned].radius;
+    *P = photon_sun_disk_point<extended>(emit, light, learned, disk_light_sample(D, rand), D, O);
   }
   else if (rand_aim < a) {
     const float3 offset = disk_light_sample(D, rand_position);
@@ -1799,8 +1821,7 @@ ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhot
         break;
       }
     }
-    const float3 center = float3(emit->casters[picked].center);
-    *P = center - D * dot(center - O, D) + offset * emit->casters[picked].radius;
+    *P = photon_sun_disk_point<extended>(emit, light, picked, offset, D, O);
   }
   else {
     *P = O + disk_light_sample(D, rand_position) * radius;
@@ -1810,6 +1831,8 @@ ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhot
   if ((picked == -1 && learned == -1) || len_squared(*P - O) <= sqr(radius)) {
     pdf += (1.0f - a) / (M_PI_F * sqr(radius));
   }
+  const float3 point = extended && light->precise_start ? light->P : *P;
+  const float3 plane = extended && light->precise_start ? point : O;
   int count = 0;
   float pdf_learned = 0.0f;
   int cell_caster = -1;
@@ -1817,7 +1840,7 @@ ccl_photon_guide_helper bool photon_guide_sun_start(const ccl_private KernelPhot
   for (int k = 0; k < emit->num_casters; k++) {
     const float r = emit->casters[k].radius;
     const float3 center = float3(emit->casters[k].center);
-    const float3 d = *P - (center - D * dot(center - O, D));
+    const float3 d = point - (center - D * dot(center - plane, D));
     if (!(k == picked || k == learned || len_squared(d) <= sqr(r))) {
       continue;
     }
@@ -1930,6 +1953,7 @@ ccl_device bool photon_emit_direction_aimed(const ccl_private KernelPhotonEmit *
  *   pdf(x) = (1 - a) [x in the scene's disk] / (pi R^2) + a N(x) / sum_k (pi r_k^2),
  *
  * N(x) being the number of caster disks that contain x. */
+template<bool extended>
 ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
                                        const uint photon_index,
                                        const float a,
@@ -1941,6 +1965,19 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
 {
   const float radius = emit->bounds_radius;
   const float3 O = float3(emit->bounds_center) - D * radius;
+  if constexpr (extended) {
+    light->precise_start = false;
+#ifdef __KERNEL_OPTIX__
+    /* B13 item 5: keep the original rounding of the start and its density for
+     * ordinary scenes. A small difference can change the next Guiding table.
+     * Specialize only the disk calculation to keep the trace's stack small. */
+    static_assert(PHOTON_MAX_CASTERS == 64);
+    if (!(emit->precise_start[0] || emit->precise_start[1])) {
+      return photon_sun_start_aimed<false>(
+          emit, photon_index, a, D, rand_position, P, pdf_area, light);
+    }
+#endif
+  }
 
   float total = 0.0f;
   for (int k = 0; k < emit->num_casters; k++) {
@@ -1952,7 +1989,7 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
 #ifdef __PHOTON_GUIDE__
   if (light->guide_emitter >= 0 && emit->guide_trained[light->guide_emitter]) {
 #  ifdef __PHOTON_SPLIT__
-    const bool guided = photon_guide_sun_start(
+    const bool guided = photon_guide_sun_start<extended>(
         emit, light, photon_index, a, D, rand_position, total, P, pdf_area);
     photon_split_note_start(light,
                             PHOTON_SPLIT_MODE_DISK,
@@ -1962,7 +1999,7 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
                             0.0f);
     return guided;
 #  else
-    return photon_guide_sun_start(
+    return photon_guide_sun_start<extended>(
         emit, light, photon_index, a, D, rand_position, total, P, pdf_area);
 #  endif
   }
@@ -1981,8 +2018,7 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
         break;
       }
     }
-    const float3 center = float3(emit->casters[picked].center);
-    *P = center - D * dot(center - O, D) + offset * emit->casters[picked].radius;
+    *P = photon_sun_disk_point<extended>(emit, light, picked, offset, D, O);
   }
   else {
     *P = O + offset * radius;
@@ -1992,11 +2028,13 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   if (picked == -1 || len_squared(*P - O) <= sqr(radius)) {
     pdf += (1.0f - a) / (M_PI_F * sqr(radius));
   }
+  const float3 point = extended && light->precise_start ? light->P : *P;
+  const float3 plane = extended && light->precise_start ? point : O;
   int count = 0;
   for (int k = 0; k < emit->num_casters; k++) {
     const float3 center = float3(emit->casters[k].center);
-    const float3 disk_center = center - D * dot(center - O, D);
-    if (k == picked || len_squared(*P - disk_center) <= sqr(emit->casters[k].radius)) {
+    const float3 disk_center = center - D * dot(center - plane, D);
+    if (k == picked || len_squared(point - disk_center) <= sqr(emit->casters[k].radius)) {
       count++;
     }
   }
@@ -2004,7 +2042,7 @@ ccl_device bool photon_sun_start_aimed(const ccl_private KernelPhotonEmit *emit,
   *pdf_area = pdf;
 #ifdef __PHOTON_GUIDE__
   if (light->guide_emitter >= 0) {
-    photon_guide_sun_word(emit, light, a, D, O, *P, picked, total, pdf);
+    photon_guide_sun_word(emit, light, a, D, plane, point, picked, total, pdf);
   }
 #endif
 #ifdef __PHOTON_SPLIT__
@@ -2865,6 +2903,7 @@ ccl_device bool photon_emit_point_light(KernelGlobals kg,
  * Light sampling sees a sun of angle 0 from its axis only, with pdf 1, as irradiance eval_fac
  * times the strength, and camera paths can't hit it. The photon takes that direction and power,
  * the limit of a small sun, so it gives caustics through glass that path tracing can't find. */
+template<bool extended>
 ccl_device bool photon_emit_sun_light(KernelGlobals kg,
                                       IntegratorState state,
                                       const ccl_private KernelPhotonEmit *emit,
@@ -2902,7 +2941,7 @@ ccl_device bool photon_emit_sun_light(KernelGlobals kg,
     const float3 offset = disk_light_sample(D, rand_position) * radius;
     P = float3(emit->bounds_center) + offset - D * radius;
   }
-  else if (!photon_sun_start_aimed(
+  else if (!photon_sun_start_aimed<extended>(
                emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area, light))
   {
     return false;
@@ -2996,6 +3035,7 @@ ccl_device float3 photon_world_direction_sample(KernelGlobals kg,
  * it with its own type, decision D21), or taken from its constant. So a photon from a black part
  * of the sky ends here, and a shader that reads the ray's origin sees the photon's start point.
  * Returns false if the photon carries nothing. */
+template<bool extended>
 ccl_device bool photon_emit_world(KernelGlobals kg,
                                   IntegratorState state,
                                   const ccl_private KernelPhotonEmit *emit,
@@ -3027,7 +3067,7 @@ ccl_device bool photon_emit_world(KernelGlobals kg,
     P = float3(emit->bounds_center) + disk_light_sample(D, rand_position) * radius - D * radius;
     pdf_area = 1.0f / (M_PI_F * sqr(radius));
   }
-  else if (!photon_sun_start_aimed(
+  else if (!photon_sun_start_aimed<extended>(
                emit, photon_index, light->aim_probability, D, rand_position, &P, &pdf_area, light))
   {
     return false;
@@ -4371,10 +4411,10 @@ ccl_device_inline void photon_volume_stack_init(KernelGlobals kg,
  * it leaves on the back of its triangle, as a camera path's ray that hits the triangle from that
  * side is, and its shadow ray to it. */
 ccl_device_inline void photon_volume_stack_set_emitter(KernelGlobals kg,
-                                                IntegratorShadowState shadow_state,
-                                                const int object,
-                                                const int shader,
-                                                const bool inside)
+                                                       IntegratorShadowState shadow_state,
+                                                       const int object,
+                                                       const int shader,
+                                                       const bool inside)
 {
   int size = 0;
   for (int i = 0;; i++) {
@@ -5915,7 +5955,9 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     else {
       light.id = LAMP_NONE;
     }
-    if (!photon_emit_world(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+    if (!photon_emit_world<extended>(
+            kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+    {
       return 0;
     }
   }
@@ -5972,13 +6014,31 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     else if (klight->type == LIGHT_SUN) {
       light.is_delta = (klight->sun.angle == 0.0f);
       light.is_distant = true;
-      if (!photon_emit_sun_light(kg, state, emit, photon_index, &light, light_pdf, &ray, &power)) {
+      if (!photon_emit_sun_light<extended>(
+              kg, state, emit, photon_index, &light, light_pdf, &ray, &power))
+      {
         return 0;
       }
     }
     else {
       /* The world emits as its own emitter (photon_emit_world()), not as its background light. */
       return 0;
+    }
+  }
+  if constexpr (extended) {
+    /* B13 item 5: only skip empty space. Even a transparent or volume boundary
+     * upstream needs the full path, with the original origin and shutter time. */
+    if (light.is_distant && light.aim_probability != 0.0f && light.precise_start) {
+      Ray back = ray;
+      back.P = light.P;
+      back.D = -ray.D;
+      back.tmax = dot(ray.P - back.P, back.D);
+      const uint visibility = PHOTON_TRACE_VISIBILITY |
+                              (kind_volume ? uint(PATH_RAY_VISIBILITY_VOLUME_SCATTER) : 0u);
+      Intersection upstream ccl_optional_struct_init;
+      if (back.tmax > 0.0f && !scene_intersect(kg, &back, visibility, &upstream)) {
+        ray.P = back.P;
+      }
     }
   }
   light.P = ray.P;
@@ -6295,12 +6355,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         kinds = PHOTON_KINDS_BOUNCE | kind_volume;
         bounce++;
         if (!photon_trace_bounces_allow<extended>(kg,
-                                        &light,
-                                        record_diffuse,
-                                        record_glossy,
-                                        record_transmission,
-                                        record_volume,
-                                        record_flags) ||
+                                                  &light,
+                                                  record_diffuse,
+                                                  record_glossy,
+                                                  record_transmission,
+                                                  record_volume,
+                                                  record_flags) ||
             !photon_russian_roulette(kg,
                                      emit,
                                      photon_index,
@@ -7168,12 +7228,12 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
     /* Bounce limits: stop once even a camera path that sees the next surface directly couldn't use
      * the photons from there on (photon_gather_bounces_allow()). */
     if (!photon_trace_bounces_allow<extended>(kg,
-                                    &light,
-                                    record_diffuse,
-                                    record_glossy,
-                                    record_transmission,
-                                    record_volume,
-                                    record_flags) ||
+                                              &light,
+                                              record_diffuse,
+                                              record_glossy,
+                                              record_transmission,
+                                              record_volume,
+                                              record_flags) ||
         !photon_russian_roulette(kg,
                                  emit,
                                  photon_index,
