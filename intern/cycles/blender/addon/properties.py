@@ -2210,7 +2210,8 @@ class CyclesPreferences(bpy.types.AddonPreferences):
                 found_device = True
                 break
 
-        optix_minimum_driver_version = "580"
+        # Light Bender (D127), B13 item 2: OptiX 9.1 requires the R590 driver.
+        optix_minimum_driver_version = "590"
         cuda_minimum_driver_version = "580"
         hip_minimum_adrenalin_driver_version = "24.9.1"
         hip_minimum_pro_driver_version = "24.Q4"

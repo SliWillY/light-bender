@@ -36,6 +36,10 @@ def main():
 
     header = (optix / "include/optix.h").read_text(encoding="utf-8")
     require(re.search(r"^#define\s+OPTIX_VERSION\s+90100\b", header, re.M), "Expected OptiX 9.1.0")
+    # Light Bender (D127), B13 item 2: keep the device panel in step with the SDK above.
+    panel = (source / "intern/cycles/blender/addon/properties.py").read_text(encoding="utf-8")
+    require(re.findall(r'^\s*optix_minimum_driver_version\s*=\s*(.+)$', panel, re.M) == ['"590"'],
+            "OptiX 9.1 requires NVIDIA driver 590 in the device panel")
     for name in ("nvsdk_ngx.h", "nvsdk_ngx_defs_dlssd.h", "nvsdk_ngx_helpers_dlssd_cuda.h"):
         require((dlss / "include" / name).is_file(), f"Missing {name} in {dlss}/include")
     print("OptiX 9.1.0", optix, "DLSS", dlss)
