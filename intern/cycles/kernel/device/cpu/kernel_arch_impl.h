@@ -107,7 +107,19 @@ int KERNEL_FUNCTION_FULL_NAME(integrator_photon_trace)(const ThreadKernelGlobals
   (void)r_guide_word;
   return 0;
 #else
-  return integrator_photon_trace(
+  /* Light Bender (D63), B13 item 3: keep the original CPU trace's rounding
+   * when the extra tests cannot affect a path. A rough glossy receiver only extends
+   * a path that has exhausted both diffuse and transmission before the total limit.
+   * The kernel limits include one for the camera. */
+  const auto &integrator = kernel_data.integrator;
+  const bool glossy = integrator.photon_rough_threshold > 0.0f &&
+                      integrator.max_diffuse_bounce + integrator.max_transmission_bounce - 1 <
+                          integrator.max_bounce;
+  if (glossy) {
+    return integrator_photon_trace<true>(
+        kg, state, emit, photon_index, photons, max_photons, r_capped, r_guide_word);
+  }
+  return integrator_photon_trace<false>(
       kg, state, emit, photon_index, photons, max_photons, r_capped, r_guide_word);
 #endif
 }

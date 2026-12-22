@@ -4236,9 +4236,10 @@ ccl_device_inline bool photon_surface_is_caster(KernelGlobals kg, const ccl_priv
 }
 
 /* Whether a camera path with no bounces of its own at the receiver could use a photon with these
- * counts (photon_gather_bounces_allow()), its receiver's bounce being a diffuse reflection, a
- * transmission or with Volume Caustics a volume scatter, whichever allows more. Transparent
- * bounces are tested where they happen. */
+ * counts (photon_gather_bounces_allow()). B13 item 3: a rough glossy receiver can
+ * still gather with no diffuse or transmission bounces left. Transparent bounces
+ * are tested where they happen. */
+template<bool extended>
 ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
                                                   const ccl_private PhotonLight *light,
                                                   const int diffuse,
@@ -4252,6 +4253,8 @@ ccl_device_inline bool photon_trace_bounces_allow(KernelGlobals kg,
                                 PHOTON_CAUSTICS_KERNEL_USE_VOLUME);
   return (photon_path_bounces_allow(kg, bounce, diffuse + 1, glossy, transmission, volume) ||
           photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission + 1, volume) ||
+          (extended && kernel_data.integrator.photon_rough_threshold > 0.0f &&
+           photon_path_bounces_allow(kg, bounce, diffuse, glossy + 1, transmission, volume)) ||
           (volume_receiver &&
            photon_path_bounces_allow(kg, bounce, diffuse, glossy, transmission, volume + 1))) &&
          photon_caustic_bounces_allow(kg, glossy, transmission) &&
@@ -4329,12 +4332,14 @@ ccl_device_inline IntegratorShadowState photon_volume_state(IntegratorState stat
  * volume object (`inside_objects`, decided on the host by bounds, see
  * PhotonCausticsPass::update_lights()), the volume objects around P, found by stock's tracing.
  * Other emitters don't trace. */
-ccl_device void photon_volume_stack_init(KernelGlobals kg,
-                                         IntegratorState state,
-                                         IntegratorShadowState shadow_state,
-                                         const float3 P,
-                                         const float time,
-                                         const bool inside_objects)
+/* B13 item 3: inline both volume helpers as in the original CPU trace. Otherwise
+ * compiling two variants changes the rounding of photon power under Guiding. */
+ccl_device_inline void photon_volume_stack_init(KernelGlobals kg,
+                                                IntegratorState state,
+                                                IntegratorShadowState shadow_state,
+                                                const float3 P,
+                                                const float time,
+                                                const bool inside_objects)
 {
   if (inside_objects) {
     Ray ray ccl_optional_struct_init;
@@ -4365,7 +4370,7 @@ ccl_device void photon_volume_stack_init(KernelGlobals kg,
  * host doesn't count the emitter's own bounds. A photon is inside the emitter's volume exactly if
  * it leaves on the back of its triangle, as a camera path's ray that hits the triangle from that
  * side is, and its shadow ray to it. */
-ccl_device void photon_volume_stack_set_emitter(KernelGlobals kg,
+ccl_device_inline void photon_volume_stack_set_emitter(KernelGlobals kg,
                                                 IntegratorShadowState shadow_state,
                                                 const int object,
                                                 const int shader,
@@ -5787,6 +5792,7 @@ ccl_device bool photon_split_child_redraw(ccl_private PhotonSplitPath *split,
  * `*r_capped` is left as it is. `state` is scratch space for shader evaluation. With Guiding a
  * path that stores photons sets `*r_guide_word` to the word they share (photon_guide_word()); it
  * isn't read otherwise. */
+template<bool extended = true>
 ccl_device int integrator_photon_trace(KernelGlobals kg,
                                        IntegratorState state,
                                        const ccl_private KernelPhotonEmit *emit,
@@ -6288,7 +6294,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
         /* Every kind carries the next segment, from a point that every ray sees. */
         kinds = PHOTON_KINDS_BOUNCE | kind_volume;
         bounce++;
-        if (!photon_trace_bounces_allow(kg,
+        if (!photon_trace_bounces_allow<extended>(kg,
                                         &light,
                                         record_diffuse,
                                         record_glossy,
@@ -7161,7 +7167,7 @@ ccl_device int integrator_photon_trace(KernelGlobals kg,
 
     /* Bounce limits: stop once even a camera path that sees the next surface directly couldn't use
      * the photons from there on (photon_gather_bounces_allow()). */
-    if (!photon_trace_bounces_allow(kg,
+    if (!photon_trace_bounces_allow<extended>(kg,
                                     &light,
                                     record_diffuse,
                                     record_glossy,
