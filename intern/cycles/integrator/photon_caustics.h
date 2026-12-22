@@ -87,7 +87,9 @@ struct PhotonCausticsSceneData {
   /* The caustics cut can keep a closure that camera paths sample as glossy: SVM's hair closures,
    * or any closure with Open Shading Language (photon_caustics_shading()). */
   bool cut_keeps_glossy = false;
-  /* M3.13.T1: only shaders that read a footprint make photon maps depend on the camera. */
+  /* B13 item 4: a shader may read camera coordinates even without a footprint. */
+  bool camera_dependent = false;
+  /* M3.13.T1: shaders that need the camera's pixel footprint. */
   bool needs_footprint = false;
   float smallest_caster_radius = 0.0f;
   /* Per light of the device scene's light array and per mesh emitter: whether it may lie inside

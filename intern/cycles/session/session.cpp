@@ -407,7 +407,9 @@ RenderWork Session::run_update_for_next_iteration()
            * traces always classify (__PHOTON_CLASS_RULE__), so their maps serve both. */
           (params.device.type == DEVICE_CPU &&
            photon_caustics_params.denoise_hold_direct != previous_params.denoise_hold_direct) ||
-          (camera_modified && scene->need_motion() == Scene::MOTION_BLUR);
+          /* Light Bender (D63), B13 item 4: retrace when a shader reads the changed view. */
+          (camera_modified && (photon_caustics_params.scene.camera_dependent ||
+                               scene->need_motion() == Scene::MOTION_BLUR));
       if (photons_changed) {
         photon_cache_generation_++;
         photon_cache_seed_ = seed;

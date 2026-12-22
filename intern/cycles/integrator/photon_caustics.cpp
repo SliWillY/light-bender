@@ -796,6 +796,7 @@ static void photon_caustics_volumes(const Scene *scene, PhotonCausticsSceneData 
 static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData &data)
 {
   data.cut_keeps_glossy = scene->shader_manager->use_osl();
+  data.camera_dependent = false;
   /* M3.13.T1: keep scanning after hair or OSL. A Bump output can drive any socket,
    * and a Normal Map alone doesn't need a height step. OSL scripts can read Dx/Dy
    * directly. Include image cache candidates even without SVM derivative flags. */
@@ -815,6 +816,22 @@ static void photon_caustics_shading(const Scene *scene, PhotonCausticsSceneData 
            static_cast<WireframeNode *>(node)->get_use_pixel_size()))
       {
         data.needs_footprint = true;
+      }
+      /* B13 item 4: moving the view can change a photon's colour or direction.
+       * An unused Camera or Window socket does not invalidate the maps. */
+      if (node->type == TextureCoordinateNode::get_node_type()) {
+        data.camera_dependent |= !node->output("Camera")->links.empty() ||
+                                 !node->output("Window")->links.empty();
+      }
+      else if (node->type == VectorTransformNode::get_node_type()) {
+        const auto *transform = static_cast<VectorTransformNode *>(node);
+        data.camera_dependent |= transform->get_convert_from() ==
+                                     NODE_VECTOR_TRANSFORM_CONVERT_SPACE_CAMERA ||
+                                 transform->get_convert_to() ==
+                                     NODE_VECTOR_TRANSFORM_CONVERT_SPACE_CAMERA;
+      }
+      else if (node->type == CameraNode::get_node_type()) {
+        data.camera_dependent = true;
       }
       if (data.cut_keeps_glossy || node->special_type != SHADER_SPECIAL_TYPE_CLOSURE) {
         continue;
