@@ -130,6 +130,17 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
 
   const CUDAContextScope scope(cuda_device_);
 
+#  ifdef WITH_CYCLES_PHOTON_CAUSTICS_GPU
+  /* Light Bender (D63), B13 item 1: a photon allocation can move textures to host
+   * memory before any CUDA kernel gets a chance to refresh their addresses. */
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_PHOTON_TRACE && cuda_device_->load_image_info(nullptr)) {
+    cuda_device_assert(cuda_device_, cuCtxSynchronize());
+    if (cuda_device_->have_error()) {
+      return false;
+    }
+  }
+#  endif
+
   const device_ptr sbt_data_ptr = optix_device->sbt_data.device_pointer;
   const device_ptr launch_params_ptr = optix_device->launch_params.device_pointer;
 
