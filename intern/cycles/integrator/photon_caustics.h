@@ -201,9 +201,12 @@ int photon_caustics_cache_max_passes();
  * room), so it bounded work per query relative to the map, not time per redraw (M3.VP: a far
  * Principled floor at 10M visited up to 87k records per gather, 796 ms per redraw). A fixed number
  * bounds a redraw by its gathering pixels whatever Photons, aiming, distance or divider; final
- * renders keep the share (bit-identical). */
+ * renders keep the share up to a fixed ceiling. */
 static constexpr int PHOTON_GATHER_CAP_MIN = 4096;
 static constexpr size_t PHOTON_GATHER_CAP_SHARE = 32;
+/* B13 item 6: with a large fixed radius, even one launch at 131072 visits per
+ * pixel exceeded a second. Bound the work before the Windows watchdog intervenes. */
+static constexpr size_t PHOTON_GATHER_CAP_MAX = 65536;
 
 static constexpr float PHOTON_CACHE_HEADROOM = 1.25f;
 static constexpr float PHOTON_CACHE_COARSE = 1.5f;
@@ -541,7 +544,7 @@ class PhotonCausticsPass {
   static void set_map_gather_radius(KernelPhotonMap &map, float radius);
   /* The most records a surface gather of a map with num_surface surface photons visits
    * (KernelPhotonMap::gather_cap, photon_gather_subset()): in a final render
-   * PHOTON_GATHER_CAP_SHARE's share of the map, at least PHOTON_GATHER_CAP_MIN; in an interactive
+   * the map's share clamped to [PHOTON_GATHER_CAP_MIN, PHOTON_GATHER_CAP_MAX]. In an interactive
    * session PHOTON_GATHER_CAP_MIN whatever the map (M3.VPF). CYCLES_PHOTON_GATHER_CAP overrides
    * both. */
   static uint gather_cap(size_t num_surface, bool interactive);

@@ -2236,7 +2236,7 @@ uint PhotonCausticsPass::gather_cap(const size_t num_surface, const bool interac
   }
   const size_t cap = std::max(size_t(PHOTON_GATHER_CAP_MIN),
                               num_surface / PHOTON_GATHER_CAP_SHARE);
-  return uint(std::min(cap, size_t(UINT_MAX)));
+  return uint(std::min(cap, PHOTON_GATHER_CAP_MAX));
 }
 
 void PhotonCausticsPass::log_gather_cap(const KernelPhotonMap &map, const bool interactive)
