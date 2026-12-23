@@ -164,7 +164,7 @@ endif()
 get_blender_version()
 
 # Light Bender (D127): share the version header with packaging and Windows resources.
-foreach(_key NAME VERSION URL)
+foreach(_key NAME VERSION STAGE URL)
   file(STRINGS "${CMAKE_SOURCE_DIR}/source/blender/blenkernel/BKE_blender_version.h"
     _define REGEX "^#define LIGHT_BENDER_${_key} "
   )
@@ -176,7 +176,7 @@ if(WIN32)
   add_definitions(
     # Light Bender (D127): distinct taskbar and Open With identity for this release.
     -DBLENDER_WIN_APPID="LightBender.${LIGHT_BENDER_VERSION}"
-    -DBLENDER_WIN_APPID_FRIENDLY_NAME="${LIGHT_BENDER_NAME} ${LIGHT_BENDER_VERSION}"
+    -DBLENDER_WIN_APPID_FRIENDLY_NAME="${LIGHT_BENDER_NAME} ${LIGHT_BENDER_VERSION} ${LIGHT_BENDER_STAGE}"
   )
 endif()
 

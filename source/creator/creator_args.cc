@@ -604,7 +604,9 @@ static void arg_py_context_restore(bContext *C, BlendePyContextStore *c_py)
 
 static void print_version_full()
 {
+  /* Light Bender (D127), B14 item 4: keep the first line readable by Blender version parsers. */
   printf("Blender %s\n", BKE_blender_version_string());
+  printf(LIGHT_BENDER_TITLE "\n");
 #  ifdef BUILD_DATE
   printf("\tbuild date: %s\n", build_date);
   printf("\tbuild time: %s\n", build_time);

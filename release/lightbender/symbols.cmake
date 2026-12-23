@@ -5,7 +5,7 @@
 # Light Bender (D127). Only change CPack's staged copy. Keep the public crash symbols.
 get_filename_component(out "${CPACK_PACKAGE_DIRECTORY}" ABSOLUTE)
 set(stage "${CPACK_TEMPORARY_DIRECTORY}")
-if(NOT stage MATCHES "/_CPack_Packages/[^/]+/ZIP/LightBender-1.0-windows-x64/?$" OR
+if(NOT stage MATCHES "/_CPack_Packages/[^/]+/ZIP/LightBender-0[.]9-beta-windows-x64/?$" OR
    NOT EXISTS "${stage}/blender.exe" OR NOT EXISTS "${stage}/blender.pdb")
   message(FATAL_ERROR "Unexpected ZIP staging folder or missing executable or public symbols")
 endif()
