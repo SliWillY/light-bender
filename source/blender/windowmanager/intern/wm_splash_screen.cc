@@ -417,8 +417,8 @@ static ui::Block *wm_block_splash_create(bContext *C, ARegion *region, void * /*
 
     button_func_set(but, [block](bContext &C) { wm_block_splash_close(&C, block); });
 
-    /* Light Bender (D127): keep the version legible on replacement artwork. */
-    const std::string version = LIGHT_BENDER_TITLE ", based on Blender " +
+    /* Light Bender (D127): B14 item 5: the artwork already carries the name. */
+    const std::string version = LIGHT_BENDER_VERSION_LABEL ", based on Blender " +
                                 std::string(BKE_blender_version_string());
     wm_block_splash_add_label(block,
                               version.c_str(),
