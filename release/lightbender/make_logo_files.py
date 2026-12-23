@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""B8: generate the application and document icons from one square mark."""
+"""Generate application and document icons from a square mark and an optional silhouette."""
 
 import argparse
 from collections import defaultdict
@@ -225,8 +225,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--root", type=Path, default=TREE, help="Output tree (default: this checkout)")
+    parser.add_argument("--one-colour", type=Path, help="Separate white silhouette on transparency")
     args = parser.parse_args()
-    generate(*read_mark(args.source), args.root.resolve())
+    mark, white = read_mark(args.source)
+    if args.one_colour is not None:
+        # Light Bender (D127), B14 item 6: the small menu glyph has its own outline.
+        _, white = read_mark(args.one_colour)
+    generate(mark, white, args.root.resolve())
 
 
 if __name__ == "__main__":

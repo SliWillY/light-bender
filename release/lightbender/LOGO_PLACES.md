@@ -4,16 +4,19 @@ From the checkout root, preview with Python 3.10+ and Pillow, using a 1024 × 10
 A square, self-contained SVG also works with CairoSVG and Cairo available.
 
 ```
-python release/lightbender/make_logo_files.py mark.png --root path/to/preview
+python release/lightbender/make_logo_files.py icon_1024.png --one-colour one_colour_white_1024.png --root path/to/preview
 ```
 
 Omit `--root` to replace the artwork in the checkout. Start with hydrated LFS files.
 Inspect the preview first, especially at 16 px and in both high contrast modes.
 Rebuild the binaries after replacing the sources. Keep the resource names and icon IDs stable.
 
-Use a flat mark with transparent negative space. Monochrome icons use the alpha silhouette
-at 50%. On a completely opaque tile they use luminance and the top left corner to choose the
-background. The SVGs use filled paths sampled on a 512 grid with up to 32 colors, since the
+The 0.9 Beta artwork uses a separate white silhouette on transparency for the menu,
+file glyphs, symbolic icon and high contrast tiles. Both inputs have the same size and
+visibility checks. The Windows generator writes 153 files. Without `--one-colour` it uses
+the main mark for monochrome icons too. The silhouette uses a 50% alpha threshold.
+On a completely opaque tile luminance and the top left corner determine the background.
+The SVGs use filled paths sampled on a 512 grid with up to 32 colors, since the
 application SVG reader cannot load an embedded bitmap. Fine detail and gradients may change.
 The symbol replaces the whole old wordmark. It does not add lettering.
 
@@ -58,9 +61,10 @@ The geometry files in `icons/` and `icons_blend/` are unrelated.
 | file_backup.svg | 1600², dashed page and mark. Backup files (`filelist.cc:392,1954`). |
 | blender_logo_large.svg | 5236.3638×1600, left aligned mono. Project Settings calls the overlay at `interface_template_project_splash.cc:84` and `wm_splash_screen.cc:143`. |
 
-The startup splash loads the separate 1000×500 `release/datafiles/splash.png` placeholder
-or project artwork without that overlay (`wm_splash_screen.cc:245`). Leave it for the final
-render. About uses the product title and credits (`wm_splash_screen.cc:590`,
+The startup splash loads the separate 1000×500 `release/datafiles/splash.png`
+or project artwork without that overlay (`wm_splash_screen.cc:245`). The picture carries
+the name. The program adds the version, stage and Blender base at the upper right.
+About uses the product title and credits (`wm_splash_screen.cc:590`,
 `scripts/startup/bl_operators/wm.py:3652`). It has no separate logo image.
 The historical `release/datafiles/splash_template.xcf` has a 96² logo layer at (12, 4).
 Only those four RGBA tiles are replaced. Its old version text and other layers stay intact.
@@ -86,8 +90,8 @@ This GIMP template is outside the build.
 ## Text to review separately
 
 The top bar fallback (`space_topbar.py:117`), Quit (`wm_operators.cc:2525–2527`),
-factory preferences (`space_userpref.py:144`, `wm_files.cc:2939`), command output
-(`creator_args.cc:607,629,664`, `wm_init_exit.cc:767`), `release/text/readme.html`,
+factory preferences (`space_userpref.py:144`, `wm_files.cc:2939`), short command output and help
+(`creator_args.cc`, `wm_init_exit.cc`),
 Windows debug and factory startup messages, Store display fields, the Linux desktop name
 and package metadata still identify the program as Blender. Review these when naming
 the distribution. Preserve file format labels, .blend, attribution, donations, website
