@@ -2,11 +2,11 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Light Bender (D127) -->
 
-# Building Light Bender 1.0 for Windows x64
+# Building Light Bender 0.9 Beta for Windows x64
 
-Check out the published release commit on the `light-bender-1.0` branch. Use short source and
-build paths without spaces. Both can appear in executables and debug symbols. Populate Blender
-5.3.0's pinned `lib/windows_x64` submodule, including its Git LFS files, before configuring.
+Check out the published release commit on the `light-bender-0.9-beta` branch. Use short source and
+build paths without spaces. Both can appear in executables and debug symbols. Populate Blender 5.3.1's
+pinned `lib/windows_x64` submodule, including its Git LFS files, before configuring.
 
 Use the Visual Studio 2026 x64 C++ tools (cl 19.52.37032 and link 14.52.37032.0), CMake 4.4.4,
 Ninja, Git, CUDA 13.4 (nvcc 13.4.92), OptiX SDK 9.1.0, and the DLSS SDK with the Ray Reconstruction
@@ -30,9 +30,12 @@ Keep the four targets together for validation and distribution. Changing the tar
 can change compiler flags even for OptiX. The checks cover the compiler versions, SDK headers,
 selected tools and release settings. Start each release in a fresh build directory.
 
-Test the install in `%BUILD%\bin`. CPack stages a separate copy, removes absolute diagnostic
+Test the install in `%BUILD%\bin`. The `scenes\` folder holds the splash scene,
+`Light_Bender_Splash.blend`. Check that Git LFS has downloaded it before packaging.
+
+CPack stages a separate copy, removes absolute diagnostic
 prefixes from the 105 OSL shaders and retains the public `blender.pdb` for crash reports.
 Other PDBs, import libraries and export files stay under `%OUT%\symbols`. Packaging fails
 if the driver-supplied `nvngx_dlssd.dll` is present. Distribute only
-`%OUT%\LightBender-1.0-windows-x64.zip`. Extract it and verify the version, branch, GPU
+`%OUT%\LightBender-0.9-beta-windows-x64.zip`. Extract it and verify the version, branch, GPU
 modules and renders before publication. Build timestamps and paths can change binary hashes.
