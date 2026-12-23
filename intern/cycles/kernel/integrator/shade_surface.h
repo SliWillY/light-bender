@@ -847,8 +847,23 @@ ccl_device int integrate_surface(KernelGlobals kg,
     {
       /* Evaluate shader. */
       PROFILING_EVENT(PROFILING_SHADE_SURFACE_EVAL);
+#ifdef __PHOTON_CAUSTICS__
+#  if defined(__KERNEL_CUDA_PHOTON__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ <= 5
+      /* Light Bender (D63), B14 item 2: only the lanes shading here can meet again.
+       * Even lanes outside the work range stay live for the deferred gather. */
+      const unsigned int shader_mask = __activemask();
+#  endif
+#endif
       surface_shader_eval<node_feature_mask>(
           kg, state, &sd, render_buffer, path_visibility, path_flag);
+#ifdef __PHOTON_CAUSTICS__
+#  if defined(__KERNEL_CUDA_PHOTON__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ <= 5
+      /* As in integrate_light_nee(), protect the SVM stack pointer from early reuse. */
+      if (__popc(threadIdx.x) <= threadIdx.x) {
+        __syncwarp(shader_mask);
+      }
+#  endif
+#endif
     }
 
     if (sd.runtime_flag & SR_CACHE_MISS) {

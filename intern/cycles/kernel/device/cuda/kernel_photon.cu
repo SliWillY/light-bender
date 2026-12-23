@@ -3055,6 +3055,13 @@ PHOTON_GPU_KERNEL(photon_volume_coeffs)(const int2 *keys,
   entry.shader = key.y;
   volume_shader_eval_entry<false, KERNEL_FEATURE_NODE_MASK_VOLUME>(
       nullptr, IntegratorShadowState(0), &sd, entry, PHOTON_VOLUME_VISIBILITY, PATH_RAY_FLAG_NONE);
+#    if defined(__KERNEL_CUDA__) && __CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ <= 5
+  /* B14 item 2: lanes can shade different volumes. As in integrate_light_nee(), keep the
+   * SVM stack pointer live until the last lane has finished reading it. */
+  if (__popc(threadIdx.x) <= threadIdx.x) {
+    __syncwarp();
+  }
+#    endif
   if (sd.runtime_flag & SR_CACHE_MISS) {
     return;
   }
