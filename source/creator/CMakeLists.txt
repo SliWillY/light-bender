@@ -1778,6 +1778,12 @@ elseif(WIN32)
 
 
   if(NOT WITH_PYTHON_MODULE)
+    # Light Bender (D127), B14 item 7: ship the splash example beside the Windows application.
+    install(
+      FILES ${CMAKE_SOURCE_DIR}/release/lightbender/scenes/Light_Bender_Splash.blend
+      DESTINATION "${TARGETDIR_EXE}/scenes"
+    )
+
     cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
     # Configure then generate file. Note that this copies the literal generator
     # for the Python executable name. So the file needs to be generated afterwards
