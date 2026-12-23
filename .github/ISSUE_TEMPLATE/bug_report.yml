@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in Light Bender is wrong, looks wrong or crashes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping. If you came here from Light Bender (Help > Report a Bug), the version and system fields below are filled in already.
+        Reports are public: leave out anything private.
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: What you did, what you saw, and what you expected. Pictures help a lot.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: The steps from opening the file, and a small .blend file if you can share one (put it in a .zip).
+    validations:
+      required: true
+  - type: dropdown
+    id: photons
+    attributes:
+      label: Does it still happen with Photon Caustics off?
+      options:
+        - "Yes"
+        - "No"
+        - I haven't tried
+    validations:
+      required: true
+  - type: dropdown
+    id: stock
+    attributes:
+      label: Does it also happen in official Blender?
+      description: If it does, it is usually Blender's own bug. We still want to know.
+      options:
+        - "Yes"
+        - "No"
+        - I haven't tried
+    validations:
+      required: true
+  - type: input
+    id: broken_version
+    attributes:
+      label: Light Bender version
+      description: Help > About, or the splash screen
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+  - type: textarea
+    id: crash_log
+    attributes:
+      label: Crash log
+      description: Only after a crash. Paste the text of the crash file, and take out names or folders you don't want public.
+      render: text
