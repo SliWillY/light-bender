@@ -32,8 +32,9 @@ namespace blender {
 #define LIGHT_BENDER_NAME "Light Bender"
 #define LIGHT_BENDER_VERSION "0.9"
 #define LIGHT_BENDER_STAGE "Beta"
-/* Light Bender (D127): no query string here. The reporting helpers append their own. */
-#define LIGHT_BENDER_URL ""
+/* Light Bender (D127): the bug report form. It fills in its fields by name, so the reporting helpers
+ * append `&os=`, `&gpu=` and `&broken_version=`. */
+#define LIGHT_BENDER_URL "https://github.com/SliWillY/light-bender/issues/new?template=bug_report.yml"
 #define LIGHT_BENDER_VERSION_LABEL LIGHT_BENDER_VERSION " " LIGHT_BENDER_STAGE
 #define LIGHT_BENDER_TITLE LIGHT_BENDER_NAME " " LIGHT_BENDER_VERSION_LABEL
 

@@ -34,15 +34,14 @@ def url_from_blender() -> str:
 
     print("Collecting system information...")
 
-    query_params = {"type": "bug_report", "project": "light-bender"}
+    # Light Bender (D127): the names of the form's fields, nothing else. The graphics card isn't known
+    # here, so its field stays empty for the user.
+    query_params = {}
 
     query_params["os"] = "{:s} {:d} Bits".format(
         platform.platform(),
         struct.calcsize("P") * 8,
     )
-
-    # Light Bender (D127): avoid sending users to Blender's bug reporting guide.
-    query_params["gpu"] = "Please include your graphics card and driver version."
 
     os_type = platform.system()
     script_directory = Path(__file__).parent.resolve()
@@ -95,7 +94,8 @@ def url_from_blender() -> str:
     )
 
     # Light Bender (D127): use the installed address even when startup fails.
-    return report_url + "?" + urllib.parse.urlencode(query_params)
+    # The address already holds the form's name after a `?`.
+    return report_url + "&" + urllib.parse.urlencode(query_params)
 
 
 def main() -> int:

@@ -687,12 +687,9 @@ void BLI_windows_exception_show_dialog(const char *filepath_crashlog,
         /* clang-format off */
         std::wstring link =
             L"" LB_CRASH_URL
-            L"?type=bug_report"
-            L"&project=light-bender"
             L"&os=" + url_encode_wstring(get_os_info()) +
             L"&gpu=" + url_encode_wstring(data_ptr->gpu_name) +
-            L"&broken_version=" + url_encode_wstring(data_ptr->build_version) +
-            L"&utm_content=crash_dialog";
+            L"&broken_version=" + url_encode_wstring(data_ptr->build_version);
         /* clang-format on */
         ShellExecuteW(nullptr, L"open", link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return S_FALSE;

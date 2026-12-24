@@ -21,11 +21,8 @@ def url_from_blender():
     import platform
     import urllib.parse
 
-    query_params = {
-        "type": "bug_report",
-        # Light Bender (D127): identify this build to the issue tracker.
-        "project": "light-bender",
-    }
+    # Light Bender (D127): the names of the form's fields, nothing else.
+    query_params = {}
 
     query_params["os"] = "{:s} {:d} Bits".format(
         platform.platform(),
@@ -60,4 +57,5 @@ def url_from_blender():
 
     query_str = urllib.parse.urlencode(query_params)
     # Light Bender (D127): only the product's own form can receive these details.
-    return _light_bender_url + "?" + query_str
+    # The address already holds the form's name after a `?`.
+    return _light_bender_url + "&" + query_str
