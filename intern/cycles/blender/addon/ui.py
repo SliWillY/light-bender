@@ -752,6 +752,34 @@ def photon_caustics_world_emits(world):
     return False
 
 
+def photon_caustics_world_has_sky(world):
+    """Whether a Sky Texture or an image lights the scene through the world's Surface output, following
+    the node links, into node groups too. Muted nodes, textures without an image and a Background or
+    Emission node with Strength 0 don't count."""
+    output = world.node_tree.get_output_node('CYCLES') if world and world.node_tree else None
+    if output is None:
+        return False
+    todo = [link.from_node for link in output.inputs["Surface"].links if not link.is_muted]
+    seen = set()
+    while todo:
+        node = todo.pop()
+        if node in seen or node.mute:
+            continue
+        seen.add(node)
+        if node.type == 'TEX_SKY' or (node.type in {'TEX_ENVIRONMENT', 'TEX_IMAGE'} and node.image):
+            return True
+        if node.type in {'BACKGROUND', 'EMISSION'}:
+            strength = node.inputs["Strength"]
+            if not strength.is_linked and strength.default_value <= 0.0:
+                continue
+        if node.type == 'GROUP' and node.node_tree:
+            todo += [n for n in node.node_tree.nodes if n.type == 'GROUP_OUTPUT' and n.is_active_output]
+        for socket in node.inputs:
+            if socket.is_linked:
+                todo += [link.from_node for link in socket.links if not link.is_muted]
+    return False
+
+
 def photon_caustics_selected_ticked(context):
     """For photon caustics with Casters Selected: whether a caster (material or object) and a light
     are ticked, the world counting as a light, and an emissive material with Emit if an object of the
@@ -877,6 +905,11 @@ class CYCLES_RENDER_PT_photon_caustics(CyclesButtonsPanel, Panel):
         if cscene.photon_caustics_casters == 'SELECTED' and photon_caustics_selected_ticked(context) is False:
             col.label_multiline(text="No caster or light has Cast enabled, so no caustics will render",
                                 icon='STATUS_WARNING')
+        # The world's Cast is off by default: say so where a sky or an HDRI lights the scene.
+        world = context.scene.world
+        if world and not world.cycles.photon_caustics_cast and photon_caustics_world_has_sky(world):
+            col.label_multiline(text="The sky or HDRI casts no caustics. To change that, turn on Cast in World "
+                                "Properties > Settings > Surface", icon='STATUS_INFO')
         # Light Bender (D63), M3.13: pixels that stop early can miss caustic light.
         if cscene.use_adaptive_sampling:
             col.label_multiline(text="Caustics the main subject? Turn off Noise Threshold",
