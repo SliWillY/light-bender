@@ -852,16 +852,17 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
     )
 
     # M3.10.T1 (D112): bounce limits on the photons' own bounces after their first surface; camera
-    # paths keep Light Paths. 1024, the Light Paths maximum, adds no limit (Integrator's sockets).
+    # paths keep Light Paths. 1024, the Light Paths maximum, adds no limit (Integrator's sockets). The
+    # default, 32, is above Blender's own Light Paths defaults, so it acts only where those are raised.
     photon_caustics_max_glossy_bounces: IntProperty(
         name="Caustic Glossy Bounces",
         description="Most glossy reflections a caustic photon may make after the first surface or volume "
         "that scatters it (transparent surfaces don't count). Lower values remove faint caustics from "
-        "light that reflects many times, for example inside a prism. Only photon caustics are affected; "
-        "1024 keeps the Light Paths limit",
+        "light that reflects many times, for example inside a prism. Only photon caustics are affected. "
+        "The Light Paths limit applies too; 1024 adds no limit of its own",
         min=0, max=1024,
         update=update_photon_caustics,
-        default=1024,
+        default=32,
     )
     photon_caustics_max_transmission_bounces: IntProperty(
         name="Caustic Transmission Bounces",
@@ -870,10 +871,10 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         "light that bounced off walls before reaching a solid glass object lit directly by the sun or a "
         "lamp are removed, and the object's caustic stays. Behind a solid glass window the object's caustic "
         "needs 3, after a mirror 2, and those speckles come back with it. Only photon caustics are "
-        "affected; 1024 keeps the Light Paths limit",
+        "affected. The Light Paths limit applies too; 1024 adds no limit of its own",
         min=0, max=1024,
         update=update_photon_caustics,
-        default=1024,
+        default=32,
     )
 
     # Light Bender (D63), M3.11.T1: off holds the direct caustic out of the denoiser and adds it back after
@@ -1540,10 +1541,10 @@ class CyclesWorldSettings(bpy.types.PropertyGroup):
     # Light Bender: photon caustics.
     photon_caustics_cast: BoolProperty(
         name="Cast",
-        description="Cast photon caustics from the world's light. When disabled, the world casts no "
-        "caustics at all",
+        description="Cast photon caustics from the world's light. Turn it on when a sky or an HDRI is a "
+        "main light. When disabled, the world casts no caustics at all: solid glass blocks its light",
         update=update_photon_caustics_tick,
-        default=True,
+        default=False,
     )
     sampling_method: EnumProperty(
         name="Sampling Method",
