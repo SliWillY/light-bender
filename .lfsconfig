@@ -1,0 +1,4 @@
+# The large files under tests are only needed to run Blender's tests, so a normal clone leaves them out.
+# release/lightbender/README.md says how to get them.
+[lfs]
+	fetchexclude = tests/**

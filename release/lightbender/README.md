@@ -4,9 +4,33 @@
 
 # Building Light Bender 0.9 Beta for Windows x64
 
-Check out the published release commit on the `light-bender-0.9-beta` branch. Use short source and
-build paths without spaces. Both can appear in executables and debug symbols. Populate Blender 5.3.1's
-pinned `lib/windows_x64` submodule, including its Git LFS files, before configuring.
+## Get the source
+
+Install Git and Git LFS, then run this in a Command Prompt, in a folder with a short path without spaces:
+
+~~~bat
+git clone --branch light-bender-0.9-beta https://github.com/SliWillY/light-bender.git lb
+cd lb
+git submodule update --init --checkout lib/windows_x64
+~~~
+
+The last line downloads Blender's libraries, several GB, from Blender's own server.
+
+The clone leaves out the large files under `tests`, which are only needed to run Blender's tests. To add them (about
+870 MB, from Blender's server):
+
+~~~bat
+git remote add blender https://projects.blender.org/blender/blender.git
+git lfs fetch blender --exclude ""
+git lfs checkout
+~~~
+
+The 0.9 Beta download was built from the tag `v0.9-beta`. The commit after it adds only the project page, the user
+guide, this section and `.lfsconfig`, which leaves the test files out of a clone.
+
+## Build it
+
+Use short source and build paths without spaces. Both can appear in executables and debug symbols.
 
 Use the Visual Studio 2026 x64 C++ tools (cl 19.52.37032 and link 14.52.37032.0), CMake 4.4.4,
 Ninja, Git, CUDA 13.4 (nvcc 13.4.92), OptiX SDK 9.1.0, and the DLSS SDK with the Ray Reconstruction
