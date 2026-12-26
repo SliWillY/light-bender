@@ -6,7 +6,7 @@
 
 Light Bender is a version of Blender 5.3.1 that adds photon caustics to Cycles: the light patterns that glass, water and metal throw on the things around them. You tick one checkbox and render as usual.
 
-**[Download](https://github.com/SliWillY/light-bender/releases)** · **[User guide](https://github.com/SliWillY/light-bender/blob/light-bender-0.9-beta/doc/light_bender/user_guide.md)** · **[Report a bug](https://github.com/SliWillY/light-bender/issues/new?template=bug_report.yml)**
+**[Download](https://github.com/SliWillY/light-bender/releases)** · **[User guide](https://github.com/SliWillY/light-bender/blob/light-bender-0.9-beta/doc/light_bender/user_guide.md)** · **[Report a bug](https://github.com/SliWillY/light-bender/issues/new?template=bug_report.yml)** · **[Sponsor](https://github.com/sponsors/SliWillY)**
 
 ## Made with Light Bender
 
@@ -81,6 +81,8 @@ The code is mostly in `intern/cycles/integrator/photon_*` and `intern/cycles/ker
 The steps and the exact tool versions are in [`release/lightbender/README.md`](https://github.com/SliWillY/light-bender/blob/light-bender-0.9-beta/release/lightbender/README.md).
 
 ## Helping
+
+Light Bender is free for everyone. If you'd like to support it, you can [sponsor it](https://github.com/sponsors/SliWillY).
 
 Bug reports help most: use **Help > Report a Bug** in the program, which fills in your version and graphics card. This is a one-person project and doesn't take code contributions, but you're free to build and share your own version ([details](https://github.com/SliWillY/light-bender/blob/light-bender-0.9-beta/.github/CONTRIBUTING.md)).
 

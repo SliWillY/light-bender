@@ -25,7 +25,7 @@ git lfs fetch blender --exclude ""
 git lfs checkout
 ~~~
 
-The 0.9 Beta download was built from the tag `v0.9-beta`. The commit after it adds only the project page, the user
+The 0.9 Beta download was built from the tag `v0.9-beta`. The commits after it add only the project page, the user
 guide, this section and `.lfsconfig`, which leaves the test files out of a clone.
 
 ## Build it
