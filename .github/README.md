@@ -17,8 +17,8 @@ Light Bender is a version of Blender 5.3.1 that adds photon caustics to Cycles: 
 <a href="images/show_crystal_vase.jpg"><img src="images/show_crystal_vase.jpg" width="48.1%" alt="A twisted crystal vase with rainbows"></a>
 <a href="images/show_gold_bangle.jpg"><img src="images/show_gold_bangle.jpg" width="48.1%" alt="A twisted gold bangle with a star of light around it"></a>
 <a href="images/show_gold_egg.jpg"><img src="images/show_gold_egg.jpg" width="48.1%" alt="A pierced gold egg with its reflected light"></a>
-<a href="images/show_juice_tall.jpg"><img src="images/show_juice_tall.jpg" width="48.1%" alt="A tall glass of juice in a sunbeam"></a>
-<a href="images/show_juice_low.jpg"><img src="images/show_juice_low.jpg" width="48.1%" alt="A cut glass of pink juice in a sunbeam"></a>
+<a href="images/show_juice_tall.jpg"><img src="images/show_juice_tall.jpg" width="96.7%" alt="A tall glass of juice in a sunbeam"></a>
+<a href="images/show_juice_low.jpg"><img src="images/show_juice_low.jpg" width="96.7%" alt="A cut glass of pink juice in a sunbeam"></a>
 <a href="images/show_pool.jpg"><img src="images/show_pool.jpg" width="96.7%" alt="A pool with a swim ring in the sun"></a>
 </p>
 
